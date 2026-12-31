@@ -80,6 +80,7 @@ pub async fn status_handler(
         "public_url": state.config.public_url,
         "embedding_provider": state.embeddings.provider_name(),
         "embedding_model": state.embeddings.model_name(),
+        "embedding_device": state.embeddings.device_name(),
         "enrichment_provider": state.config.enrichment_provider,
         "queue": {
             "pending_memories": pending_memories,
@@ -924,6 +925,7 @@ pub async fn analytics_handler(
         "embedding_health": {
             "provider": state.embeddings.provider_name(),
             "model": state.embeddings.model_name(),
+            "device": state.embeddings.device_name(),
             "ready": ready,
             "pending": pending,
             "failed": failed

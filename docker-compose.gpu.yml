@@ -1,0 +1,10 @@
+# Optional GPU passthrough override for hosts with NVIDIA GPUs (x86_64 or arm64 / DGX Spark GB10).
+# Automatically enabled by ./scripts/start.sh whenever a Docker-accessible NVIDIA GPU is detected,
+# or persistently via COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml in .env.
+services:
+  brain:
+    gpus: all
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-auto}

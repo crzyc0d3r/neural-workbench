@@ -109,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
         auth_mode = config.auth_mode.as_str(),
         embedding_provider = %config.embedding_provider,
         embedding_model = %config.embedding_model,
+        embedding_device = %config.embedding_device,
         enrichment_provider = %config.enrichment_provider,
         import_max_body_mb = config.import_max_body_mb,
         "Starting brain-server..."
@@ -130,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
     });
 
+    state.embeddings.probe_startup_device().await;
     worker::spawn_background_worker(state.clone());
 
     let cors = build_cors_layer(&config);

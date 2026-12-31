@@ -29,6 +29,8 @@ pub struct Config {
     pub brain_api_key: Option<String>,
     pub embedding_provider: String,
     pub embedding_model: String,
+    pub embedding_device: String,
+    pub embedding_batch_size: Option<usize>,
     pub embedding_api_key: Option<String>,
     pub embedding_base_url: Option<String>,
     pub enrichment_provider: String,
@@ -105,6 +107,17 @@ impl Config {
                 _ => "BAAI/bge-small-en-v1.5".to_string(),
             });
 
+        let embedding_device = env::var("EMBEDDING_DEVICE")
+            .ok()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+
+        let embedding_batch_size = env::var("EMBEDDING_BATCH_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0);
+
         let enrichment_provider = env::var("ENRICHMENT_PROVIDER")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -151,6 +164,8 @@ impl Config {
             brain_api_key,
             embedding_provider,
             embedding_model,
+            embedding_device,
+            embedding_batch_size,
             embedding_api_key: env::var("EMBEDDING_API_KEY")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -207,6 +222,8 @@ mod tests {
             brain_api_key: None,
             embedding_provider: "local".into(),
             embedding_model: "BAAI/bge-small-en-v1.5".into(),
+            embedding_device: "auto".into(),
+            embedding_batch_size: None,
             embedding_api_key: None,
             embedding_base_url: None,
             enrichment_provider: "none".into(),

@@ -1,9 +1,15 @@
 use anyhow::{anyhow, Context, Result};
+use candle_core::{DType, Device, IndexOp, Tensor};
+use candle_nn::VarBuilder;
+use candle_transformers::models::bert::{BertModel, Config as BertConfig, DTYPE};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
+use hf_hub::api::sync::ApiBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 use tokio::sync::OnceCell;
 
 use crate::{
@@ -12,15 +18,264 @@ use crate::{
 };
 
 pub const EMBEDDING_DIM: usize = 384;
+/// BAAI/bge-small-en-v1.5 truncates at 512 WordPiece tokens (~1,600-2,000 chars).
+/// Pre-slicing at 2,048 chars avoids 3x redundant tokenization work on 16k-char transcripts.
+pub const MAX_EMBED_INPUT_CHARS: usize = 2048;
+
+struct CandleBertEmbedder {
+    model: BertModel,
+    tokenizer: Tokenizer,
+    device: Device,
+    device_label: String,
+    max_seq_len: usize,
+    pad_id: u32,
+}
+
+impl CandleBertEmbedder {
+    fn load(repo_id: &str, cache_dir: &Path, device: Device, device_label: String) -> Result<Self> {
+        let hf_cache = cache_dir.join("hf-candle");
+        std::fs::create_dir_all(&hf_cache).with_context(|| {
+            format!(
+                "Failed to create Candle model cache dir: {}",
+                hf_cache.display()
+            )
+        })?;
+
+        let api = ApiBuilder::new()
+            .with_cache_dir(hf_cache)
+            .with_progress(false)
+            .build()
+            .context("Failed to initialize HuggingFace Hub client")?;
+        let repo = api.model(repo_id.to_string());
+
+        let config_path = repo
+            .get("config.json")
+            .with_context(|| format!("Failed fetching config.json for {repo_id}"))?;
+        let tokenizer_path = repo
+            .get("tokenizer.json")
+            .with_context(|| format!("Failed fetching tokenizer.json for {repo_id}"))?;
+        let weights_path = repo
+            .get("model.safetensors")
+            .with_context(|| format!("Failed fetching model.safetensors for {repo_id}"))?;
+
+        let config_raw = std::fs::read_to_string(&config_path)?;
+        let config: BertConfig =
+            serde_json::from_str(&config_raw).context("Invalid BERT config.json")?;
+        let max_seq_len = config.max_position_embeddings.clamp(64, 512);
+        let pad_id = config.pad_token_id.max(0) as u32;
+
+        let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
+            .map_err(|e| anyhow!("Failed loading tokenizer.json: {e}"))?;
+        tokenizer
+            .with_truncation(Some(TruncationParams {
+                max_length: max_seq_len,
+                ..Default::default()
+            }))
+            .map_err(|e| anyhow!("Failed configuring tokenizer truncation: {e}"))?;
+        tokenizer.with_padding(Some(PaddingParams {
+            strategy: PaddingStrategy::BatchLongest,
+            pad_id,
+            pad_token: "[PAD]".to_string(),
+            ..Default::default()
+        }));
+
+        // SAFETY: model.safetensors is an immutable file downloaded by hf-hub into FASTEMBED_CACHE_DIR.
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(&[weights_path], DTYPE, &device)
+                .context("Failed loading model.safetensors into VarBuilder")?
+        };
+        let root_vb = if vb.contains_tensor("embeddings.word_embeddings.weight") {
+            vb
+        } else {
+            vb.pp("bert")
+        };
+        let model = BertModel::load(root_vb, &config).context("Failed constructing BertModel")?;
+
+        Ok(Self {
+            model,
+            tokenizer,
+            device,
+            device_label,
+            max_seq_len,
+            pad_id,
+        })
+    }
+
+    fn embed_batch_sync(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Clone tokenizer lightly so truncation/padding state is thread-safe without locking tokenization
+        let mut tok = self.tokenizer.clone();
+        tok.with_truncation(Some(TruncationParams {
+            max_length: self.max_seq_len,
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow!("Tokenizer truncation error: {e}"))?;
+        tok.with_padding(Some(PaddingParams {
+            strategy: PaddingStrategy::BatchLongest,
+            pad_id: self.pad_id,
+            pad_token: "[PAD]".to_string(),
+            ..Default::default()
+        }));
+
+        let encodings = tok
+            .encode_batch(texts.to_vec(), true)
+            .map_err(|e| anyhow!("Batch tokenization failed: {e}"))?;
+
+        let batch_size = encodings.len();
+        let seq_len = encodings
+            .iter()
+            .map(|e| e.get_ids().len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        let mut ids_flat = Vec::with_capacity(batch_size * seq_len);
+        let mut type_ids_flat = Vec::with_capacity(batch_size * seq_len);
+        let mut mask_flat = Vec::with_capacity(batch_size * seq_len);
+
+        for enc in &encodings {
+            let ids = enc.get_ids();
+            let tids = enc.get_type_ids();
+            let mask = enc.get_attention_mask();
+            ids_flat.extend_from_slice(ids);
+            type_ids_flat.extend_from_slice(tids);
+            mask_flat.extend_from_slice(mask);
+            if ids.len() < seq_len {
+                let pad_n = seq_len - ids.len();
+                ids_flat.resize(ids_flat.len() + pad_n, self.pad_id);
+                type_ids_flat.resize(type_ids_flat.len() + pad_n, 0);
+                mask_flat.resize(mask_flat.len() + pad_n, 0);
+            }
+        }
+
+        let input_ids = Tensor::from_vec(ids_flat, (batch_size, seq_len), &self.device)?;
+        let token_type_ids = Tensor::from_vec(type_ids_flat, (batch_size, seq_len), &self.device)?;
+        let attention_mask = Tensor::from_vec(mask_flat, (batch_size, seq_len), &self.device)?;
+
+        let hidden = self
+            .model
+            .forward(&input_ids, &token_type_ids, Some(&attention_mask))
+            .with_context(|| format!("BERT forward pass failed on {}", self.device_label))?;
+
+        // BAAI/bge-small-en-v1.5 uses CLS token pooling (1_Pooling/config.json: pooling_mode_cls_token = true)
+        let cls = hidden
+            .i((.., 0, ..))?
+            .to_dtype(DType::F32)?
+            .to_vec2::<f32>()?;
+
+        cls.into_iter().map(fit_and_normalize).collect()
+    }
+}
+
+enum LocalBackend {
+    GpuCandle(Arc<CandleBertEmbedder>),
+    CpuFastEmbedPool {
+        sessions: Vec<Arc<Mutex<TextEmbedding>>>,
+        rr: AtomicUsize,
+    },
+}
+
+fn try_probe_gpu_device(pref: &str) -> Result<(Device, String), String> {
+    if pref == "cpu" {
+        return Err("EMBEDDING_DEVICE=cpu explicitly configured".to_string());
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+
+    if pref == "auto" || pref == "gpu" || pref == "cuda" {
+        #[cfg(feature = "cuda")]
+        {
+            match Device::new_cuda(0) {
+                Ok(dev) => {
+                    // Verify driver + cuBLAS + PTX JIT actually execute on this GPU (e.g. Blackwell GB10)
+                    let self_test = (|| -> candle_core::Result<f32> {
+                        let a = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev)?;
+                        let b = Tensor::from_vec(vec![1.0f32, 0.0, 0.0, 1.0], (2, 2), &dev)?;
+                        let c = a.matmul(&b)?;
+                        c.sum_all()?.to_scalar::<f32>()
+                    })();
+                    match self_test {
+                        Ok(sum) if (sum - 10.0).abs() < 1e-3 => {
+                            return Ok((dev, "cuda".to_string()));
+                        }
+                        Ok(sum) => {
+                            reasons.push(format!("CUDA matmul self-test mismatch (got {sum})"));
+                        }
+                        Err(e) => {
+                            reasons.push(format!("CUDA kernel self-test failed: {e}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    reasons.push(format!("CUDA unavailable ({e})"));
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            if pref == "cuda" {
+                reasons.push("binary built without 'cuda' Cargo feature".to_string());
+            } else {
+                reasons.push("CUDA feature not compiled in this build".to_string());
+            }
+        }
+    }
+
+    if pref == "auto" || pref == "gpu" || pref == "metal" {
+        #[cfg(feature = "metal")]
+        {
+            match Device::new_metal(0) {
+                Ok(dev) => {
+                    let self_test = (|| -> candle_core::Result<f32> {
+                        let a = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev)?;
+                        a.sum_all()?.to_scalar::<f32>()
+                    })();
+                    match self_test {
+                        Ok(sum) if (sum - 10.0).abs() < 1e-3 => {
+                            return Ok((dev, "metal".to_string()));
+                        }
+                        Ok(sum) => {
+                            reasons.push(format!("Metal self-test mismatch (got {sum})"));
+                        }
+                        Err(e) => {
+                            reasons.push(format!("Metal kernel self-test failed: {e}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    reasons.push(format!("Metal unavailable ({e})"));
+                }
+            }
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            if pref == "metal" {
+                reasons.push("binary built without 'metal' Cargo feature".to_string());
+            }
+        }
+    }
+
+    if reasons.is_empty() {
+        reasons.push(format!("unsupported EMBEDDING_DEVICE '{pref}'"));
+    }
+    Err(reasons.join("; "))
+}
 
 pub struct EmbeddingService {
     provider: String,
     model_name: String,
+    device_pref: String,
+    configured_batch_size: Option<usize>,
+    active_device: Arc<RwLock<String>>,
+    gpu_active: Arc<AtomicBool>,
     api_key: Option<String>,
     base_url: Option<String>,
     cache_dir: PathBuf,
     http: reqwest::Client,
-    local_model: OnceCell<Arc<Mutex<TextEmbedding>>>,
+    local_backend: OnceCell<Arc<LocalBackend>>,
 }
 
 impl EmbeddingService {
@@ -30,14 +285,30 @@ impl EmbeddingService {
             .build()
             .unwrap_or_default();
 
+        let initial_device = if config.embedding_provider == "local" {
+            if config.embedding_device == "cpu" {
+                "cpu".to_string()
+            } else {
+                "probing".to_string()
+            }
+        } else if config.embedding_provider == "mock" {
+            "cpu".to_string()
+        } else {
+            "remote".to_string()
+        };
+
         Self {
             provider: config.embedding_provider.clone(),
             model_name: config.embedding_model.clone(),
+            device_pref: config.embedding_device.clone(),
+            configured_batch_size: config.embedding_batch_size,
+            active_device: Arc::new(RwLock::new(initial_device)),
+            gpu_active: Arc::new(AtomicBool::new(false)),
             api_key: config.embedding_api_key.clone(),
             base_url: config.embedding_base_url.clone(),
             cache_dir: PathBuf::from(&config.fastembed_cache_dir),
             http,
-            local_model: OnceCell::new(),
+            local_backend: OnceCell::new(),
         }
     }
 
@@ -49,11 +320,84 @@ impl EmbeddingService {
         &self.model_name
     }
 
-    async fn get_local_model(&self) -> Result<Arc<Mutex<TextEmbedding>>> {
+    pub fn device_name(&self) -> String {
+        self.active_device
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "cpu".to_string())
+    }
+
+    pub fn is_gpu_active(&self) -> bool {
+        self.gpu_active.load(Ordering::Relaxed)
+    }
+
+    pub fn recommended_claim_size(&self) -> usize {
+        if let Some(custom) = self.configured_batch_size {
+            return custom.clamp(16, 1024);
+        }
+        if self.is_gpu_active() {
+            256
+        } else {
+            64
+        }
+    }
+
+    pub fn recommended_subbatch_size(&self) -> usize {
+        if let Some(custom) = self.configured_batch_size {
+            return custom.clamp(16, 256);
+        }
+        if self.is_gpu_active() {
+            64
+        } else {
+            32
+        }
+    }
+
+    /// Quick startup hardware check (< 25ms) so boot logs immediately show whether a GPU was detected.
+    pub async fn probe_startup_device(&self) {
+        if self.provider != "local" {
+            return;
+        }
+        let pref = self.device_pref.clone();
+        let active_device = self.active_device.clone();
+        let gpu_active = self.gpu_active.clone();
+
+        let _ = tokio::task::spawn_blocking(move || match try_probe_gpu_device(&pref) {
+            Ok((_dev, label)) => {
+                tracing::info!(
+                    device = %label,
+                    preference = %pref,
+                    "Startup GPU check: hardware GPU accelerator detected and verified! Local embeddings will run on GPU."
+                );
+                gpu_active.store(true, Ordering::Relaxed);
+                if let Ok(mut w) = active_device.write() {
+                    *w = label;
+                }
+            }
+            Err(reason) => {
+                tracing::info!(
+                    preference = %pref,
+                    reason = %reason,
+                    "Startup GPU check: no usable GPU detected; automatically falling back to multi-session CPU embeddings."
+                );
+                gpu_active.store(false, Ordering::Relaxed);
+                if let Ok(mut w) = active_device.write() {
+                    *w = "cpu".to_string();
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn get_local_backend(&self) -> Result<Arc<LocalBackend>> {
         let cache_dir = self.cache_dir.clone();
         let model_name = self.model_name.clone();
-        let model = self
-            .local_model
+        let pref = self.device_pref.clone();
+        let active_device = self.active_device.clone();
+        let gpu_active = self.gpu_active.clone();
+
+        let backend = self
+            .local_backend
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || {
                     std::fs::create_dir_all(&cache_dir).with_context(|| {
@@ -62,31 +406,125 @@ impl EmbeddingService {
                             cache_dir.display()
                         )
                     })?;
+
+                    // 1. Try GPU acceleration automatically whenever possible
+                    match try_probe_gpu_device(&pref) {
+                        Ok((dev, label)) => {
+                            let repo_id = if model_name.contains('/') {
+                                model_name.as_str()
+                            } else {
+                                "BAAI/bge-small-en-v1.5"
+                            };
+                            tracing::info!(
+                                model = %repo_id,
+                                device = %label,
+                                cache_dir = %cache_dir.display(),
+                                "Loading BERT weights onto GPU accelerator..."
+                            );
+                            match CandleBertEmbedder::load(repo_id, &cache_dir, dev, label.clone())
+                            {
+                                Ok(embedder) => {
+                                    // Verify end-to-end GPU forward pass with a live warmup sentence
+                                    match embedder.embed_batch_sync(&[
+                                        "Neural Workbench GPU startup self-check".to_string(),
+                                    ]) {
+                                        Ok(vecs)
+                                            if vecs.len() == 1
+                                                && vecs[0].len() == EMBEDDING_DIM =>
+                                        {
+                                            gpu_active.store(true, Ordering::Relaxed);
+                                            if let Ok(mut w) = active_device.write() {
+                                                *w = label.clone();
+                                            }
+                                            tracing::info!(
+                                                model = %repo_id,
+                                                device = %label,
+                                                "GPU embedding engine initialized and verified (384-dim)!"
+                                            );
+                                            return Ok::<_, anyhow::Error>(Arc::new(
+                                                LocalBackend::GpuCandle(Arc::new(embedder)),
+                                            ));
+                                        }
+                                        Ok(_) => {
+                                            tracing::warn!(
+                                                "GPU warmup returned unexpected vector shape; falling back to CPU"
+                                            );
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                error = %e,
+                                                "GPU warmup forward pass failed; falling back to CPU"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "Failed loading Candle BERT onto GPU; falling back to CPU fastembed"
+                                    );
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            tracing::debug!(reason = %reason, "GPU probe unavailable during backend init");
+                        }
+                    }
+
+                    // 2. Multi-session CPU fallback (avoids 20-thread big.LITTLE straggler contention)
+                    gpu_active.store(false, Ordering::Relaxed);
+                    if let Ok(mut w) = active_device.write() {
+                        *w = "cpu".to_string();
+                    }
+
+                    let cores = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4);
+                    let pool_size = (cores / 6).clamp(1, 3);
+                    // Cap per-session ONNX intra-op threads if user hasn't set ORT/OMP thread vars
+                    if std::env::var_os("OMP_NUM_THREADS").is_none() {
+                        let per_session_threads = (cores / pool_size).clamp(2, 6);
+                        std::env::set_var("OMP_NUM_THREADS", per_session_threads.to_string());
+                    }
+
                     tracing::info!(
                         model = %model_name,
+                        sessions = pool_size,
                         cache_dir = %cache_dir.display(),
-                        "Initializing local fastembed ONNX model (BAAI/bge-small-en-v1.5, 384-dim)..."
+                        "Initializing local fastembed ONNX CPU pool (BAAI/bge-small-en-v1.5, 384-dim)..."
                     );
-                    let opts = InitOptions::new(EmbeddingModel::BGESmallENV15)
-                        .with_cache_dir(cache_dir)
-                        .with_show_download_progress(false);
-                    let te = TextEmbedding::try_new(opts)
-                        .map_err(|e| anyhow!("fastembed initialization failed: {e}"))?;
-                    tracing::info!("Local fastembed ONNX model ready!");
-                    Ok::<_, anyhow::Error>(Arc::new(Mutex::new(te)))
+
+                    let mut sessions = Vec::with_capacity(pool_size);
+                    for _ in 0..pool_size {
+                        let opts = InitOptions::new(EmbeddingModel::BGESmallENV15)
+                            .with_cache_dir(cache_dir.clone())
+                            .with_show_download_progress(false);
+                        let te = TextEmbedding::try_new(opts)
+                            .map_err(|e| anyhow!("fastembed initialization failed: {e}"))?;
+                        sessions.push(Arc::new(Mutex::new(te)));
+                    }
+
+                    tracing::info!(sessions = pool_size, "Local fastembed ONNX CPU pool ready!");
+                    Ok::<_, anyhow::Error>(Arc::new(LocalBackend::CpuFastEmbedPool {
+                        sessions,
+                        rr: AtomicUsize::new(0),
+                    }))
                 })
                 .await
-                .map_err(|e| anyhow!("fastembed init join error: {e}"))?
+                .map_err(|e| anyhow!("local backend init join error: {e}"))?
             })
             .await?;
 
-        Ok(model.clone())
+        Ok(backend.clone())
     }
 
     pub async fn warmup(&self) {
         if self.provider == "local" {
-            if let Err(e) = self.get_local_model().await {
-                tracing::error!(error = %e, "Local fastembed warmup failed; will retry on next batch");
+            if let Err(e) = self.get_local_backend().await {
+                tracing::error!(
+                    error = %e,
+                    "Local embedding engine warmup failed; will retry on next batch"
+                );
             }
         }
     }
@@ -103,7 +541,7 @@ impl EmbeddingService {
                 if trimmed.is_empty() {
                     "empty".to_string()
                 } else {
-                    trimmed.chars().take(6000).collect()
+                    truncate_chars(trimmed, MAX_EMBED_INPUT_CHARS)
                 }
             })
             .collect();
@@ -136,19 +574,31 @@ impl EmbeddingService {
     }
 
     async fn embed_local(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        let model = self.get_local_model().await?;
-        let raw = tokio::task::spawn_blocking(move || {
-            let guard = model
-                .lock()
-                .map_err(|_| anyhow!("fastembed mutex poisoned"))?;
-            guard
-                .embed(texts, None)
-                .map_err(|e| anyhow!("fastembed inference error: {e}"))
-        })
-        .await
-        .map_err(|e| anyhow!("fastembed join error: {e}"))??;
+        let backend = self.get_local_backend().await?;
+        match backend.as_ref() {
+            LocalBackend::GpuCandle(embedder) => {
+                let emb = embedder.clone();
+                tokio::task::spawn_blocking(move || emb.embed_batch_sync(&texts))
+                    .await
+                    .map_err(|e| anyhow!("GPU candle join error: {e}"))?
+            }
+            LocalBackend::CpuFastEmbedPool { sessions, rr } => {
+                let idx = rr.fetch_add(1, Ordering::Relaxed) % sessions.len();
+                let session = sessions[idx].clone();
+                let raw = tokio::task::spawn_blocking(move || {
+                    let guard = session
+                        .lock()
+                        .map_err(|_| anyhow!("fastembed mutex poisoned"))?;
+                    guard
+                        .embed(texts, None)
+                        .map_err(|e| anyhow!("fastembed inference error: {e}"))
+                })
+                .await
+                .map_err(|e| anyhow!("fastembed join error: {e}"))??;
 
-        raw.into_iter().map(fit_and_normalize).collect()
+                raw.into_iter().map(fit_and_normalize).collect()
+            }
+        }
     }
 
     async fn embed_openai(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -301,6 +751,16 @@ impl EmbeddingService {
             .into_iter()
             .map(fit_and_normalize)
             .collect()
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        return s.to_string();
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => s[..byte_idx].to_string(),
+        None => s.to_string(),
     }
 }
 
@@ -541,34 +1001,63 @@ mod tests {
     }
 
     #[test]
+    fn test_cpu_fallback_probe_when_forced_cpu() {
+        assert!(try_probe_gpu_device("cpu").is_err());
+    }
+
+    #[test]
     #[ignore]
-    fn test_local_fastembed_bge_small_semantic_similarity() {
-        let cache_dir =
-            std::env::var("FASTEMBED_CACHE_DIR").unwrap_or_else(|_| "/tmp/fastembed_test".into());
-        let opts = InitOptions::new(EmbeddingModel::BGESmallENV15)
-            .with_cache_dir(cache_dir.into())
-            .with_show_download_progress(false);
-        let model = TextEmbedding::try_new(opts).expect("fastembed BGESmallENV15 init failed");
-        let vecs = model
-            .embed(
-                vec![
-                    "My golden retriever puppy loves chasing tennis balls across the emerald meadow behind our farmhouse every crisp autumn sunrise.".to_string(),
-                    "canine playing fetch outdoors in the morning".to_string(),
-                    "PostgreSQL B-tree transaction isolation levels and vacuum freeze".to_string(),
-                ],
-                None,
-            )
-            .expect("fastembed embed failed");
-        assert_eq!(vecs.len(), 3);
-        assert_eq!(vecs[0].len(), 384);
-        let v0 = fit_and_normalize(vecs[0].clone()).unwrap();
-        let v1 = fit_and_normalize(vecs[1].clone()).unwrap();
-        let v2 = fit_and_normalize(vecs[2].clone()).unwrap();
-        let sim_related: f32 = v0.iter().zip(&v1).map(|(a, b)| a * b).sum();
-        let sim_unrelated: f32 = v0.iter().zip(&v2).map(|(a, b)| a * b).sum();
-        assert!(
-            sim_related > sim_unrelated + 0.15,
-            "Expected semantic similarity ({sim_related:.3}) >> unrelated ({sim_unrelated:.3})"
+    fn test_candle_bge_small_matches_fastembed_vectors() {
+        let cache_dir = PathBuf::from(
+            std::env::var("FASTEMBED_CACHE_DIR").unwrap_or_else(|_| {
+                std::env::temp_dir()
+                    .join("brain_bge_parity_test")
+                    .to_string_lossy()
+                    .into_owned()
+            }),
         );
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let opts = InitOptions::new(EmbeddingModel::BGESmallENV15)
+            .with_cache_dir(cache_dir.clone())
+            .with_show_download_progress(false);
+        let fe_model = TextEmbedding::try_new(opts).expect("fastembed BGESmallENV15 init failed");
+
+        let candle_model = CandleBertEmbedder::load(
+            "BAAI/bge-small-en-v1.5",
+            &cache_dir,
+            Device::Cpu,
+            "cpu".to_string(),
+        )
+        .expect("CandleBertEmbedder load failed");
+
+        let long_transcript = "PostgreSQL pgvectorscale StreamingDiskANN hybrid search ".repeat(80);
+        let samples = vec![
+            "My golden retriever puppy loves chasing tennis balls across the emerald meadow.".to_string(),
+            "PostgreSQL B-tree transaction isolation levels and vacuum freeze".to_string(),
+            truncate_chars(&long_transcript, MAX_EMBED_INPUT_CHARS),
+        ];
+
+        let fe_vecs: Vec<Vec<f32>> = fe_model
+            .embed(samples.clone(), None)
+            .expect("fastembed embed failed")
+            .into_iter()
+            .map(|v| fit_and_normalize(v).unwrap())
+            .collect();
+        let candle_vecs = candle_model
+            .embed_batch_sync(&samples)
+            .expect("candle embed failed");
+
+        for i in 0..samples.len() {
+            let cos: f32 = fe_vecs[i]
+                .iter()
+                .zip(&candle_vecs[i])
+                .map(|(a, b)| a * b)
+                .sum();
+            assert!(
+                cos > 0.999,
+                "Sample {i} cosine parity too low between Candle BERT and fastembed: {cos:.6}"
+            );
+        }
     }
 }

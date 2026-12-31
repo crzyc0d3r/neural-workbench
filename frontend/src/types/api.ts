@@ -87,6 +87,7 @@ export interface StatusResponse {
   public_url: string;
   embedding_provider: string;
   embedding_model: string;
+  embedding_device?: string;
   enrichment_provider: string;
   queue: StatusQueue;
   counts: StatusCounts;
@@ -317,6 +318,9 @@ export interface AnalyticsResponse {
   by_date: AnalyticsByDate[];
   top_topics: AnalyticsTopTopic[];
   embedding_health?: {
+    provider?: string;
+    model?: string;
+    device?: string;
     pending?: number;
     ready?: number;
     failed?: number;
