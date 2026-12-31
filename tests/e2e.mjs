@@ -1,0 +1,1857 @@
+#!/usr/bin/env node
+/**
+ * Brain Universal Cross-Agent Memory — End-to-End Verification & Benchmark Suite
+ *
+ * Requires Node 22+ (uses native fetch, WebSocket, node:crypto, node:child_process, node:assert).
+ * Zero external npm dependencies.
+ *
+ * Environment variables:
+ *   BRAIN_URL          Base URL of running Brain server (default: http://127.0.0.1:8787)
+ *   BRAIN_API_KEY      Optional Bearer API key (used in secured mode)
+ *   ADMIN_PASSCODE     Optional Admin passcode (used for login & OAuth consent in secured mode)
+ *   SKIP_DOCKER_PSQL   Set to "1" to skip `docker compose exec -T db psql` checks
+ *   SKIP_STDIO         Set to "1" to skip `scripts/brain-mcp-stdio.mjs` test
+ *   BENCH_COUNT        Number of writes in throughput benchmark (default: 100)
+ *   EMBEDDING_WAIT_MS  Max ms to wait for background ONNX embeddings (default: 120000)
+ *
+ * Flags:
+ *   --secured-only     Run only Health + Auth/OAuth 2.1/API Key security verification
+ */
+
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+const BRAIN_URL = (process.env.BRAIN_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
+const INITIAL_API_KEY = process.env.BRAIN_API_KEY || "";
+const ADMIN_PASSCODE = process.env.ADMIN_PASSCODE || "";
+const SKIP_DOCKER_PSQL = process.env.SKIP_DOCKER_PSQL === "1";
+const SKIP_STDIO = process.env.SKIP_STDIO === "1";
+const BENCH_COUNT = Math.max(10, Number.parseInt(process.env.BENCH_COUNT || "100", 10));
+const EMBEDDING_WAIT_MS = Math.max(10000, Number.parseInt(process.env.EMBEDDING_WAIT_MS || "120000", 10));
+const SECURED_ONLY = process.argv.includes("--secured-only");
+
+const RUN_ID = crypto.randomBytes(4).toString("hex");
+
+// Shared mutable state across tests
+const ctx = {
+  authMode: "local_open",
+  bearerToken: INITIAL_API_KEY,
+  mcpSessionId: null,
+  rpcId: 1,
+  quantumThreadId: null,
+  quantumTopicId: null,
+  quantumMemoryIds: [],
+  semanticMemoryId: null,
+  privateMemoryId: null,
+  throwawayMemoryId: null,
+};
+
+const results = [];
+
+function log(msg) {
+  console.log(msg);
+}
+
+async function runTest(name, fn) {
+  const start = performance.now();
+  try {
+    const detail = await fn();
+    const ms = Math.round(performance.now() - start);
+    results.push({ name, status: "PASS", ms, detail: detail || "" });
+    log(`  [PASS] ${name} (${ms}ms)${detail ? ` — ${detail}` : ""}`);
+    return true;
+  } catch (err) {
+    const ms = Math.round(performance.now() - start);
+    const message = err instanceof Error ? err.message : String(err);
+    results.push({ name, status: "FAIL", ms, error: message });
+    log(`  [FAIL] ${name} (${ms}ms)\n         ${message}`);
+    if (process.env.E2E_VERBOSE === "1" && err instanceof Error && err.stack) {
+      console.error(err.stack);
+    }
+    return false;
+  }
+}
+
+function skipTest(name, reason) {
+  results.push({ name, status: "SKIP", ms: 0, detail: reason });
+  log(`  [SKIP] ${name} — ${reason}`);
+}
+
+function authHeaders(extra = {}, tokenOverride = undefined) {
+  const headers = { ...extra };
+  const token = tokenOverride !== undefined ? tokenOverride : ctx.bearerToken;
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+async function httpJson(urlPath, options = {}) {
+  const {
+    method = "GET",
+    body = undefined,
+    headers = {},
+    token = undefined,
+    expectedStatus = null,
+    redirect = "follow",
+  } = options;
+
+  const reqHeaders = authHeaders(headers, token);
+  let reqBody = body;
+  if (body !== undefined && typeof body === "object" && !(body instanceof URLSearchParams) && typeof body !== "string") {
+    reqHeaders["Content-Type"] = reqHeaders["Content-Type"] || "application/json";
+    reqBody = JSON.stringify(body);
+  }
+
+  const res = await fetch(`${BRAIN_URL}${urlPath}`, {
+    method,
+    headers: reqHeaders,
+    body: reqBody,
+    redirect,
+  });
+
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+
+  if (expectedStatus !== null) {
+    const allowed = Array.isArray(expectedStatus) ? expectedStatus : [expectedStatus];
+    assert.ok(
+      allowed.includes(res.status),
+      `${method} ${urlPath} expected status ${allowed.join("|")}, got ${res.status}. Body: ${text.slice(0, 500)}`
+    );
+  }
+
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+function parseSseOrJson(text, contentType) {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return null;
+  if ((contentType || "").includes("text/event-stream") || trimmed.startsWith("data:") || trimmed.startsWith("event:")) {
+    const lines = trimmed.split(/\r?\n/);
+    const dataChunks = [];
+    for (const line of lines) {
+      if (line.startsWith("data:")) {
+        dataChunks.push(line.slice(5).trim());
+      }
+    }
+    for (let i = dataChunks.length - 1; i >= 0; i--) {
+      if (!dataChunks[i]) continue;
+      try {
+        return JSON.parse(dataChunks[i]);
+      } catch {
+        // continue
+      }
+    }
+    throw new Error(`Could not parse JSON-RPC payload from SSE response: ${trimmed.slice(0, 300)}`);
+  }
+  return JSON.parse(trimmed);
+}
+
+async function mcpRequest(method, params = undefined, opts = {}) {
+  const {
+    isNotification = false,
+    sessionId = ctx.mcpSessionId,
+    token = undefined,
+    expectedStatus = null,
+  } = opts;
+
+  const payload = { jsonrpc: "2.0", method };
+  if (!isNotification) {
+    payload.id = ctx.rpcId++;
+  }
+  if (params !== undefined) {
+    payload.params = params;
+  }
+
+  const headers = authHeaders(
+    {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    token
+  );
+  if (sessionId) {
+    headers["Mcp-Session-Id"] = sessionId;
+  }
+
+  const res = await fetch(`${BRAIN_URL}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  const returnedSession = res.headers.get("mcp-session-id");
+  if (returnedSession && !opts.ignoreSessionUpdate) {
+    ctx.mcpSessionId = returnedSession;
+  }
+
+  const text = await res.text();
+  const contentType = res.headers.get("content-type") || "";
+
+  if (expectedStatus !== null) {
+    const allowed = Array.isArray(expectedStatus) ? expectedStatus : [expectedStatus];
+    assert.ok(
+      allowed.includes(res.status),
+      `MCP ${method} expected status ${allowed.join("|")}, got ${res.status}. Body: ${text.slice(0, 500)}`
+    );
+  }
+
+  if (isNotification && (res.status === 202 || res.status === 204 || !text.trim())) {
+    return { status: res.status, headers: res.headers, rpc: null };
+  }
+
+  let rpc = null;
+  if (text.trim()) {
+    try {
+      rpc = parseSseOrJson(text, contentType);
+    } catch {
+      rpc = null;
+    }
+  }
+
+  return { status: res.status, headers: res.headers, text, rpc };
+}
+
+function parseMcpToolResult(rpcResponse, toolName) {
+  assert.ok(rpcResponse, `MCP ${toolName} returned empty RPC body`);
+  assert.equal(rpcResponse.error, undefined, `MCP ${toolName} returned JSON-RPC error: ${JSON.stringify(rpcResponse.error)}`);
+  assert.ok(rpcResponse.result, `MCP ${toolName} missing result: ${JSON.stringify(rpcResponse)}`);
+  assert.notEqual(
+    rpcResponse.result.isError,
+    true,
+    `MCP ${toolName} returned tool error: ${JSON.stringify(rpcResponse.result)}`
+  );
+
+  const content = rpcResponse.result.content || [];
+  const rawText = content
+    .filter((c) => c && c.type === "text" && typeof c.text === "string")
+    .map((c) => c.text)
+    .join("\n");
+
+  let parsed = null;
+  if (rpcResponse.result.structuredContent && typeof rpcResponse.result.structuredContent === "object") {
+    parsed = rpcResponse.result.structuredContent;
+  } else if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = { text: rawText };
+    }
+  } else {
+    parsed = rpcResponse.result;
+  }
+
+  return { parsed, rawText, result: rpcResponse.result };
+}
+
+async function mcpToolCall(name, args = {}, opts = {}) {
+  const res = await mcpRequest("tools/call", { name, arguments: args }, { expectedStatus: 200, ...opts });
+  return parseMcpToolResult(res.rpc, name);
+}
+
+function runDockerPsql(sql) {
+  const cmd = `psql -U "\${POSTGRES_USER:-brain}" -d "\${POSTGRES_DB:-brain}" -tAc ${JSON.stringify(sql)}`;
+  const out = execFileSync("docker", ["compose", "exec", "-T", "db", "sh", "-c", cmd], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return out.trim();
+}
+
+function base64Url(buf) {
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
+  return sorted[Math.max(0, idx)];
+}
+
+function tokenizeWords(text) {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3)
+  );
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ============================================================================
+// Group 1: Health & Status + Auth Bootstrap
+// ============================================================================
+async function suiteHealthAndStatus() {
+  log("\n=== 1. Health & Status ===");
+
+  await runTest("GET /api/health confirms DB & pgvectorscale", async () => {
+    const { json } = await httpJson("/api/health", { expectedStatus: 200, token: "" });
+    assert.equal(json.status, "ok", `Expected status=ok, got ${JSON.stringify(json)}`);
+    assert.equal(json.db, "connected", `Expected db=connected, got ${JSON.stringify(json)}`);
+    assert.equal(json.pgvectorscale, true, `Expected pgvectorscale=true, got ${JSON.stringify(json)}`);
+    return `status=${json.status}, pgvectorscale=${json.pgvectorscale}`;
+  });
+
+  await runTest("GET /api/auth/me detects auth_mode & establishes session if secured", async () => {
+    const { json } = await httpJson("/api/auth/me", { expectedStatus: 200 });
+    assert.ok(
+      json.auth_mode === "local_open" || json.auth_mode === "secured",
+      `Unexpected auth_mode: ${JSON.stringify(json)}`
+    );
+    ctx.authMode = json.auth_mode;
+
+    if (ctx.authMode === "secured" && !ctx.bearerToken) {
+      assert.ok(
+        ADMIN_PASSCODE,
+        "Server is in AUTH_MODE=secured; set ADMIN_PASSCODE or BRAIN_API_KEY to authenticate E2E suite"
+      );
+      const login = await httpJson("/api/auth/login", {
+        method: "POST",
+        body: { passcode: ADMIN_PASSCODE },
+        token: "",
+        expectedStatus: 200,
+      });
+      const tok = login.json?.token || login.json?.session_token || login.json?.access_token;
+      assert.ok(tok, `POST /api/auth/login did not return token: ${login.text}`);
+      ctx.bearerToken = tok;
+    }
+
+    return `auth_mode=${ctx.authMode}, authenticated=${Boolean(json.authenticated || ctx.bearerToken)}`;
+  });
+
+  await runTest("GET /api/status returns queue & entity counts", async () => {
+    const { json } = await httpJson("/api/status", { expectedStatus: 200 });
+    assert.ok(json.auth_mode, "missing auth_mode");
+    assert.ok(json.embedding_provider, "missing embedding_provider");
+    assert.ok(json.queue && typeof json.queue.pending_memories === "number", `invalid queue: ${JSON.stringify(json.queue)}`);
+    assert.ok(typeof json.queue.ready_memories === "number", "missing queue.ready_memories");
+    assert.ok(typeof json.queue.failed_memories === "number", "missing queue.failed_memories");
+    assert.ok(json.counts && typeof json.counts.memories === "number", `invalid counts: ${JSON.stringify(json.counts)}`);
+    return `provider=${json.embedding_provider} (${json.embedding_model || "default"}), memories=${json.counts.memories}`;
+  });
+}
+
+// ============================================================================
+// Group 2: Postgres DiskANN Index Verification
+// ============================================================================
+async function suitePostgresDiskann() {
+  log("\n=== 2. Postgres Extensions & pgvectorscale DiskANN Indexes ===");
+  if (SKIP_DOCKER_PSQL) {
+    skipTest("Postgres extensions & DiskANN verification", "SKIP_DOCKER_PSQL=1");
+    return;
+  }
+
+  await runTest("Postgres has vector, vectorscale & pgcrypto extensions", async () => {
+    const out = runDockerPsql(
+      "SELECT extname FROM pg_extension WHERE extname IN ('vector','vectorscale','pgcrypto') ORDER BY extname;"
+    );
+    const exts = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    for (const req of ["pgcrypto", "vector", "vectorscale"]) {
+      assert.ok(exts.includes(req), `Missing Postgres extension '${req}'. Found: ${exts.join(", ")}`);
+    }
+    return `extensions=[${exts.join(", ")}]`;
+  });
+
+  await runTest("Postgres has DiskANN indexes on memories & graph_nodes plus GIN FTS index", async () => {
+    const diskannOut = runDockerPsql(
+      "SELECT tablename || ':' || indexname FROM pg_indexes WHERE indexdef ILIKE '%USING diskann%' ORDER BY tablename, indexname;"
+    );
+    const diskannIndexes = diskannOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    assert.ok(
+      diskannIndexes.some((x) => x.startsWith("memories:")),
+      `Missing DiskANN index on memories table. Found: ${diskannIndexes.join(", ")}`
+    );
+    assert.ok(
+      diskannIndexes.some((x) => x.startsWith("graph_nodes:")),
+      `Missing DiskANN index on graph_nodes table. Found: ${diskannIndexes.join(", ")}`
+    );
+
+    const ginOut = runDockerPsql(
+      "SELECT indexname FROM pg_indexes WHERE tablename = 'memories' AND indexdef ILIKE '%USING gin%';"
+    );
+    const ginIndexes = ginOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    assert.ok(ginIndexes.length >= 1, "Missing GIN full-text index on memories");
+
+    return `diskann=[${diskannIndexes.join(", ")}], gin=[${ginIndexes.join(", ")}]`;
+  });
+
+  await runTest("Postgres has exact zero-duplicate canonical indexes & embedding_claimed_at columns", async () => {
+    const colOut = runDockerPsql(
+      "SELECT table_name || '.' || column_name FROM information_schema.columns WHERE table_schema='public' AND column_name='embedding_claimed_at' ORDER BY table_name;"
+    );
+    const cols = colOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    assert.deepEqual(
+      cols,
+      ["graph_nodes.embedding_claimed_at", "memories.embedding_claimed_at"],
+      `Missing embedding_claimed_at columns. Found: ${cols.join(", ")}`
+    );
+
+    const expectedCanonical = [
+      "idx_memories_embedding_diskann",
+      "idx_graph_nodes_embedding_diskann",
+      "idx_memories_search_tsv",
+      "idx_threads_date_topic",
+      "idx_threads_date_updated",
+      "idx_threads_topic_id",
+      "idx_threads_last_agent",
+      "idx_threads_updated_at",
+      "idx_memories_date_topic_agent",
+      "idx_memories_thread_turn",
+      "idx_memories_topic_id",
+      "idx_memories_source_agent",
+      "idx_memories_created_at",
+      "idx_memories_pending_embedding",
+      "idx_graph_nodes_pending_embedding",
+      "idx_graph_nodes_type_canonical",
+      "idx_graph_nodes_mention_count",
+      "idx_graph_edges_source_id",
+      "idx_graph_edges_target_id",
+      "idx_graph_edges_evidence_memory",
+      "idx_memory_entities_node_id",
+      "idx_oauth_codes_expires",
+      "idx_oauth_tokens_client",
+      "idx_oauth_tokens_expires",
+      "idx_activity_events_created_at",
+    ];
+
+    const idxOut = runDockerPsql(
+      "SELECT indexname FROM pg_indexes WHERE schemaname='public' AND indexname LIKE 'idx_%' ORDER BY indexname;"
+    );
+    const actualIndexes = idxOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    for (const name of expectedCanonical) {
+      assert.ok(actualIndexes.includes(name), `Missing canonical index '${name}'`);
+    }
+    assert.equal(
+      actualIndexes.length,
+      expectedCanonical.length,
+      `Expected exactly ${expectedCanonical.length} canonical idx_* indexes (zero duplicates), found ${actualIndexes.length}: ${actualIndexes.join(", ")}`
+    );
+
+    // Also verify zero duplicate index expressions on the same table
+    const dupOut = runDockerPsql(
+      "SELECT tablename || ':' || regexp_replace(indexdef, 'INDEX [^ ]+ ON', 'INDEX ON') FROM pg_indexes WHERE schemaname='public' AND indexname LIKE 'idx_%';"
+    );
+    const normalizedDefs = dupOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    assert.equal(
+      new Set(normalizedDefs).size,
+      normalizedDefs.length,
+      `Duplicate index definitions detected in pg_indexes!`
+    );
+
+    return `${actualIndexes.length} canonical indexes (0 duplicates) + embedding_claimed_at verified`;
+  });
+}
+
+// ============================================================================
+// Group 3: Full MCP Streamable HTTP Lifecycle
+// ============================================================================
+async function suiteMcpLifecycle() {
+  log("\n=== 3. MCP Streamable HTTP Lifecycle (POST /mcp) ===");
+
+  await runTest("MCP initialize + notifications/initialized + ping", async () => {
+    const init = await mcpRequest(
+      "initialize",
+      {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "brain-e2e-verifier", version: "1.0.0" },
+      },
+      { expectedStatus: 200 }
+    );
+    assert.ok(init.rpc?.result?.protocolVersion, `Missing protocolVersion: ${JSON.stringify(init.rpc)}`);
+    assert.ok(init.rpc?.result?.serverInfo?.name, `Missing serverInfo: ${JSON.stringify(init.rpc)}`);
+    assert.ok(init.rpc?.result?.capabilities?.tools, "Missing tools capability");
+    assert.ok(init.rpc?.result?.capabilities?.prompts, "Missing prompts capability");
+    assert.ok(init.rpc?.result?.capabilities?.resources, "Missing resources capability");
+
+    await mcpRequest("notifications/initialized", {}, { isNotification: true, expectedStatus: [200, 202, 204] });
+
+    const ping = await mcpRequest("ping", {}, { expectedStatus: 200 });
+    assert.equal(ping.rpc?.error, undefined, `MCP ping failed: ${JSON.stringify(ping.rpc)}`);
+
+    return `protocol=${init.rpc.result.protocolVersion}, session=${ctx.mcpSessionId || "stateless"}`;
+  });
+
+  await runTest("MCP tools/list exposes all 7 Brain tools with schemas", async () => {
+    const res = await mcpRequest("tools/list", {}, { expectedStatus: 200 });
+    const tools = res.rpc?.result?.tools || [];
+    const names = tools.map((t) => t.name);
+    const expectedTools = [
+      "memory_recall",
+      "memory_resume",
+      "memory_store_turn",
+      "memory_update_handoff",
+      "memory_graph_query",
+      "memory_list_timeline",
+      "memory_manage",
+    ];
+    for (const toolName of expectedTools) {
+      assert.ok(names.includes(toolName), `Missing MCP tool '${toolName}'. Found: ${names.join(", ")}`);
+      const def = tools.find((t) => t.name === toolName);
+      assert.ok(def.inputSchema && def.inputSchema.type === "object", `Tool ${toolName} missing object inputSchema`);
+    }
+    return `7/7 tools verified`;
+  });
+
+  await runTest("MCP prompts/list & prompts/get expose all 3 prompts", async () => {
+    const res = await mcpRequest("prompts/list", {}, { expectedStatus: 200 });
+    const prompts = res.rpc?.result?.prompts || [];
+    const names = prompts.map((p) => p.name);
+    for (const p of ["brain-loop", "brain-resume", "brain-handoff"]) {
+      assert.ok(names.includes(p), `Missing MCP prompt '${p}'. Found: ${names.join(", ")}`);
+    }
+
+    const got = await mcpRequest(
+      "prompts/get",
+      { name: "brain-resume", arguments: { topic: "quantum-compiler" } },
+      { expectedStatus: 200 }
+    );
+    const messages = got.rpc?.result?.messages || [];
+    assert.ok(messages.length >= 1, `prompts/get returned no messages: ${JSON.stringify(got.rpc)}`);
+    return `prompts=[${names.join(", ")}]`;
+  });
+
+  await runTest("MCP resources/list & resources/read expose all 3 resources", async () => {
+    const res = await mcpRequest("resources/list", {}, { expectedStatus: 200 });
+    const resources = res.rpc?.result?.resources || [];
+    const uris = resources.map((r) => r.uri);
+    for (const u of ["brain://timeline/recent", "brain://handoff/latest", "brain://topics"]) {
+      assert.ok(uris.includes(u), `Missing MCP resource '${u}'. Found: ${uris.join(", ")}`);
+    }
+
+    const readRes = await mcpRequest("resources/read", { uri: "brain://topics" }, { expectedStatus: 200 });
+    const contents = readRes.rpc?.result?.contents || [];
+    assert.ok(contents.length >= 1, `resources/read returned no contents: ${JSON.stringify(readRes.rpc)}`);
+    return `resources=[${uris.join(", ")}]`;
+  });
+}
+
+// ============================================================================
+// Group 4: Cross-Agent Conversation Continuity, Embeddings, Semantic Recall & Graph
+// ============================================================================
+async function suiteCrossAgentContinuity() {
+  log("\n=== 4. Cross-Agent Continuity, Real ONNX Embeddings, Semantic Recall & Graph ===");
+
+  await runTest("Turn 1 (chatgpt): memory_store_turn creates topic, thread, entities & relations", async () => {
+    const { parsed } = await mcpToolCall("memory_store_turn", {
+      source_agent: "chatgpt",
+      topic: "quantum-compiler",
+      thread_title: `Fault-Tolerant Quantum Compiler Architecture (${RUN_ID})`,
+      model: "gpt-4.1",
+      user_message:
+        "Let's design a fault-tolerant compiler pipeline for planar surface codes on superconducting qubits using magic state distillation and lattice surgery.",
+      assistant_message:
+        "We should introduce a ZX-calculus T-gate reduction pass before lattice surgery scheduling, targeting planar surface code distance d=15 mapped onto a heavy-hex topology.",
+      summary: "Initial surface-code quantum compiler architecture with ZX-calculus optimization",
+      tags: ["quantum", "compiler", "surface-code", RUN_ID],
+      handoff: {
+        current_goal: "Design fault-tolerant lattice surgery compiler pipeline",
+        key_decisions: [
+          "Use ZX-calculus for T-gate reduction",
+          "Target planar surface code distance d=15",
+        ],
+        open_next_steps: [
+          "Benchmark routing overhead on heavy-hex topology",
+          "Evaluate decoder latency budget",
+        ],
+        summary: "Initial architecture for surface-code quantum compiler",
+      },
+      entities: [
+        {
+          name: "ZX-Calculus Optimizer",
+          node_type: "concept",
+          description: "Graph-based Clifford+T circuit simplification pass",
+        },
+        {
+          name: "Surface Code d15",
+          node_type: "project",
+          description: "Planar topological error correction layout",
+        },
+        {
+          name: "Heavy-Hex Topology",
+          node_type: "entity",
+          description: "Sparse superconducting qubit connectivity graph",
+        },
+      ],
+      relations: [
+        {
+          source: "ZX-Calculus Optimizer",
+          source_type: "concept",
+          relation: "optimizes_for",
+          target: "Surface Code d15",
+          target_type: "project",
+        },
+        {
+          source: "Surface Code d15",
+          source_type: "project",
+          relation: "mapped_onto",
+          target: "Heavy-Hex Topology",
+          target_type: "entity",
+        },
+      ],
+    });
+
+    assert.ok(parsed.thread_id, `Missing thread_id in response: ${JSON.stringify(parsed)}`);
+    assert.ok(Array.isArray(parsed.memory_ids) && parsed.memory_ids.length >= 1, `Missing memory_ids: ${JSON.stringify(parsed)}`);
+    assert.ok((parsed.graph_nodes_upserted ?? 0) >= 3, `Expected >=3 graph nodes upserted: ${JSON.stringify(parsed)}`);
+    assert.ok((parsed.graph_edges_upserted ?? 0) >= 2, `Expected >=2 graph edges upserted: ${JSON.stringify(parsed)}`);
+
+    ctx.quantumThreadId = parsed.thread_id;
+    ctx.quantumTopicId = parsed.topic_id || null;
+    ctx.quantumMemoryIds.push(...parsed.memory_ids);
+    return `thread=${parsed.thread_id.slice(0, 8)}, memories=${parsed.memory_ids.length}, latency=${parsed.latency_ms}ms`;
+  });
+
+  await runTest("Turn 2 (claude): continues same thread, updates decisions/next_steps & graph", async () => {
+    assert.ok(ctx.quantumThreadId, "Requires Turn 1 thread_id");
+    const { parsed } = await mcpToolCall("memory_store_turn", {
+      source_agent: "claude",
+      topic: "quantum-compiler",
+      thread_id: ctx.quantumThreadId,
+      model: "claude-sonnet-4",
+      user_message:
+        "Now let's specify the real-time cryogenic syndrome decoder latency budget to prevent backlog divergence.",
+      assistant_message:
+        "Implement a Union-Find decoder in pipelined FPGA logic sustaining under 400 nanoseconds per syndrome measurement round, and validate logical error thresholds using Stim Monte Carlo simulations.",
+      summary: "Selected 400ns pipelined Union-Find FPGA syndrome decoder and Stim validation",
+      tags: ["decoder", "fpga", "union-find", RUN_ID],
+      handoff: {
+        current_goal: "Design fault-tolerant lattice surgery compiler pipeline and sub-400ns FPGA decoder",
+        key_decisions: [
+          "Use ZX-calculus for T-gate reduction",
+          "Target planar surface code distance d=15",
+          "Adopt Union-Find FPGA decoder under 400ns per round",
+        ],
+        open_next_steps: [
+          "Synthesize Verilog prototype for Union-Find decoder",
+          "Verify logical error rate via Stim",
+        ],
+        summary: "Compiler architecture plus sub-400ns Union-Find FPGA decoder specification",
+      },
+      entities: [
+        {
+          name: "Union-Find FPGA Decoder",
+          node_type: "concept",
+          description: "Pipelined hardware syndrome decoder running below 400ns",
+        },
+        {
+          name: "Stim Simulator",
+          node_type: "entity",
+          description: "Fast stabilizer circuit simulator for threshold benchmarks",
+        },
+      ],
+      relations: [
+        {
+          source: "Surface Code d15",
+          source_type: "project",
+          relation: "decoded_by",
+          target: "Union-Find FPGA Decoder",
+          target_type: "concept",
+        },
+        {
+          source: "Union-Find FPGA Decoder",
+          source_type: "concept",
+          relation: "validated_with",
+          target: "Stim Simulator",
+          target_type: "entity",
+        },
+      ],
+    });
+
+    assert.equal(parsed.thread_id, ctx.quantumThreadId, "Turn 2 did not attach to existing thread_id");
+    assert.ok(Array.isArray(parsed.memory_ids) && parsed.memory_ids.length >= 1, "Turn 2 returned no memory_ids");
+    ctx.quantumMemoryIds.push(...parsed.memory_ids);
+    return `attached to thread=${ctx.quantumThreadId.slice(0, 8)}, nodes_upserted=${parsed.graph_nodes_upserted}`;
+  });
+
+  await runTest("memory_update_handoff updates thread handoff cleanly", async () => {
+    assert.ok(ctx.quantumThreadId, "Requires quantum thread_id");
+    const { parsed } = await mcpToolCall("memory_update_handoff", {
+      thread_id: ctx.quantumThreadId,
+      open_next_steps: [
+        "Synthesize Verilog prototype for Union-Find decoder",
+        "Verify logical error rate via Stim",
+        "Profile heavy-hex SWAP routing depth",
+      ],
+    });
+    assert.ok(parsed, "memory_update_handoff returned empty payload");
+    return `handoff updated`;
+  });
+
+  await runTest("Turn 3 (antigravity): memory_resume returns complete cross-agent handoff brief", async () => {
+    assert.ok(ctx.quantumThreadId, "Requires quantum thread_id");
+    const { parsed, rawText } = await mcpToolCall("memory_resume", {
+      topic: "quantum-compiler",
+      thread_id: ctx.quantumThreadId,
+      target_agent: "antigravity",
+      recent_turns: 8,
+    });
+
+    const blob = `${rawText}\n${JSON.stringify(parsed)}`.toLowerCase();
+    assert.ok(blob.includes("chatgpt"), `Handoff brief missing chatgpt provenance: ${blob.slice(0, 400)}`);
+    assert.ok(blob.includes("claude"), `Handoff brief missing claude provenance: ${blob.slice(0, 400)}`);
+    assert.ok(blob.includes("union-find"), "Handoff brief missing updated Union-Find decision");
+    assert.ok(blob.includes("stim"), "Handoff brief missing Stim next step");
+    assert.ok(blob.includes("heavy-hex"), "Handoff brief missing updated SWAP routing next step / entity");
+    assert.ok(blob.includes("zx-calculus"), "Handoff brief missing Turn 1 context / graph node");
+
+    if (typeof parsed === "object" && parsed.handoff_brief) {
+      assert.ok(parsed.handoff_brief.length > 100, "handoff_brief markdown is unexpectedly short");
+    }
+    return `ChatGPT + Claude provenance, goal/decisions/next_steps, turns & graph nodes verified`;
+  });
+
+  await runTest("Store dedicated zero-keyword-overlap memory & private memory for recall/manage tests", async () => {
+    const semanticStore = await mcpToolCall("memory_store_turn", {
+      source_agent: "grok",
+      topic: `nature-journal-${RUN_ID}`,
+      thread_title: `Autumn Meadow Notes (${RUN_ID})`,
+      content:
+        "My golden retriever puppy loves chasing tennis balls across the emerald meadow behind our farmhouse every crisp autumn sunrise.",
+      summary: "Golden retriever playing with tennis balls in the autumn meadow at sunrise",
+      tags: ["semantic-probe", RUN_ID],
+    });
+    assert.ok(semanticStore.parsed.memory_ids?.length >= 1, "Failed to store semantic probe memory");
+    ctx.semanticMemoryId = semanticStore.parsed.memory_ids[0];
+
+    const privateStore = await mcpToolCall("memory_store_turn", {
+      source_agent: "cursor",
+      topic: "quantum-compiler",
+      thread_id: ctx.quantumThreadId,
+      content: `Confidential off-the-record canary secret token ${RUN_ID}-cobalt-orchid`,
+      is_private: true,
+      tags: ["private-probe"],
+    });
+    assert.ok(privateStore.parsed.memory_ids?.length >= 1, "Failed to store private probe memory");
+    ctx.privateMemoryId = privateStore.parsed.memory_ids[0];
+
+    const throwaway = await mcpToolCall("memory_store_turn", {
+      source_agent: "windsurf",
+      topic: "quantum-compiler",
+      thread_id: ctx.quantumThreadId,
+      content: `Temporary throwaway note to test deletion ${RUN_ID}`,
+    });
+    ctx.throwawayMemoryId = throwaway.parsed.memory_ids[0];
+
+    return `stored semantic=${ctx.semanticMemoryId.slice(0, 8)}, private=${ctx.privateMemoryId.slice(0, 8)}`;
+  });
+
+  await runTest("Background local ONNX worker generates real 384-dim embeddings (embedding_status='ready')", async () => {
+    const deadline = Date.now() + EMBEDDING_WAIT_MS;
+    let lastStatus = null;
+
+    while (Date.now() < deadline) {
+      const { json } = await httpJson("/api/status", { expectedStatus: 200 });
+      lastStatus = json;
+      const pending = json.queue.pending_memories + json.queue.pending_nodes;
+      if (json.queue.ready_memories >= 3 && pending === 0) {
+        break;
+      }
+      await sleep(1000);
+    }
+
+    assert.ok(lastStatus, "Failed to fetch /api/status");
+    assert.equal(
+      lastStatus.queue.failed_memories,
+      0,
+      `Embedding worker reported failed_memories=${lastStatus.queue.failed_memories}`
+    );
+    assert.ok(
+      lastStatus.queue.ready_memories >= 3 && lastStatus.queue.pending_memories === 0,
+      `Timed out after ${EMBEDDING_WAIT_MS}ms waiting for embeddings. Queue: ${JSON.stringify(lastStatus.queue)}`
+    );
+
+    let dimsInfo = `ready=${lastStatus.queue.ready_memories}`;
+    if (!SKIP_DOCKER_PSQL && ctx.semanticMemoryId) {
+      const out = runDockerPsql(
+        `SELECT embedding_status || ':' || vector_dims(embedding) FROM memories WHERE id = '${ctx.semanticMemoryId}';`
+      );
+      assert.equal(out, "ready:384", `Expected ready:384 in Postgres for ${ctx.semanticMemoryId}, got '${out}'`);
+      dimsInfo += `, postgres_verified=${out}`;
+    }
+    return dimsInfo;
+  });
+
+  await runTest("memory_recall finds memory via pure semantic DiskANN vector search (0 shared keywords)", async () => {
+    const storedContent =
+      "My golden retriever puppy loves chasing tennis balls across the emerald meadow behind our farmhouse every crisp autumn sunrise.";
+    const semanticQuery = "canine playing fetch outdoors during early morning";
+
+    // Prove mathematically there is ZERO keyword overlap (words >= 3 chars)
+    const contentTokens = tokenizeWords(storedContent);
+    const queryTokens = tokenizeWords(semanticQuery);
+    const overlap = [...queryTokens].filter((t) => contentTokens.has(t));
+    assert.equal(overlap.length, 0, `Test bug: unexpected keyword overlap: ${overlap.join(", ")}`);
+
+    const { parsed, rawText } = await mcpToolCall("memory_recall", {
+      query: semanticQuery,
+      limit: 5,
+    });
+
+    const haystack = `${rawText}\n${JSON.stringify(parsed)}`.toLowerCase();
+    assert.ok(
+      haystack.includes("golden retriever") || haystack.includes(ctx.semanticMemoryId),
+      `Semantic recall failed to retrieve zero-keyword-overlap memory for query "${semanticQuery}". Response: ${haystack.slice(0, 600)}`
+    );
+    return `0 shared keywords, matched golden retriever memory via DiskANN`;
+  });
+
+  await runTest("memory_graph_query traverses multi-hop graph (2 hops) with evidence memories", async () => {
+    const { parsed, rawText } = await mcpToolCall("memory_graph_query", {
+      entity: "ZX-Calculus Optimizer",
+      hops: 2,
+      depth: 2,
+    });
+
+    const blob = `${rawText}\n${JSON.stringify(parsed)}`.toLowerCase();
+    assert.ok(blob.includes("surface code d15"), `1-hop neighbor missing: ${blob.slice(0, 500)}`);
+    assert.ok(
+      blob.includes("union-find fpga decoder") || blob.includes("heavy-hex topology"),
+      `2-hop neighbor missing from multi-hop traversal: ${blob.slice(0, 500)}`
+    );
+    const nodes = parsed.nodes || [];
+    const edges = parsed.edges || [];
+    const evidence = parsed.evidence_memories || [];
+    assert.ok(nodes.length >= 3, `Expected >=3 nodes in 2-hop subgraph, got ${nodes.length}`);
+    assert.ok(edges.length >= 2, `Expected >=2 edges in 2-hop subgraph, got ${edges.length}`);
+    assert.ok(evidence.length >= 1, `Expected >=1 evidence memory, got ${evidence.length}`);
+    return `nodes=${nodes.length}, edges=${edges.length}, evidence=${evidence.length}`;
+  });
+
+  await runTest("memory_list_timeline & memory_manage (pin, unpin, privacy, update, delete)", async () => {
+    const tl = await mcpToolCall("memory_list_timeline", {
+      topic: "quantum-compiler",
+      limit: 20,
+    });
+    const tlBlob = `${tl.rawText}\n${JSON.stringify(tl.parsed)}`.toLowerCase();
+    assert.ok(tlBlob.includes("quantum"), "memory_list_timeline missing quantum-compiler");
+
+    // Verify private memory is hidden by default and visible with include_private: true
+    const recallPublic = await mcpToolCall("memory_recall", {
+      query: `${RUN_ID}-cobalt-orchid`,
+      include_private: false,
+      limit: 10,
+    });
+    assert.ok(
+      !`${recallPublic.rawText}\n${JSON.stringify(recallPublic.parsed)}`.includes(`${RUN_ID}-cobalt-orchid`),
+      "Private memory leaked when include_private=false!"
+    );
+
+    const recallPrivate = await mcpToolCall("memory_recall", {
+      query: `${RUN_ID}-cobalt-orchid`,
+      include_private: true,
+      limit: 10,
+    });
+    assert.ok(
+      `${recallPrivate.rawText}\n${JSON.stringify(recallPrivate.parsed)}`.includes(`${RUN_ID}-cobalt-orchid`),
+      "Private memory not returned when include_private=true!"
+    );
+
+    // Verify memory_resume excludes private memories on the thread by default
+    const resumePublic = await mcpToolCall("memory_resume", {
+      thread_id: ctx.quantumThreadId,
+      recent_turns: 20,
+    });
+    assert.ok(
+      !`${resumePublic.rawText}\n${JSON.stringify(resumePublic.parsed)}`.includes(`${RUN_ID}-cobalt-orchid`),
+      "Private memory leaked in memory_resume!"
+    );
+
+    // Verify a private-only thread is hidden from default GET /api/timeline
+    const privThreadTitle = `Private Only Vault ${RUN_ID}`;
+    const privOnly = await mcpToolCall("memory_store_turn", {
+      source_agent: "cursor",
+      topic: `private-vault-${RUN_ID}`,
+      thread_title: privThreadTitle,
+      content: `Top secret vault note ${RUN_ID}`,
+      is_private: true,
+    });
+    const privOnlyThreadId = privOnly.parsed?.thread_id;
+    const timelineDefault = await httpJson("/api/timeline", { expectedStatus: 200 });
+    assert.ok(
+      !timelineDefault.text.includes(privThreadTitle),
+      "Private-only thread leaked in default GET /api/timeline!"
+    );
+    if (privOnlyThreadId) {
+      await httpJson(`/api/threads/${privOnlyThreadId}`, { method: "DELETE", expectedStatus: [200, 204] });
+    }
+
+    // Pin -> verify -> unpin
+    const targetMem = ctx.quantumMemoryIds[0];
+    await mcpToolCall("memory_manage", { action: "pin", memory_id: targetMem });
+    let threadDetail = await httpJson(`/api/threads/${ctx.quantumThreadId}`, { expectedStatus: 200 });
+    let memRow = (threadDetail.json.memories || []).find((m) => m.id === targetMem);
+    assert.equal(memRow?.pinned, true, "Memory was not pinned after memory_manage(pin)");
+
+    await mcpToolCall("memory_manage", { action: "unpin", memory_id: targetMem });
+    threadDetail = await httpJson(`/api/threads/${ctx.quantumThreadId}`, { expectedStatus: 200 });
+    memRow = (threadDetail.json.memories || []).find((m) => m.id === targetMem);
+    assert.equal(memRow?.pinned, false, "Memory was not unpinned after memory_manage(unpin)");
+
+    // Toggle private via memory_manage
+    await mcpToolCall("memory_manage", {
+      action: "set_private",
+      memory_id: ctx.privateMemoryId,
+      is_private: false,
+    });
+    await mcpToolCall("memory_manage", {
+      action: "set_private",
+      memory_id: ctx.privateMemoryId,
+      is_private: true,
+    });
+
+    // Update & delete throwaway memory
+    await mcpToolCall("memory_manage", {
+      action: "update_memory",
+      memory_id: ctx.throwawayMemoryId,
+      content: `Updated throwaway content ${RUN_ID}`,
+    });
+    await mcpToolCall("memory_manage", {
+      action: "delete_memory",
+      memory_id: ctx.throwawayMemoryId,
+    });
+    threadDetail = await httpJson(`/api/threads/${ctx.quantumThreadId}`, { expectedStatus: 200 });
+    assert.ok(
+      !(threadDetail.json.memories || []).some((m) => m.id === ctx.throwawayMemoryId),
+      "Deleted throwaway memory still present in thread"
+    );
+
+    return `timeline + privacy filter + pin/unpin/update/delete verified`;
+  });
+}
+
+// ============================================================================
+// Group 5: scripts/brain-mcp-stdio.mjs E2E Test
+// ============================================================================
+async function suiteStdioBridge() {
+  log("\n=== 5. Stdio MCP Bridge (scripts/brain-mcp-stdio.mjs) ===");
+  const scriptPath = path.join(REPO_ROOT, "scripts", "brain-mcp-stdio.mjs");
+  if (SKIP_STDIO) {
+    skipTest("scripts/brain-mcp-stdio.mjs E2E", "SKIP_STDIO=1");
+    return;
+  }
+
+  await runTest("brain-mcp-stdio.mjs --self-test exits 0", async () => {
+    assert.ok(fs.existsSync(scriptPath), `Missing ${scriptPath}`);
+    execFileSync(process.execPath, [scriptPath, "--self-test"], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, BRAIN_URL },
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    return `--self-test OK`;
+  });
+
+  await runTest("brain-mcp-stdio.mjs handles initialize -> tools/list -> memory_list_timeline over stdio", async () => {
+    const child = spawn(process.execPath, [scriptPath], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        BRAIN_URL,
+        ...(ctx.bearerToken ? { BRAIN_API_KEY: ctx.bearerToken } : {}),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stderrBuf = "";
+    let stdoutBuf = "";
+    const responsesById = new Map();
+    const waiters = new Map();
+
+    child.stderr.on("data", (chunk) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk.toString("utf8");
+      let nl;
+      while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(line);
+        } catch (err) {
+          throw new Error(`Invalid JSON on stdio bridge stdout: "${line}". stderr: ${stderrBuf}`);
+        }
+        if (parsed.id !== undefined) {
+          responsesById.set(parsed.id, parsed);
+          const w = waiters.get(parsed.id);
+          if (w) {
+            waiters.delete(parsed.id);
+            w.resolve(parsed);
+          }
+        }
+      }
+    });
+
+    function waitForId(id, timeoutMs = 10000) {
+      if (responsesById.has(id)) return Promise.resolve(responsesById.get(id));
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          waiters.delete(id);
+          reject(new Error(`Timeout waiting for stdio response id=${id}. stderr=${stderrBuf}`));
+        }, timeoutMs);
+        waiters.set(id, {
+          resolve: (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+        });
+      });
+    }
+
+    try {
+      // 1. initialize
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "stdio-e2e", version: "1.0.0" },
+          },
+        }) + "\n"
+      );
+      const initRes = await waitForId(1);
+      assert.ok(initRes.result?.serverInfo, `stdio initialize invalid: ${JSON.stringify(initRes)}`);
+
+      // 2. notifications/initialized (no response expected)
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
+
+      // 3. tools/list
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+      const toolsRes = await waitForId(2);
+      assert.ok((toolsRes.result?.tools || []).length >= 7, `stdio tools/list expected 7 tools: ${JSON.stringify(toolsRes)}`);
+
+      // 4. tools/call memory_list_timeline
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "memory_list_timeline", arguments: { limit: 5 } },
+        }) + "\n"
+      );
+      const tlRes = await waitForId(3);
+      assert.ok(tlRes.result?.content?.length >= 1, `stdio memory_list_timeline invalid: ${JSON.stringify(tlRes)}`);
+
+      child.stdin.end();
+      const exitCode = await new Promise((resolve) => {
+        const t = setTimeout(() => {
+          child.kill("SIGTERM");
+          resolve(-1);
+        }, 5000);
+        child.once("exit", (code) => {
+          clearTimeout(t);
+          resolve(code);
+        });
+      });
+      assert.equal(exitCode, 0, `stdio bridge exited with code ${exitCode}. stderr=${stderrBuf}`);
+      return `initialize + tools/list (${toolsRes.result.tools.length}) + memory_list_timeline OK`;
+    } finally {
+      if (!child.killed) {
+        child.kill("SIGTERM");
+      }
+    }
+  });
+}
+
+// ============================================================================
+// Group 6: REST API, Analytics, Search, Thread Merge, Handoff, Import/Export/Restore
+// ============================================================================
+async function suiteRestAndImportExport() {
+  log("\n=== 6. REST API, Search, Merge, Handoff Prompt, Import, Export & Restore ===");
+
+  await runTest("Topics, Threads, Timeline, Graph, Analytics & Setup Configs endpoints", async () => {
+    const slug = `e2e-topic-${RUN_ID}`;
+    const createdTopic = await httpJson("/api/topics", {
+      method: "POST",
+      body: { slug, name: `E2E Topic ${RUN_ID}`, description: "Created by E2E test", color: "#10b981" },
+      expectedStatus: [200, 201],
+    });
+    assert.ok(createdTopic.json?.id || createdTopic.json?.topic?.id, `POST /api/topics invalid: ${createdTopic.text}`);
+
+    const topics = await httpJson("/api/topics", { expectedStatus: 200 });
+    const topicList = Array.isArray(topics.json) ? topics.json : topics.json?.topics || [];
+    assert.ok(topicList.some((t) => t.slug === slug), "Newly created topic not listed in GET /api/topics");
+
+    const threads = await httpJson("/api/threads?limit=20", { expectedStatus: 200 });
+    assert.ok(Array.isArray(threads.json?.threads), "GET /api/threads missing threads array");
+
+    const timeline = await httpJson("/api/timeline", { expectedStatus: 200 });
+    assert.ok(Array.isArray(timeline.json?.heatmap), "GET /api/timeline missing heatmap array");
+    assert.ok(Array.isArray(timeline.json?.days), "GET /api/timeline missing days array");
+
+    const graph = await httpJson("/api/graph?limit=100", { expectedStatus: 200 });
+    assert.ok(Array.isArray(graph.json?.nodes) && graph.json.nodes.length >= 1, "GET /api/graph returned no nodes");
+    assert.ok(Array.isArray(graph.json?.edges), "GET /api/graph missing edges array");
+
+    const firstEntityNode = graph.json.nodes.find((n) => n.id && !String(n.id).startsWith("synth:")) || graph.json.nodes[0];
+    if (firstEntityNode && /^[0-9a-f-]{36}$/i.test(String(firstEntityNode.id))) {
+      const nodeDetail = await httpJson(`/api/graph/node/${firstEntityNode.id}`, { expectedStatus: 200 });
+      assert.ok(nodeDetail.json?.node, "GET /api/graph/node/:id missing node");
+      assert.ok(Array.isArray(nodeDetail.json?.neighbors), "GET /api/graph/node/:id missing neighbors");
+      assert.ok(Array.isArray(nodeDetail.json?.evidence_memories), "GET /api/graph/node/:id missing evidence_memories");
+    }
+
+    const analytics = await httpJson("/api/analytics", { expectedStatus: 200 });
+    assert.ok(analytics.json?.totals, "GET /api/analytics missing totals");
+    assert.ok(Array.isArray(analytics.json?.by_agent), "GET /api/analytics missing by_agent");
+    assert.ok(Array.isArray(analytics.json?.by_date), "GET /api/analytics missing by_date");
+    assert.ok(Array.isArray(analytics.json?.top_topics), "GET /api/analytics missing top_topics");
+
+    const setup = await httpJson(`/api/setup/configs?url=${encodeURIComponent(BRAIN_URL)}`, { expectedStatus: 200 });
+    const setupText = JSON.stringify(setup.json).toLowerCase();
+    for (const agent of ["antigravity", "claude", "chatgpt", "grok", "cursor"]) {
+      assert.ok(setupText.includes(agent), `GET /api/setup/configs missing agent '${agent}'`);
+    }
+
+    return `topics=${topicList.length}, graph_nodes=${graph.json.nodes.length}, agents=${analytics.json.by_agent.length}`;
+  });
+
+  await runTest("POST /api/search supports hybrid, vector, keyword & graph modes with score breakdown", async () => {
+    for (const mode of ["hybrid", "vector", "keyword", "graph"]) {
+      const res = await httpJson("/api/search", {
+        method: "POST",
+        body: { query: "Union-Find FPGA decoder", mode, limit: 5 },
+        expectedStatus: 200,
+      });
+      assert.ok(Array.isArray(res.json?.results), `mode=${mode} missing results array`);
+      assert.ok(Array.isArray(res.json?.matched_nodes), `mode=${mode} missing matched_nodes array`);
+      if (mode === "hybrid" || mode === "keyword") {
+        assert.ok(res.json.results.length >= 1, `mode=${mode} returned 0 results`);
+        const top = res.json.results[0];
+        assert.ok(top.memory?.id, `mode=${mode} result missing memory`);
+        assert.equal(typeof top.combined_score, "number", `mode=${mode} missing numeric combined_score`);
+      }
+    }
+    return `all 4 search modes returned structured scores`;
+  });
+
+  await runTest("Thread PATCH, Handoff Prompt & Thread Merge", async () => {
+    // Create two threads via POST /api/memories
+    const m1 = await httpJson("/api/memories", {
+      method: "POST",
+      body: {
+        source_agent: "codex",
+        topic: `merge-test-${RUN_ID}`,
+        thread_title: `Merge Target Thread ${RUN_ID}`,
+        role: "turn",
+        content: `Merge target memory alpha ${RUN_ID}`,
+      },
+      expectedStatus: [200, 201],
+    });
+    const m2 = await httpJson("/api/memories", {
+      method: "POST",
+      body: {
+        source_agent: "gemini-cli",
+        topic: `merge-test-${RUN_ID}`,
+        thread_title: `Merge Source Thread ${RUN_ID}`,
+        role: "turn",
+        content: `Merge source memory beta ${RUN_ID}`,
+      },
+      expectedStatus: [200, 201],
+    });
+
+    const targetId = m1.json?.thread_id || m1.json?.memory?.thread_id;
+    const sourceId = m2.json?.thread_id || m2.json?.memory?.thread_id;
+    assert.ok(targetId && sourceId && targetId !== sourceId, `Expected 2 distinct threads, got ${targetId} & ${sourceId}`);
+
+    // PATCH target thread
+    await httpJson(`/api/threads/${targetId}`, {
+      method: "PATCH",
+      body: { current_goal: `Unified goal ${RUN_ID}` },
+      expectedStatus: 200,
+    });
+
+    // POST handoff-prompt
+    const hp = await httpJson(`/api/threads/${targetId}/handoff-prompt`, {
+      method: "POST",
+      body: { target_agent: "cursor" },
+      expectedStatus: 200,
+    });
+    const promptStr = hp.json?.prompt || hp.json?.handoff_prompt || hp.text;
+    assert.ok(promptStr && promptStr.includes(`Unified goal ${RUN_ID}`), `Handoff prompt missing goal: ${promptStr.slice(0, 300)}`);
+
+    // Merge source into target
+    await httpJson("/api/threads/merge", {
+      method: "POST",
+      body: { target_thread_id: targetId, source_thread_ids: [sourceId] },
+      expectedStatus: 200,
+    });
+
+    const merged = await httpJson(`/api/threads/${targetId}`, { expectedStatus: 200 });
+    const contents = (merged.json?.memories || []).map((m) => m.content).join("\n");
+    assert.ok(contents.includes(`alpha ${RUN_ID}`), "Merged thread missing target memory");
+    assert.ok(contents.includes(`beta ${RUN_ID}`), "Merged thread missing source memory");
+    return `merged 2 threads (${merged.json.memories.length} memories) + handoff prompt verified`;
+  });
+
+  await runTest("POST /api/import imports tests/fixtures/chatgpt-sample.json (3 conversations) & markdown", async () => {
+    const chatgptRaw = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "chatgpt-sample.json"), "utf8"));
+    const imp = await httpJson("/api/import", {
+      method: "POST",
+      body: { format: "chatgpt", data: chatgptRaw, source_agent: "chatgpt" },
+      expectedStatus: 200,
+    });
+    assert.ok((imp.json?.threads_created ?? 0) >= 3, `Expected >=3 threads_created, got ${JSON.stringify(imp.json)}`);
+    assert.ok((imp.json?.memories_created ?? 0) >= 6, `Expected >=6 memories_created, got ${JSON.stringify(imp.json)}`);
+
+    const mdImp = await httpJson("/api/import", {
+      method: "POST",
+      body: {
+        format: "markdown",
+        default_topic: `md-import-${RUN_ID}`,
+        source_agent: "claude",
+        data: `# Markdown Import Test ${RUN_ID}\n\nUser: Summarize our deployment checklist.\n\nAssistant: Verify DiskANN index health, backup snapshots, and TLS certs.`,
+      },
+      expectedStatus: 200,
+    });
+    assert.ok((mdImp.json?.memories_created ?? 0) >= 1, `Markdown import created 0 memories: ${JSON.stringify(mdImp.json)}`);
+
+    return `chatgpt: ${imp.json.threads_created} threads / ${imp.json.memories_created} memories (${imp.json.duration_ms}ms)`;
+  });
+
+  await runTest("GET /api/export (privacy filtering, JSON & Markdown) + POST /api/restore round-trip & backup fixture", async () => {
+    const mdExp = await httpJson("/api/export?format=markdown", { expectedStatus: 200 });
+    assert.ok(mdExp.text.length > 100 && mdExp.text.includes("#"), "Markdown export returned empty/invalid content");
+    assert.ok(!mdExp.text.includes(`${RUN_ID}-cobalt-orchid`), "Private memory leaked in default Markdown export!");
+
+    // Default JSON export excludes private memories
+    const jsonExpPublic = await httpJson("/api/export?format=json", { expectedStatus: 200 });
+    assert.ok(jsonExpPublic.json && Array.isArray(jsonExpPublic.json.threads), `JSON export missing threads: ${jsonExpPublic.text.slice(0, 300)}`);
+    assert.ok(Array.isArray(jsonExpPublic.json.memories), "JSON export missing memories");
+    assert.ok(
+      !jsonExpPublic.text.includes(`${RUN_ID}-cobalt-orchid`),
+      "Private memory leaked in default GET /api/export?format=json!"
+    );
+
+    // Explicit include_private=true includes private memories
+    const jsonExp = await httpJson("/api/export?format=json&include_private=true", { expectedStatus: 200 });
+    assert.ok(
+      jsonExp.text.includes(`${RUN_ID}-cobalt-orchid`),
+      "Private memory missing from GET /api/export?format=json&include_private=true!"
+    );
+
+    // Empty/invalid snapshot rejected with 400
+    await httpJson("/api/restore", {
+      method: "POST",
+      body: {},
+      expectedStatus: 400,
+    });
+
+    const beforeStatus = (await httpJson("/api/status", { expectedStatus: 200 })).json.counts;
+
+    // Idempotent restore of live export
+    await httpJson("/api/restore", {
+      method: "POST",
+      body: jsonExp.json,
+      expectedStatus: 200,
+    });
+
+    const afterIdempotent = (await httpJson("/api/status", { expectedStatus: 200 })).json.counts;
+    assert.equal(
+      afterIdempotent.memories,
+      beforeStatus.memories,
+      `Idempotent restore duplicated memories: before=${beforeStatus.memories}, after=${afterIdempotent.memories}`
+    );
+
+    // Restore static fixture brain-backup-sample.json
+    const backupFixture = JSON.parse(
+      fs.readFileSync(path.join(__dirname, "fixtures", "brain-backup-sample.json"), "utf8")
+    );
+    await httpJson("/api/restore", {
+      method: "POST",
+      body: backupFixture,
+      expectedStatus: 200,
+    });
+
+    const restoredThread = await httpJson("/api/threads/22222222-2222-4222-8222-222222222201", { expectedStatus: 200 });
+    assert.ok(
+      restoredThread.json?.thread?.title?.includes("Lock-Free Ring Buffer"),
+      `Backup fixture thread not found after restore: ${restoredThread.text.slice(0, 300)}`
+    );
+    assert.ok((restoredThread.json?.memories || []).length >= 2, "Backup fixture memories missing after restore");
+
+    return `json(pub=${jsonExpPublic.json.memories.length}, all=${jsonExp.json.memories.length}) + md(${mdExp.text.length}B) + privacy + 400 empty + idempotent restore OK`;
+  });
+}
+
+// ============================================================================
+// Group 7: Live WebSocket /ws Test
+// ============================================================================
+async function suiteWebSocket() {
+  log("\n=== 7. Live WebSocket (/ws) Event Streaming ===");
+
+  await runTest("WebSocket /ws receives live event when memory_store_turn is invoked", async () => {
+    const wsBase = BRAIN_URL.replace(/^http/, "ws");
+    let wsUrl = `${wsBase}/ws`;
+    if (ctx.bearerToken) {
+      const ticketRes = await httpJson("/api/auth/ws-ticket", { method: "POST", expectedStatus: 200 });
+      assert.ok(ticketRes.json?.ticket, `POST /api/auth/ws-ticket missing ticket: ${ticketRes.text}`);
+      wsUrl = `${wsBase}/ws?ticket=${encodeURIComponent(ticketRes.json.ticket)}`;
+    }
+
+    const ws = new WebSocket(wsUrl);
+    const received = [];
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`WebSocket connection to ${wsUrl} timed out`)), 5000);
+      ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.addEventListener("error", (ev) => {
+        clearTimeout(timer);
+        reject(new Error(`WebSocket error: ${ev.message || "connection failed"}`));
+      });
+    });
+
+    const marker = `ws-live-${RUN_ID}`;
+    let matchedEvent = null;
+
+    const eventPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`No matching WS event within 5s. Received ${received.length} events: ${JSON.stringify(received.slice(0, 3))}`)),
+        5000
+      );
+      ws.addEventListener("message", (ev) => {
+        const raw = typeof ev.data === "string" ? ev.data : String(ev.data);
+        received.push(raw);
+        if (raw.includes(marker) || raw.includes("antigravity")) {
+          matchedEvent = raw;
+          clearTimeout(timer);
+          resolve(raw);
+        }
+      });
+    });
+
+    await mcpToolCall("memory_store_turn", {
+      source_agent: "antigravity",
+      topic: marker,
+      thread_title: `Live WebSocket Probe ${marker}`,
+      content: `Triggering real-time WebSocket activity broadcast for ${marker}`,
+    });
+
+    await eventPromise;
+    ws.close();
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(matchedEvent);
+    } catch {
+      parsed = null;
+    }
+    assert.ok(parsed && (parsed.event_type || parsed.type), `WS event is not structured ActivityEvent JSON: ${matchedEvent}`);
+    return `event_type=${parsed.event_type || parsed.type}, total_received=${received.length}`;
+  });
+}
+
+// ============================================================================
+// Group 8: Write-Speed Throughput Benchmark
+// ============================================================================
+async function suiteWriteBenchmark() {
+  log(`\n=== 8. Write-Speed Throughput Benchmark (${BENCH_COUNT} concurrent writes) ===`);
+
+  await runTest(`Burst ${BENCH_COUNT} concurrent non-blocking writes (REST + MCP)`, async () => {
+    const concurrency = 16;
+    const latencies = [];
+    let nextIdx = 0;
+    const benchTopic = `bench-${RUN_ID}`;
+
+    const tStart = performance.now();
+
+    async function worker() {
+      while (true) {
+        const i = nextIdx++;
+        if (i >= BENCH_COUNT) return;
+        const wStart = performance.now();
+        if (i % 2 === 0) {
+          await httpJson("/api/memories", {
+            method: "POST",
+            body: {
+              source_agent: "codex",
+              topic: benchTopic,
+              thread_title: `Throughput Bench Thread ${RUN_ID}`,
+              role: "turn",
+              content: `Benchmark REST write #${i} in run ${RUN_ID} testing sub-millisecond async commit path.`,
+            },
+            expectedStatus: [200, 201],
+          });
+        } else {
+          await mcpToolCall("memory_store_turn", {
+            source_agent: "antigravity",
+            topic: benchTopic,
+            thread_title: `Throughput Bench Thread ${RUN_ID}`,
+            content: `Benchmark MCP write #${i} in run ${RUN_ID} testing fast non-blocking persistence.`,
+          });
+        }
+        latencies.push(performance.now() - wStart);
+      }
+    }
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    const totalMs = performance.now() - tStart;
+    latencies.sort((a, b) => a - b);
+
+    const minMs = latencies[0];
+    const p50 = percentile(latencies, 50);
+    const p95 = percentile(latencies, 95);
+    const p99 = percentile(latencies, 99);
+    const maxMs = latencies[latencies.length - 1];
+    const wps = (BENCH_COUNT / (totalMs / 1000)).toFixed(1);
+
+    assert.equal(latencies.length, BENCH_COUNT, "Not all benchmark writes completed");
+    assert.ok(p50 < 250, `Write p50 too slow (${p50.toFixed(1)}ms >= 250ms) — write path may be blocking on embeddings!`);
+    assert.ok(p95 < 1000, `Write p95 too slow (${p95.toFixed(1)}ms >= 1000ms)`);
+
+    return `${BENCH_COUNT} writes in ${Math.round(totalMs)}ms (${wps} writes/s) | min=${minMs.toFixed(1)}ms p50=${p50.toFixed(1)}ms p95=${p95.toFixed(1)}ms p99=${p99.toFixed(1)}ms max=${maxMs.toFixed(1)}ms`;
+  });
+}
+
+// ============================================================================
+// Group 9: Security, API Keys & OAuth 2.1 (Discovery + DCR + PKCE S256 + Refresh)
+// ============================================================================
+async function suiteSecurityAndOAuth() {
+  log("\n=== 9. Security, Bearer API Keys & OAuth 2.1 (DCR + PKCE S256) ===");
+
+  if (ctx.authMode === "secured") {
+    await runTest("AUTH_MODE=secured rejects unauthenticated /mcp & /api/threads with 401", async () => {
+      const mcpUnauth = await mcpRequest("tools/list", {}, { token: "", expectedStatus: 401, ignoreSessionUpdate: true });
+      const wwwAuth = mcpUnauth.headers.get("www-authenticate") || "";
+      assert.ok(
+        wwwAuth.toLowerCase().includes("bearer"),
+        `401 on /mcp missing Bearer WWW-Authenticate header: "${wwwAuth}"`
+      );
+
+      await httpJson("/api/threads", { token: "", expectedStatus: 401 });
+      await httpJson("/api/auth/login", {
+        method: "POST",
+        body: { passcode: "definitely-wrong-passcode-xyz" },
+        token: "",
+        expectedStatus: 401,
+      });
+      return `401 enforced on /mcp (WWW-Authenticate present), /api/threads, and bad login`;
+    });
+  }
+
+  await runTest("OAuth 2.1 RFC 9728 & RFC 8414 discovery endpoints", async () => {
+    const prm = await httpJson("/.well-known/oauth-protected-resource", { token: "", expectedStatus: 200 });
+    assert.ok(prm.json?.resource, `Missing resource in protected-resource metadata: ${prm.text}`);
+    assert.ok(Array.isArray(prm.json?.authorization_servers) && prm.json.authorization_servers.length >= 1, "Missing authorization_servers");
+
+    const as = await httpJson("/.well-known/oauth-authorization-server", { token: "", expectedStatus: 200 });
+    assert.ok(as.json?.issuer, "Missing issuer");
+    assert.ok(as.json?.authorization_endpoint, "Missing authorization_endpoint");
+    assert.ok(as.json?.token_endpoint, "Missing token_endpoint");
+    assert.ok(as.json?.registration_endpoint, "Missing registration_endpoint");
+    assert.ok(
+      (as.json?.code_challenge_methods_supported || []).includes("S256"),
+      `S256 not listed in code_challenge_methods_supported: ${as.text}`
+    );
+    return `issuer=${as.json.issuer}, PKCE=S256`;
+  });
+
+  await runTest("OAuth 2.1 DCR (rejects javascript: URI) -> PKCE S256 -> /oauth/token -> /mcp + scope & refresh hardening", async () => {
+    // Reject unsafe redirect_uri schemes (javascript:, data:, non-loopback http:)
+    await httpJson("/oauth/register", {
+      method: "POST",
+      token: "",
+      body: {
+        client_name: `Unsafe Redirect Client ${RUN_ID}`,
+        redirect_uris: ["javascript:alert(1)"],
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      },
+      expectedStatus: 400,
+    });
+
+    const redirectUri = "http://127.0.0.1:9999/oauth/callback";
+    const reg = await httpJson("/oauth/register", {
+      method: "POST",
+      token: "",
+      body: {
+        client_name: `E2E OAuth Client ${RUN_ID}`,
+        redirect_uris: [redirectUri],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      },
+      expectedStatus: [200, 201],
+    });
+    const clientId = reg.json?.client_id;
+    assert.ok(clientId, `POST /oauth/register did not return client_id: ${reg.text}`);
+
+    const codeVerifier = base64Url(crypto.randomBytes(32));
+    const codeChallenge = base64Url(crypto.createHash("sha256").update(codeVerifier).digest());
+    const state = `state-${RUN_ID}`;
+
+    const authParams = new URLSearchParams({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
+      scope: "mcp",
+      state,
+    });
+
+    // GET consent screen
+    const consentGet = await httpJson(`/oauth/authorize?${authParams.toString()}`, {
+      token: "",
+      expectedStatus: 200,
+    });
+    assert.ok(
+      consentGet.text.includes(`E2E OAuth Client ${RUN_ID}`),
+      `GET /oauth/authorize consent HTML missing client name`
+    );
+
+    // POST approval (include decision=approve & passcode if configured)
+    const form = new URLSearchParams({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
+      scope: "mcp",
+      state,
+      decision: "approve",
+    });
+    if (ADMIN_PASSCODE) {
+      form.set("passcode", ADMIN_PASSCODE);
+    }
+
+    const consentPost = await fetch(`${BRAIN_URL}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+      redirect: "manual",
+    });
+    assert.ok(
+      [302, 303, 307].includes(consentPost.status),
+      `POST /oauth/authorize expected 302/303 redirect, got ${consentPost.status}: ${(await consentPost.text()).slice(0, 400)}`
+    );
+
+    const loc = consentPost.headers.get("location");
+    assert.ok(loc && loc.startsWith(redirectUri), `Unexpected redirect Location: ${loc}`);
+    const redirected = new URL(loc);
+    const code = redirected.searchParams.get("code");
+    assert.ok(code, `Missing authorization code in redirect Location: ${loc}`);
+    assert.equal(redirected.searchParams.get("state"), state, "OAuth state mismatch");
+
+    // Verify /oauth/token requires both client_id and redirect_uri (rolls back / rejects before consuming)
+    await httpJson("/oauth/token", {
+      method: "POST",
+      token: "",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        code_verifier: codeVerifier,
+      }).toString(),
+      expectedStatus: [400, 401],
+    });
+    await httpJson("/oauth/token", {
+      method: "POST",
+      token: "",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: clientId,
+        code_verifier: codeVerifier,
+      }).toString(),
+      expectedStatus: [400, 401],
+    });
+
+    // Exchange code + PKCE code_verifier for access_token & refresh_token
+    const tokenRes = await httpJson("/oauth/token", {
+      method: "POST",
+      token: "",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        client_id: clientId,
+        code_verifier: codeVerifier,
+      }).toString(),
+      expectedStatus: 200,
+    });
+    const accessToken = tokenRes.json?.access_token;
+    const refreshToken = tokenRes.json?.refresh_token;
+    assert.ok(accessToken, `POST /oauth/token missing access_token: ${tokenRes.text}`);
+
+    // Use OAuth access_token on POST /mcp
+    const authedMcp = await mcpRequest("tools/list", {}, { token: accessToken, expectedStatus: 200, ignoreSessionUpdate: true });
+    assert.ok((authedMcp.rpc?.result?.tools || []).length >= 7, "OAuth Bearer token failed on /mcp tools/list");
+
+    // In secured mode, verify mcp-only OAuth token cannot escalate to admin endpoints
+    let scopeInfo = "";
+    if (ctx.authMode === "secured") {
+      await httpJson("/api/auth/keys", { token: accessToken, expectedStatus: 403 });
+      await httpJson("/api/auth/keys", {
+        method: "POST",
+        token: accessToken,
+        body: { name: "should-fail-escalation" },
+        expectedStatus: 403,
+      });
+      await httpJson("/api/export?format=json", { token: accessToken, expectedStatus: 403 });
+      await httpJson("/api/restore", { method: "POST", token: accessToken, body: {}, expectedStatus: 403 });
+      scopeInfo = ", mcp-only 403 on admin routes OK";
+    }
+
+    // Verify authorization code cannot be replayed
+    await httpJson("/oauth/token", {
+      method: "POST",
+      token: "",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        client_id: clientId,
+        code_verifier: codeVerifier,
+      }).toString(),
+      expectedStatus: [400, 401],
+    });
+
+    // Test refresh_token grant: missing client_id rejected, valid client_id succeeds
+    let refreshedInfo = "no refresh_token";
+    if (refreshToken) {
+      await httpJson("/oauth/token", {
+        method: "POST",
+        token: "",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+        }).toString(),
+        expectedStatus: [400, 401],
+      });
+
+      const ref = await httpJson("/oauth/token", {
+        method: "POST",
+        token: "",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+          client_id: clientId,
+        }).toString(),
+        expectedStatus: 200,
+      });
+      assert.ok(ref.json?.access_token, `refresh_token grant failed: ${ref.text}`);
+      refreshedInfo = "refresh_token OK (client_id required)";
+    }
+
+    return `client=${clientId.slice(0, 10)}, javascript: rejected, code->token->mcp OK, replay rejected, ${refreshedInfo}${scopeInfo}`;
+  });
+
+  if (ctx.authMode === "secured") {
+    await runTest("POST /api/auth/ws-ticket connects to /ws?ticket=... and rejects ticket replay", async () => {
+      const wsBase = BRAIN_URL.replace(/^http/, "ws");
+
+      // Unauthenticated /ws must fail
+      await new Promise((resolve, reject) => {
+        const ws = new WebSocket(`${wsBase}/ws`);
+        const t = setTimeout(() => {
+          ws.close();
+          reject(new Error("Unauthenticated /ws neither opened nor failed"));
+        }, 4000);
+        ws.addEventListener("open", () => {
+          clearTimeout(t);
+          ws.close();
+          reject(new Error("Unauthenticated /ws unexpectedly succeeded in secured mode!"));
+        });
+        ws.addEventListener("error", () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+
+      // Obtain short-lived single-use ticket
+      const tRes = await httpJson("/api/auth/ws-ticket", { method: "POST", expectedStatus: 200 });
+      const ticket = tRes.json?.ticket;
+      assert.ok(ticket && ticket.length >= 16, `Invalid ws-ticket response: ${tRes.text}`);
+
+      const wsUrl = `${wsBase}/ws?ticket=${encodeURIComponent(ticket)}`;
+
+      // First use succeeds
+      await new Promise((resolve, reject) => {
+        const ws = new WebSocket(wsUrl);
+        const t = setTimeout(() => reject(new Error("WS ticket connection timed out")), 4000);
+        ws.addEventListener("open", () => {
+          clearTimeout(t);
+          ws.close();
+          resolve();
+        });
+        ws.addEventListener("error", (ev) => {
+          clearTimeout(t);
+          reject(new Error(`WS ticket connection failed: ${ev.message || "error"}`));
+        });
+      });
+
+      // Second use (replay) MUST be rejected
+      await new Promise((resolve, reject) => {
+        const ws = new WebSocket(wsUrl);
+        const t = setTimeout(() => {
+          ws.close();
+          reject(new Error("WS replayed ticket neither opened nor failed"));
+        }, 4000);
+        ws.addEventListener("open", () => {
+          clearTimeout(t);
+          ws.close();
+          reject(new Error("Replayed WS ticket was accepted!"));
+        });
+        ws.addEventListener("error", () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+
+      return `ws-ticket connected once & replay rejected`;
+    });
+  }
+
+  await runTest("Bearer API key creation, listing, authenticated /mcp call & revocation", async () => {
+    const created = await httpJson("/api/auth/keys", {
+      method: "POST",
+      body: { name: `e2e-key-${RUN_ID}`, scopes: ["mcp", "api"] },
+      expectedStatus: [200, 201],
+    });
+    const keyId = created.json?.id || created.json?.key?.id;
+    const plaintext =
+      created.json?.plaintext_key ||
+      created.json?.api_key ||
+      (typeof created.json?.key === "string" ? created.json.key : null) ||
+      created.json?.token;
+    assert.ok(keyId, `POST /api/auth/keys missing id: ${created.text}`);
+    assert.ok(plaintext && plaintext.length >= 16, `POST /api/auth/keys missing plaintext key: ${created.text}`);
+
+    const listed = await httpJson("/api/auth/keys", { expectedStatus: 200 });
+    const keysArr = Array.isArray(listed.json) ? listed.json : listed.json?.keys || [];
+    assert.ok(keysArr.some((k) => k.id === keyId), "Newly created API key not returned by GET /api/auth/keys");
+    assert.ok(!JSON.stringify(keysArr).includes(plaintext), "GET /api/auth/keys leaked plaintext secret!");
+
+    // Authenticated /mcp call with new API key
+    const mcpRes = await mcpRequest("ping", {}, { token: plaintext, expectedStatus: 200, ignoreSessionUpdate: true });
+    assert.equal(mcpRes.rpc?.error, undefined, "New API key failed on /mcp ping");
+
+    // Revoke key
+    await httpJson(`/api/auth/keys/${keyId}`, { method: "DELETE", expectedStatus: [200, 204] });
+
+    // In secured mode, verify revoked key is immediately rejected
+    if (ctx.authMode === "secured") {
+      await mcpRequest("ping", {}, { token: plaintext, expectedStatus: 401, ignoreSessionUpdate: true });
+      await httpJson("/api/threads", { token: plaintext, expectedStatus: 401 });
+    }
+
+    return `created, authenticated /mcp, revoked${ctx.authMode === "secured" ? " & 401 confirmed" : ""}`;
+  });
+}
+
+// ============================================================================
+// Group 10: Frontend Static Serving & SPA Fallback
+// ============================================================================
+async function suiteFrontendServing() {
+  log("\n=== 10. Frontend Static Asset Serving & SPA Fallback ===");
+
+  await runTest("GET / serves built HTML and linked JS/CSS assets return HTTP 200", async () => {
+    const root = await httpJson("/", { token: "", expectedStatus: 200 });
+    const ct = root.headers.get("content-type") || "";
+    assert.ok(ct.includes("text/html"), `GET / expected text/html, got ${ct}`);
+    assert.ok(root.text.includes("<html") || root.text.includes("<!doctype html"), "GET / did not return HTML document");
+
+    // Extract /assets/... references from <script src="..."> and <link href="...">
+    const assetMatches = [...root.text.matchAll(/(?:src|href)=["'](\/assets\/[^"']+)["']/g)].map((m) => m[1]);
+    assert.ok(assetMatches.length >= 1, `No built /assets/* references found in index.html`);
+
+    const uniqueAssets = [...new Set(assetMatches)];
+    for (const assetPath of uniqueAssets) {
+      const assetRes = await fetch(`${BRAIN_URL}${assetPath}`);
+      const body = await assetRes.text();
+      assert.equal(assetRes.status, 200, `Asset ${assetPath} returned ${assetRes.status}`);
+      assert.ok(body.length > 0, `Asset ${assetPath} returned empty body`);
+    }
+
+    // SPA fallback route check
+    const spa = await httpJson("/threads", { token: "", expectedStatus: 200 });
+    assert.ok((spa.headers.get("content-type") || "").includes("text/html"), "SPA fallback /threads did not return HTML");
+
+    return `index.html + ${uniqueAssets.length} assets + SPA fallback OK`;
+  });
+}
+
+// ============================================================================
+// Main Runner
+// ============================================================================
+async function main() {
+  const startAll = performance.now();
+  log(`====================================================================`);
+  log(` Brain E2E Verification Suite | target=${BRAIN_URL} | run=${RUN_ID}`);
+  log(`====================================================================`);
+
+  await suiteHealthAndStatus();
+
+  if (SECURED_ONLY) {
+    await suiteSecurityAndOAuth();
+  } else {
+    await suitePostgresDiskann();
+    await suiteMcpLifecycle();
+    await suiteCrossAgentContinuity();
+    await suiteStdioBridge();
+    await suiteRestAndImportExport();
+    await suiteWebSocket();
+    await suiteWriteBenchmark();
+    await suiteSecurityAndOAuth();
+    await suiteFrontendServing();
+  }
+
+  const totalSec = ((performance.now() - startAll) / 1000).toFixed(2);
+  const passed = results.filter((r) => r.status === "PASS").length;
+  const failed = results.filter((r) => r.status === "FAIL").length;
+  const skipped = results.filter((r) => r.status === "SKIP").length;
+
+  log(`\n====================================================================`);
+  log(` SUMMARY: ${passed} passed, ${failed} failed, ${skipped} skipped (${totalSec}s)`);
+  log(`====================================================================`);
+
+  if (failed > 0) {
+    log("\nFailed checks:");
+    for (const r of results.filter((x) => x.status === "FAIL")) {
+      log(`  - ${r.name}: ${r.error}`);
+    }
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error("Fatal E2E runner error:", err);
+  process.exit(1);
+});

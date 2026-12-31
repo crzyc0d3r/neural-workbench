@@ -1,0 +1,13 @@
+# Automatic HTTPS reverse proxy for Brain (used with: docker compose --profile caddy up -d)
+# Set BRAIN_DOMAIN in .env to a domain whose DNS A/AAAA record points to this server.
+
+{$BRAIN_DOMAIN:localhost} {
+    encode gzip zstd
+
+    reverse_proxy brain:8787 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

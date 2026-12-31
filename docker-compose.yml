@@ -1,0 +1,94 @@
+services:
+  db:
+    image: timescale/timescaledb-ha:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-brain}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-brain_secret_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-brain}
+      # Avoid timescaledb-tune cgroup v2 panic in restricted container runtimes
+      NO_TS_TUNE: "true"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - brain_pgdata:/home/postgres/pgdata/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER:-brain}\" -d \"$${POSTGRES_DB:-brain}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+  brain:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${BRAIN_BIND_HOST:-127.0.0.1}:${BRAIN_PORT:-8787}:8787"
+    volumes:
+      - brain_models:/app/models
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-brain}:${POSTGRES_PASSWORD:-brain_secret_change_me}@db:5432/${POSTGRES_DB:-brain}}
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-20}
+      BRAIN_PORT: "8787"
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8787}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-}
+      IMPORT_MAX_BODY_MB: ${IMPORT_MAX_BODY_MB:-100}
+      AUTH_MODE: ${AUTH_MODE:-local_open}
+      ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
+      BRAIN_API_KEY: ${BRAIN_API_KEY:-}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      ENRICHMENT_PROVIDER: ${ENRICHMENT_PROVIDER:-none}
+      ENRICHMENT_MODEL: ${ENRICHMENT_MODEL:-}
+      ENRICHMENT_API_KEY: ${ENRICHMENT_API_KEY:-}
+      ENRICHMENT_BASE_URL: ${ENRICHMENT_BASE_URL:-}
+      STATIC_DIR: ${STATIC_DIR:-/app/static}
+      FASTEMBED_CACHE_DIR: ${FASTEMBED_CACHE_DIR:-/app/models}
+      RUST_LOG: ${RUST_LOG:-info,brain_server=debug}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      brain:
+        condition: service_started
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      BRAIN_DOMAIN: ${BRAIN_DOMAIN:-localhost}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      brain:
+        condition: service_started
+    command: ["tunnel", "--no-autoupdate", "run", "--token", "${CLOUDFLARE_TUNNEL_TOKEN:-}"]
+
+volumes:
+  brain_pgdata:
+  brain_models:
+  caddy_data:
+  caddy_config:

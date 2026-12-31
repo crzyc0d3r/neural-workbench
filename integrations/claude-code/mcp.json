@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "brain": {
+      "type": "http",
+      "url": "http://127.0.0.1:8787/mcp"
+    }
+  },
+  "_variant_stdio_bridge": {
+    "mcpServers": {
+      "brain": {
+        "type": "stdio",
+        "command": "node",
+        "args": [
+          "/ABSOLUTE/PATH/TO/brain/scripts/brain-mcp-stdio.mjs"
+        ],
+        "env": {
+          "BRAIN_URL": "http://127.0.0.1:8787",
+          "BRAIN_API_KEY": ""
+        }
+      }
+    }
+  }
+}

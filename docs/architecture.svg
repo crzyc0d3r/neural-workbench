@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-label="Neural Workbench system architecture">
+  <defs>
+    <style>
+      .bg { fill: #090d16; }
+      .panel { fill: #111827; stroke: #243044; stroke-width: 1.5; rx: 12; }
+      .sub { fill: #0d1424; stroke: #1e293b; stroke-width: 1.2; rx: 8; }
+      .accent-cyan { stroke: #06b6d4; }
+      .accent-indigo { stroke: #6366f1; }
+      .accent-emerald { stroke: #10b981; }
+      .accent-amber { stroke: #f59e0b; }
+      .title { fill: #f8fafc; font: 700 18px system-ui, -apple-system, sans-serif; }
+      .subtitle { fill: #94a3b8; font: 400 12px system-ui, -apple-system, sans-serif; }
+      .h { fill: #e2e8f0; font: 600 13.5px system-ui, -apple-system, sans-serif; }
+      .t { fill: #94a3b8; font: 400 11.5px system-ui, -apple-system, sans-serif; }
+      .mono { fill: #cbd5e1; font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .badge-c { fill: #083344; stroke: #06b6d4; stroke-width: 1; rx: 6; }
+      .badge-p { fill: #1e1b4b; stroke: #6366f1; stroke-width: 1; rx: 6; }
+      .badge-g { fill: #064e3b; stroke: #10b981; stroke-width: 1; rx: 6; }
+      .badge-a { fill: #451a03; stroke: #f59e0b; stroke-width: 1; rx: 6; }
+      .bt { fill: #e2e8f0; font: 600 11px system-ui, -apple-system, sans-serif; text-anchor: middle; }
+      .arrow { stroke: #475569; stroke-width: 1.8; fill: none; marker-end: url(#ah); }
+      .arrow-c { stroke: #06b6d4; stroke-width: 1.8; fill: none; marker-end: url(#ah-c); }
+      .arrow-g { stroke: #10b981; stroke-width: 1.8; fill: none; marker-end: url(#ah-g); }
+    </style>
+    <marker id="ah" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569" />
+    </marker>
+    <marker id="ah-c" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#06b6d4" />
+    </marker>
+    <marker id="ah-g" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#10b981" />
+    </marker>
+  </defs>
+
+  <rect class="bg" width="1120" height="520" rx="16" />
+
+  <!-- Header -->
+  <text class="title" x="32" y="40">Neural Workbench — Cross-Agent Memory Architecture</text>
+  <text class="subtitle" x="32" y="60">Universal MCP loop across local &amp; remote AI clients backed by Rust, local ONNX embeddings, and PostgreSQL 17 pgvectorscale (DiskANN)</text>
+
+  <!-- Column 1: AI Clients -->
+  <rect class="panel accent-cyan" x="28" y="84" width="235" height="404" />
+  <text class="h" x="46" y="110">AI Agents &amp; Clients</text>
+  <text class="t" x="46" y="128">3-phase read → reply → store loop</text>
+
+  <rect class="sub" x="44" y="146" width="203" height="156" />
+  <text class="h" x="56" y="168">Local &amp; Tailnet Agents</text>
+  <rect class="badge-c" x="56" y="180" width="84" height="24" /><text class="bt" x="98" y="196">Antigravity</text>
+  <rect class="badge-p" x="148" y="180" width="86" height="24" /><text class="bt" x="191" y="196">Claude Code</text>
+  <rect class="badge-p" x="56" y="212" width="102" height="24" /><text class="bt" x="107" y="228">Claude Desktop</text>
+  <rect class="badge-c" x="166" y="212" width="68" height="24" /><text class="bt" x="200" y="228">Cursor</text>
+  <rect class="badge-g" x="56" y="244" width="76" height="24" /><text class="bt" x="94" y="260">Codex CLI</text>
+  <rect class="badge-c" x="140" y="244" width="94" height="24" /><text class="bt" x="187" y="260">Windsurf / Gemini</text>
+  <text class="mono" x="56" y="290">HTTP /mcp or stdio bridge</text>
+
+  <rect class="sub" x="44" y="316" width="203" height="86" />
+  <text class="h" x="56" y="338">Cloud Web Agents</text>
+  <rect class="badge-g" x="56" y="350" width="84" height="24" /><text class="bt" x="98" y="366">ChatGPT</text>
+  <rect class="badge-a" x="148" y="350" width="86" height="24" /><text class="bt" x="191" y="366">Grok</text>
+  <text class="mono" x="56" y="392">HTTPS + OAuth 2.1 (PKCE/DCR)</text>
+
+  <rect class="sub" x="44" y="416" width="203" height="56" />
+  <text class="h" x="56" y="437">Harvesters &amp; Exports</text>
+  <text class="mono" x="56" y="457">Tailscale sync · JSON / MD</text>
+
+  <!-- Column 2: Rust Backend -->
+  <rect class="panel accent-indigo" x="316" y="84" width="388" height="404" />
+  <text class="h" x="334" y="110">Rust Server (Axum + sqlx)</text>
+  <text class="t" x="334" y="128">Single Docker binary · optional Caddy / Cloudflare Tunnel</text>
+
+  <rect class="sub" x="334" y="146" width="352" height="92" />
+  <text class="h" x="348" y="168">MCP Streamable HTTP (/mcp) &amp; Auth</text>
+  <text class="mono" x="348" y="188">7 tools: recall · resume · store_turn · handoff</text>
+  <text class="mono" x="348" y="204">         graph_query · list_timeline · manage</text>
+  <text class="t" x="348" y="224">local_open or secured (OAuth 2.1 PKCE/DCR + scoped Bearer keys)</text>
+
+  <rect class="sub" x="334" y="252" width="352" height="96" />
+  <text class="h" x="348" y="274">Async Embedding &amp; Enrichment Worker</text>
+  <text class="mono" x="348" y="294">Write path commits immediately (embedding_status='pending')</text>
+  <text class="t" x="348" y="314">Local ONNX fastembed (BAAI/bge-small-en-v1.5, 384-dim)</text>
+  <text class="t" x="348" y="332">Pluggable: OpenAI · Gemini · Ollama · optional LLM extraction</text>
+
+  <rect class="sub" x="334" y="362" width="352" height="110" />
+  <text class="h" x="348" y="384">REST API (/api/*), WebSocket (/ws) &amp; Static UI</text>
+  <text class="mono" x="348" y="404">Hybrid RRF: DiskANN cosine + GIN FTS + 1-hop graph</text>
+  <text class="mono" x="348" y="422">Import/Export (ChatGPT, Claude, Grok, MD, JSON)</text>
+  <text class="t" x="348" y="442">Live WS broadcasts via single-use /api/auth/ws-ticket</text>
+  <text class="t" x="348" y="460">Serves built React 19 Workbench SPA on the same port</text>
+
+  <!-- Column 3: PostgreSQL + Web UI -->
+  <rect class="panel accent-emerald" x="758" y="84" width="334" height="224" />
+  <text class="h" x="776" y="110">PostgreSQL 17 + pgvectorscale</text>
+  <text class="t" x="776" y="128">timescale/timescaledb-ha:pg17 · Single ACID store</text>
+
+  <rect class="sub" x="774" y="144" width="302" height="44" />
+  <text class="h" x="786" y="163">StreamingDiskANN Vector Indexes</text>
+  <text class="mono" x="786" y="180">memories &amp; graph_nodes (384-dim cosine)</text>
+
+  <rect class="sub" x="774" y="196" width="302" height="44" />
+  <text class="h" x="786" y="215">GIN Full-Text + Date/Topic/Agent Indexes</text>
+  <text class="mono" x="786" y="232">tsvector search_tsv · date_bucket · threads</text>
+
+  <rect class="sub" x="774" y="248" width="302" height="44" />
+  <text class="h" x="786" y="267">Relational Knowledge Graph</text>
+  <text class="mono" x="786" y="284">graph_nodes · graph_edges · recursive CTEs</text>
+
+  <rect class="panel accent-amber" x="758" y="326" width="334" height="162" />
+  <text class="h" x="776" y="352">Neural Memory Workbench UI</text>
+  <text class="t" x="776" y="370">React 19 · TypeScript · Tailwind · Canvas 2D</text>
+  <text class="mono" x="776" y="394">• Knowledge Graph (force-directed + inspector)</text>
+  <text class="mono" x="776" y="412">• Calendar Heatmap &amp; Date → Topic Timeline</text>
+  <text class="mono" x="776" y="430">• Cross-Agent Threads &amp; Rolling Handoff</text>
+  <text class="mono" x="776" y="448">• Hybrid Search · Analytics · Import/Backup</text>
+  <text class="mono" x="776" y="466">• Agent Setup Hub (all 9 clients + API keys)</text>
+
+  <!-- Arrows -->
+  <path class="arrow-c" d="M 263 224 L 314 224" />
+  <path class="arrow-c" d="M 263 360 L 314 196" />
+  <path class="arrow" d="M 263 444 L 314 420" />
+  <path class="arrow-g" d="M 704 196 L 756 196" />
+  <path class="arrow-g" d="M 704 298 L 756 268" />
+  <path class="arrow" d="M 704 416 L 756 416" />
+</svg>

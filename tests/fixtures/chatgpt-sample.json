@@ -1,0 +1,232 @@
+[
+  {
+    "id": "conv-raft-consensus-001",
+    "conversation_id": "conv-raft-consensus-001",
+    "title": "Distributed Consensus with Raft and Linearizable Reads",
+    "create_time": 1766700000.125,
+    "update_time": 1766701800.45,
+    "current_node": "node-raft-5",
+    "mapping": {
+      "node-raft-root": {
+        "id": "node-raft-root",
+        "parent": null,
+        "children": ["node-raft-sys"],
+        "message": null
+      },
+      "node-raft-sys": {
+        "id": "node-raft-sys",
+        "parent": "node-raft-root",
+        "children": ["node-raft-1"],
+        "message": {
+          "id": "node-raft-sys",
+          "author": { "role": "system", "metadata": {} },
+          "create_time": 1766700000.125,
+          "content": { "content_type": "text", "parts": [""] },
+          "metadata": {}
+        }
+      },
+      "node-raft-1": {
+        "id": "node-raft-1",
+        "parent": "node-raft-sys",
+        "children": ["node-raft-2", "node-raft-2-abandoned"],
+        "message": {
+          "id": "node-raft-1",
+          "author": { "role": "user", "metadata": {} },
+          "create_time": 1766700100.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "We are implementing a Raft consensus group in Rust for metadata storage. How do we serve linearizable reads without writing every read to the Raft log?"
+            ]
+          },
+          "metadata": {}
+        }
+      },
+      "node-raft-2-abandoned": {
+        "id": "node-raft-2-abandoned",
+        "parent": "node-raft-1",
+        "children": [],
+        "message": {
+          "id": "node-raft-2-abandoned",
+          "author": { "role": "assistant", "metadata": {} },
+          "create_time": 1766700150.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Abandoned draft response that is not on the current_node branch."
+            ]
+          },
+          "metadata": { "model_slug": "gpt-4o" }
+        }
+      },
+      "node-raft-2": {
+        "id": "node-raft-2",
+        "parent": "node-raft-1",
+        "children": ["node-raft-3"],
+        "message": {
+          "id": "node-raft-2",
+          "author": { "role": "assistant", "metadata": {} },
+          "create_time": 1766700200.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Use the ReadIndex protocol from the Raft dissertation: record the current commitIndex on the leader, broadcast a heartbeat round to confirm leadership with a quorum, wait until applyIndex >= readIndex, and then serve the read directly from the state machine without touching disk."
+            ]
+          },
+          "metadata": { "model_slug": "gpt-4o" }
+        }
+      },
+      "node-raft-3": {
+        "id": "node-raft-3",
+        "parent": "node-raft-2",
+        "children": ["node-raft-4"],
+        "message": {
+          "id": "node-raft-3",
+          "author": { "role": "user", "metadata": {} },
+          "create_time": 1766700900.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "What about leader leases to avoid even the heartbeat round-trip on hot read paths?"
+            ]
+          },
+          "metadata": {}
+        }
+      },
+      "node-raft-4": {
+        "id": "node-raft-4",
+        "parent": "node-raft-3",
+        "children": ["node-raft-5"],
+        "message": {
+          "id": "node-raft-4",
+          "author": { "role": "assistant", "metadata": {} },
+          "create_time": 1766701100.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "LeaseRead skips the heartbeat RTT by relying on bounded monotonic clock drift below the election timeout. However, GC pauses or VM live migrations can violate clock bounds, so default to ReadIndex and only enable LeaseRead when strict clock-skew monitoring is active."
+            ]
+          },
+          "metadata": { "model_slug": "gpt-4o" }
+        }
+      },
+      "node-raft-5": {
+        "id": "node-raft-5",
+        "parent": "node-raft-4",
+        "children": [],
+        "message": {
+          "id": "node-raft-5",
+          "author": { "role": "user", "metadata": {} },
+          "create_time": 1766701800.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Great, we will standardize on ReadIndex with batching per heartbeat interval and expose a feature flag for LeaseRead."
+            ]
+          },
+          "metadata": {}
+        }
+      }
+    }
+  },
+  {
+    "id": "conv-k8s-gpu-mig-002",
+    "conversation_id": "conv-k8s-gpu-mig-002",
+    "title": "Kubernetes GPU Scheduling with NVIDIA MIG and Karpenter",
+    "create_time": 1766786400.0,
+    "update_time": 1766787200.0,
+    "current_node": "node-k8s-2",
+    "mapping": {
+      "node-k8s-root": {
+        "id": "node-k8s-root",
+        "parent": null,
+        "children": ["node-k8s-1"],
+        "message": null
+      },
+      "node-k8s-1": {
+        "id": "node-k8s-1",
+        "parent": "node-k8s-root",
+        "children": ["node-k8s-2"],
+        "message": {
+          "id": "node-k8s-1",
+          "author": { "role": "user", "metadata": {} },
+          "create_time": 1766786500.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "How should we partition H100 nodes using NVIDIA MIG profiles for mixed inference workloads under Karpenter?"
+            ]
+          },
+          "metadata": {}
+        }
+      },
+      "node-k8s-2": {
+        "id": "node-k8s-2",
+        "parent": "node-k8s-1",
+        "children": [],
+        "message": {
+          "id": "node-k8s-2",
+          "author": { "role": "assistant", "metadata": {} },
+          "create_time": 1766787200.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Configure dedicated Karpenter NodePools per MIG strategy: use 1g.10gb slices for lightweight embedding microservices and 3g.40gb slices for 8B-parameter LLM serving. Apply node taints matching nvidia.com/mig-1g.10gb so the GPU Operator configures slices on boot without fragmenting whole-GPU training jobs."
+            ]
+          },
+          "metadata": { "model_slug": "o3-mini" }
+        }
+      }
+    }
+  },
+  {
+    "id": "conv-pgvectorscale-tuning-003",
+    "conversation_id": "conv-pgvectorscale-tuning-003",
+    "title": "PostgreSQL 17 pgvectorscale DiskANN Tuning",
+    "create_time": 1766872800.0,
+    "update_time": 1766873500.0,
+    "current_node": "node-pg-2",
+    "mapping": {
+      "node-pg-root": {
+        "id": "node-pg-root",
+        "parent": null,
+        "children": ["node-pg-1"],
+        "message": null
+      },
+      "node-pg-1": {
+        "id": "node-pg-1",
+        "parent": "node-pg-root",
+        "children": ["node-pg-2"],
+        "message": {
+          "id": "node-pg-1",
+          "author": { "role": "user", "metadata": {} },
+          "create_time": 1766872900.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Why choose pgvectorscale DiskANN over pgvector HNSW for a multi-million memory vector store on NVMe?"
+            ]
+          },
+          "metadata": {}
+        }
+      },
+      "node-pg-2": {
+        "id": "node-pg-2",
+        "parent": "node-pg-1",
+        "children": [],
+        "message": {
+          "id": "node-pg-2",
+          "author": { "role": "assistant", "metadata": {} },
+          "create_time": 1766873500.0,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "StreamingDiskANN uses Statistical Binary Quantization (SBQ) to compress vectors dramatically in RAM while keeping full-precision rescoring on fast NVMe storage. This cuts memory usage by over 75% compared to in-memory HNSW while sustaining sub-10ms p95 latency and high recall on filtered queries."
+            ]
+          },
+          "metadata": { "model_slug": "gpt-4.1" }
+        }
+      }
+    }
+  }
+]

@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "brain": {
+      "serverUrl": "http://127.0.0.1:8787/mcp"
+    }
+  },
+  "_comment_http_with_auth": "If AUTH_MODE=secured, add a headers block with Authorization: Bearer <YOUR_BRAIN_API_KEY> to mcpServers.brain",
+  "_variant_http_secured": {
+    "mcpServers": {
+      "brain": {
+        "serverUrl": "https://brain.example.com/mcp",
+        "headers": {
+          "Authorization": "Bearer YOUR_BRAIN_API_KEY"
+        }
+      }
+    }
+  },
+  "_variant_stdio_bridge": {
+    "mcpServers": {
+      "brain": {
+        "command": "node",
+        "args": [
+          "/ABSOLUTE/PATH/TO/brain/scripts/brain-mcp-stdio.mjs"
+        ],
+        "env": {
+          "BRAIN_URL": "http://127.0.0.1:8787",
+          "BRAIN_API_KEY": ""
+        }
+      }
+    }
+  }
+}

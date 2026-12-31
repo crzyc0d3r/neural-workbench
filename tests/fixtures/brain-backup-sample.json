@@ -1,0 +1,126 @@
+{
+  "format": "brain_json",
+  "version": "1.0",
+  "exported_at": "2026-12-30T12:00:00Z",
+  "topics": [
+    {
+      "id": "11111111-1111-4111-8111-111111111101",
+      "slug": "rust-audio-dsp",
+      "name": "Rust Audio DSP",
+      "description": "Real-time lock-free audio synthesis and SIMD filter architecture in Rust",
+      "color": "#06b6d4",
+      "created_at": "2026-12-28T09:00:00Z",
+      "updated_at": "2026-12-28T10:30:00Z"
+    }
+  ],
+  "threads": [
+    {
+      "id": "22222222-2222-4222-8222-222222222201",
+      "topic_id": "11111111-1111-4111-8111-111111111101",
+      "title": "Lock-Free Ring Buffer and Biquad SIMD Pipeline",
+      "date_bucket": "2026-12-28",
+      "summary": "Designed zero-allocation SPSC ring buffer and AVX2 biquad cascade for 48kHz audio callback",
+      "current_goal": "Achieve <120us worst-case audio callback latency at 64-sample buffer size",
+      "key_decisions": [
+        "Use rtrb single-producer single-consumer lock-free queue between UI and audio thread",
+        "Pre-allocate parameter smoothing ramps outside the real-time callback"
+      ],
+      "open_next_steps": [
+        "Benchmark 4-lane portable SIMD biquad filter against scalar baseline",
+        "Add assert_no_alloc guard in CI audio integration tests"
+      ],
+      "active_agents": ["grok", "cursor"],
+      "last_agent": "cursor",
+      "is_private": false,
+      "metadata": { "source": "fixture" },
+      "created_at": "2026-12-28T09:05:00Z",
+      "updated_at": "2026-12-28T10:30:00Z"
+    }
+  ],
+  "memories": [
+    {
+      "id": "33333333-3333-4333-8333-333333333301",
+      "thread_id": "22222222-2222-4222-8222-222222222201",
+      "topic_id": "11111111-1111-4111-8111-111111111101",
+      "date_bucket": "2026-12-28",
+      "role": "turn",
+      "content": "User: How do we guarantee zero heap allocations inside our Rust audio render callback?\nAssistant: Never acquire mutexes or grow Vecs inside the real-time callback. Pass parameter automation events over a pre-allocated SPSC lock-free ring buffer (rtrb) and wrap the render test with assert_no_alloc.",
+      "summary": "Lock-free SPSC ring buffer and zero-allocation audio thread strategy",
+      "source_agent": "grok",
+      "model": "grok-3",
+      "turn_index": 0,
+      "token_count": 56,
+      "pinned": true,
+      "is_private": false,
+      "tags": ["rust", "audio", "dsp", "lock-free"],
+      "metadata": {},
+      "created_at": "2026-12-28T09:10:00Z",
+      "updated_at": "2026-12-28T09:10:00Z"
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333333302",
+      "thread_id": "22222222-2222-4222-8222-222222222201",
+      "topic_id": "11111111-1111-4111-8111-111111111101",
+      "date_bucket": "2026-12-28",
+      "role": "turn",
+      "content": "User: Let's vectorize the 8-band parametric equalizer using SIMD.\nAssistant: Process stereo channels in parallel using transposed direct form II biquads to minimize numerical noise at low cutoff frequencies, and smooth filter coefficients per block.",
+      "summary": "Vectorized TDF-II stereo biquad equalizer design",
+      "source_agent": "cursor",
+      "model": "claude-3.7-sonnet",
+      "turn_index": 1,
+      "token_count": 48,
+      "pinned": false,
+      "is_private": false,
+      "tags": ["simd", "biquad", "equalizer"],
+      "metadata": {},
+      "created_at": "2026-12-28T10:30:00Z",
+      "updated_at": "2026-12-28T10:30:00Z"
+    }
+  ],
+  "graph_nodes": [
+    {
+      "id": "44444444-4444-4444-8444-444444444401",
+      "name": "rtrb Ring Buffer",
+      "canonical_name": "rtrb ring buffer",
+      "node_type": "entity",
+      "description": "Wait-free single-producer single-consumer queue for Rust real-time audio",
+      "properties": {},
+      "mention_count": 2,
+      "first_seen": "2026-12-28T09:10:00Z",
+      "last_seen": "2026-12-28T10:30:00Z"
+    },
+    {
+      "id": "44444444-4444-4444-8444-444444444402",
+      "name": "TDF-II Biquad Filter",
+      "canonical_name": "tdf-ii biquad filter",
+      "node_type": "concept",
+      "description": "Transposed Direct Form II recursive audio filter topology",
+      "properties": {},
+      "mention_count": 1,
+      "first_seen": "2026-12-28T10:30:00Z",
+      "last_seen": "2026-12-28T10:30:00Z"
+    }
+  ],
+  "graph_edges": [
+    {
+      "id": "55555555-5555-4555-8555-555555555501",
+      "source_id": "44444444-4444-4444-8444-444444444401",
+      "target_id": "44444444-4444-4444-8444-444444444402",
+      "relation": "feeds_parameters_to",
+      "weight": 1.0,
+      "evidence_memory_id": "33333333-3333-4333-8333-333333333302",
+      "properties": {},
+      "created_at": "2026-12-28T10:30:00Z"
+    }
+  ],
+  "memory_entities": [
+    {
+      "memory_id": "33333333-3333-4333-8333-333333333301",
+      "node_id": "44444444-4444-4444-8444-444444444401"
+    },
+    {
+      "memory_id": "33333333-3333-4333-8333-333333333302",
+      "node_id": "44444444-4444-4444-8444-444444444402"
+    }
+  ]
+}

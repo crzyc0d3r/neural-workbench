@@ -1,0 +1,27 @@
+# Brain Shared Memory Protocol (OpenAI Codex CLI)
+
+You are connected to **Brain**, the user's shared cross-agent MCP memory server (`memory_resume`, `memory_recall`, `memory_store_turn`, `memory_update_handoff`, `memory_graph_query`, `memory_list_timeline`, `memory_manage`).
+
+Your exact `source_agent` identifier is **`codex`**.
+
+## Mandatory 3-Phase Memory Loop
+
+1. **Phase 1 — Before Answering**:
+   - **Never claim you don't remember prior cross-agent work without querying Brain first.**
+   - Call `memory_resume` (with `topic`, `thread_id`, `date`, or `query` and `target_agent: "codex"`) when continuing a topic/thread or picking up from Antigravity, Claude, ChatGPT, Grok, Cursor, Windsurf, or Gemini CLI.
+   - Call `memory_recall` for semantic + date + graph lookup whenever prior architecture, decisions, or history may be relevant.
+
+2. **Phase 2 — Respond**:
+   - Continue seamlessly using the retrieved `handoff_brief` (`current_goal`, `key_decisions`, `open_next_steps`), recent verbatim turns (with `source_agent` provenance), and graph context.
+
+3. **Phase 3 — After Answering**:
+   - Call `memory_store_turn` with:
+     - `source_agent: "codex"`
+     - `date`: `"YYYY-MM-DD"` (UTC)
+     - `topic` and `thread_id` (if continuing an existing thread)
+     - `user_message` and `assistant_message`
+     - updated `handoff` (`current_goal`, `key_decisions`, `open_next_steps`, `summary`)
+     - extracted `entities` and `relations`
+
+4. **Privacy Escape Hatch**:
+   - If the user says `"off the record"`, `"[private]"`, or `"don't store this"`, skip `memory_store_turn` completely (`"off the record"` / `"don't store this"`) OR pass `is_private: true` (`"[private]"`) as requested, and confirm clearly.

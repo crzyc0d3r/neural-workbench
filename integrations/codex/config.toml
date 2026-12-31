@@ -1,0 +1,19 @@
+# OpenAI Codex CLI MCP configuration for Brain (~/.codex/config.toml)
+
+# Streamable HTTP transport (recommended for local or remote HTTPS)
+[mcp_servers.brain]
+url = "http://127.0.0.1:8787/mcp"
+# Uncomment if AUTH_MODE=secured on Brain (reads Authorization token from env var):
+# bearer_token_env_var = "BRAIN_API_KEY"
+
+# --- Alternative: Stdio Bridge Variant ---
+# Uncomment this section (and comment out the HTTP section above) to use
+# the zero-dependency Node 22 stdio bridge instead:
+#
+# [mcp_servers.brain]
+# command = "node"
+# args = ["/ABSOLUTE/PATH/TO/brain/scripts/brain-mcp-stdio.mjs"]
+#
+# [mcp_servers.brain.env]
+# BRAIN_URL = "http://127.0.0.1:8787"
+# BRAIN_API_KEY = ""
