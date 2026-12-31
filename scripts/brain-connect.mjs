@@ -501,6 +501,13 @@ function buildAgentPlan(agentId, opts) {
       );
       actions.push(
         buildCopyFileAction(
+          path.join(home, '.agents', 'skills', 'brain-memory', 'SKILL.md'),
+          'universal-skill.md',
+          'Install Universal Cross-Agent Skill (~/.agents/skills)',
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
           path.join(home, '.gemini', 'config', 'rules', 'brain-memory.md'),
           'antigravity/always-on-rule.md',
           'Install Always-On Rule',
@@ -602,8 +609,11 @@ function buildAgentPlan(agentId, opts) {
         buildJsonMergeAction(
           settingsTarget,
           (cfg) => {
+            if (cfg.skillOverrides && cfg.skillOverrides['brain-memory'] === 'off') {
+              delete cfg.skillOverrides['brain-memory'];
+            }
             cfg.hooks = cfg.hooks || {};
-            const ensureHook = (eventName, commandStr, legacySuffix) => {
+            const ensureHook = (eventName, commandStr, matchSuffix) => {
               cfg.hooks[eventName] = Array.isArray(cfg.hooks[eventName])
                 ? cfg.hooks[eventName]
                 : [];
@@ -613,7 +623,7 @@ function buildAgentPlan(agentId, opts) {
                 for (const h of entry.hooks) {
                   if (
                     typeof h?.command === 'string' &&
-                    (h.command === commandStr || h.command.endsWith(legacySuffix))
+                    (h.command === commandStr || h.command.includes(matchSuffix))
                   ) {
                     h.command = commandStr;
                     updatedExisting = true;
@@ -626,8 +636,8 @@ function buildAgentPlan(agentId, opts) {
                 });
               }
             };
-            ensureHook('UserPromptSubmit', promptCmd, 'user-prompt-submit.sh');
-            ensureHook('Stop', stopCmd, 'stop-reminder.sh');
+            ensureHook('UserPromptSubmit', promptCmd, 'hooks/brain/user-prompt-submit');
+            ensureHook('Stop', stopCmd, 'hooks/brain/stop-reminder');
           },
           'Register cross-platform Claude Code hooks',
         ),
@@ -693,6 +703,64 @@ function buildAgentPlan(agentId, opts) {
           'Install Cursor alwaysApply rule',
         ),
       );
+      actions.push(
+        buildCopyFileAction(
+          path.join(home, '.cursor', 'skills', 'brain-memory', 'SKILL.md'),
+          'cursor/SKILL.md',
+          'Install Cursor Skill',
+        ),
+      );
+      const cursorHookDir = path.join(home, '.cursor', 'hooks', 'brain');
+      const cursorPromptMjs = path.join(cursorHookDir, 'user-prompt-submit.mjs');
+      const cursorStopMjs = path.join(cursorHookDir, 'stop-reminder.mjs');
+      actions.push(
+        buildCopyFileAction(
+          cursorPromptMjs,
+          'claude-code/hooks/user-prompt-submit.mjs',
+          'Install Cursor beforeSubmitPrompt hook',
+          true,
+          true,
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          cursorStopMjs,
+          'claude-code/hooks/stop-reminder.mjs',
+          'Install Cursor stop hook',
+          true,
+          true,
+        ),
+      );
+      const cursorPromptCmd = `node "${cursorPromptMjs.replace(/\\/g, '/')}" --agent cursor`;
+      const cursorStopCmd = `node "${cursorStopMjs.replace(/\\/g, '/')}" --agent cursor`;
+      actions.push(
+        buildJsonMergeAction(
+          path.join(home, '.cursor', 'hooks.json'),
+          (cfg) => {
+            cfg.version = cfg.version || 1;
+            cfg.hooks = cfg.hooks || {};
+            const ensureFlatHook = (eventName, commandStr, marker) => {
+              cfg.hooks[eventName] = Array.isArray(cfg.hooks[eventName])
+                ? cfg.hooks[eventName]
+                : [];
+              let found = false;
+              for (const h of cfg.hooks[eventName]) {
+                if (typeof h?.command === 'string' && h.command.includes(marker)) {
+                  h.command = commandStr;
+                  h.type = 'command';
+                  found = true;
+                }
+              }
+              if (!found) {
+                cfg.hooks[eventName].push({ command: commandStr, type: 'command' });
+              }
+            };
+            ensureFlatHook('beforeSubmitPrompt', cursorPromptCmd, 'hooks/brain/user-prompt-submit');
+            ensureFlatHook('stop', cursorStopCmd, 'hooks/brain/stop-reminder');
+          },
+          'Register Cursor hooks',
+        ),
+      );
       notes.push(
         `  Next: Restart Cursor or open Settings -> MCP to confirm 'brain' is green.`,
       );
@@ -728,6 +796,13 @@ function buildAgentPlan(agentId, opts) {
           'Merge Windsurf global_rules.md',
         ),
       );
+      actions.push(
+        buildCopyFileAction(
+          path.join(home, '.codeium', 'windsurf', 'skills', 'brain-memory', 'SKILL.md'),
+          'windsurf/SKILL.md',
+          'Install Windsurf Skill',
+        ),
+      );
       notes.push(
         `  Next: Open Windsurf Cascade -> MCP icon -> Refresh to load Brain tools.`,
       );
@@ -755,6 +830,67 @@ function buildAgentPlan(agentId, opts) {
           'Merge Codex AGENTS.md',
         ),
       );
+      actions.push(
+        buildCopyFileAction(
+          path.join(home, '.codex', 'skills', 'brain-memory', 'SKILL.md'),
+          'codex/SKILL.md',
+          'Install Codex Skill',
+        ),
+      );
+      const codexHookDir = path.join(home, '.codex', 'hooks', 'brain');
+      const codexPromptMjs = path.join(codexHookDir, 'user-prompt-submit.mjs');
+      const codexStopMjs = path.join(codexHookDir, 'stop-reminder.mjs');
+      actions.push(
+        buildCopyFileAction(
+          codexPromptMjs,
+          'claude-code/hooks/user-prompt-submit.mjs',
+          'Install Codex UserPromptSubmit hook',
+          true,
+          true,
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          codexStopMjs,
+          'claude-code/hooks/stop-reminder.mjs',
+          'Install Codex Stop hook',
+          true,
+          true,
+        ),
+      );
+      const codexPromptCmd = `node "${codexPromptMjs.replace(/\\/g, '/')}" --agent codex`;
+      const codexStopCmd = `node "${codexStopMjs.replace(/\\/g, '/')}" --agent codex`;
+      actions.push(
+        buildJsonMergeAction(
+          path.join(home, '.codex', 'hooks.json'),
+          (cfg) => {
+            cfg.hooks = cfg.hooks || {};
+            const ensureCodexHook = (eventName, commandStr, marker) => {
+              cfg.hooks[eventName] = Array.isArray(cfg.hooks[eventName])
+                ? cfg.hooks[eventName]
+                : [];
+              let found = false;
+              for (const entry of cfg.hooks[eventName]) {
+                if (!Array.isArray(entry?.hooks)) continue;
+                for (const h of entry.hooks) {
+                  if (typeof h?.command === 'string' && h.command.includes(marker)) {
+                    h.command = commandStr;
+                    found = true;
+                  }
+                }
+              }
+              if (!found) {
+                cfg.hooks[eventName].push({
+                  hooks: [{ type: 'command', command: commandStr, timeout: 5 }],
+                });
+              }
+            };
+            ensureCodexHook('UserPromptSubmit', codexPromptCmd, 'hooks/brain/user-prompt-submit');
+            ensureCodexHook('Stop', codexStopCmd, 'hooks/brain/stop-reminder');
+          },
+          'Register Codex hooks',
+        ),
+      );
       if (transport === 'http' && opts.apiKey) {
         notes.push(`  Note: Export BRAIN_API_KEY in your shell before running codex.`);
       }
@@ -773,15 +909,68 @@ function buildAgentPlan(agentId, opts) {
                 ? { headers: { Authorization: `Bearer ${opts.apiKey}` } }
                 : {}),
             };
+      const geminiHookDir = path.join(home, '.gemini', 'hooks', 'brain');
+      const geminiPromptMjs = path.join(geminiHookDir, 'user-prompt-submit.mjs');
+      const geminiStopMjs = path.join(geminiHookDir, 'stop-reminder.mjs');
+      actions.push(
+        buildCopyFileAction(
+          geminiPromptMjs,
+          'claude-code/hooks/user-prompt-submit.mjs',
+          'Install Gemini CLI BeforeAgent hook',
+          true,
+          true,
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          geminiStopMjs,
+          'claude-code/hooks/stop-reminder.mjs',
+          'Install Gemini CLI AfterAgent hook',
+          true,
+          true,
+        ),
+      );
+      const geminiBeforeCmd = `node "${geminiPromptMjs.replace(/\\/g, '/')}" --agent gemini-cli`;
+      const geminiAfterCmd = `node "${geminiStopMjs.replace(/\\/g, '/')}" --agent gemini-cli`;
       actions.push(
         buildJsonMergeAction(
           settingsTarget,
           (cfg) => {
             cfg.mcpServers = cfg.mcpServers || {};
             cfg.mcpServers.brain = serverCfg;
+            cfg.hooks = cfg.hooks || {};
+            const ensureGeminiHook = (eventName, commandStr, marker) => {
+              cfg.hooks[eventName] = Array.isArray(cfg.hooks[eventName])
+                ? cfg.hooks[eventName]
+                : [];
+              let found = false;
+              for (const entry of cfg.hooks[eventName]) {
+                if (!Array.isArray(entry?.hooks)) continue;
+                for (const h of entry.hooks) {
+                  if (typeof h?.command === 'string' && h.command.includes(marker)) {
+                    h.command = commandStr;
+                    found = true;
+                  }
+                }
+              }
+              if (!found) {
+                cfg.hooks[eventName].push({
+                  hooks: [{ type: 'command', command: commandStr, timeout: 5000 }],
+                });
+              }
+            };
+            ensureGeminiHook('BeforeAgent', geminiBeforeCmd, 'hooks/brain/user-prompt-submit');
+            ensureGeminiHook('AfterAgent', geminiAfterCmd, 'hooks/brain/stop-reminder');
           },
-          `Merge Gemini CLI MCP server (${transport})`,
+          `Merge Gemini CLI MCP server & hooks (${transport})`,
           Boolean(opts.apiKey),
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          path.join(home, '.gemini', 'skills', 'brain-memory', 'SKILL.md'),
+          'gemini-cli/SKILL.md',
+          'Install Gemini CLI Skill',
         ),
       );
       actions.push(
