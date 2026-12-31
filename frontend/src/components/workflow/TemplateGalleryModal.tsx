@@ -184,6 +184,12 @@ export function orderedNodes(spec: WorkflowGraphSpec): WorkflowNodeSpec[] {
   return computeStageColumns(spec).flat();
 }
 
+function fallbackStepTypeLabel(nodeType: string): string {
+  if (nodeType === 'crew_agent') return 'Agent';
+  if (nodeType === 'crew_synthesizer') return 'Synthesizer';
+  return prettyCapability(nodeType);
+}
+
 export function StepChip({
   node,
   compact = false,
@@ -195,18 +201,19 @@ export function StepChip({
   const pill =
     meta?.pillClass ||
     'bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-secondary)]';
+  const fallback = fallbackStepTypeLabel(node.node_type);
   return (
     <span
       className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium leading-tight max-w-[180px] ${pill}`}
-      title={`${meta?.label || node.node_type}: ${node.title}`}
+      title={`${meta?.label || fallback}: ${node.title}`}
     >
       <StepTypeIcon nodeType={node.node_type} className="h-3 w-3 shrink-0" />
-      <span className="truncate">{compact ? meta?.shortLabel || node.node_type : node.title || meta?.shortLabel}</span>
+      <span className="truncate">{compact ? meta?.shortLabel || fallback : node.title || meta?.shortLabel || fallback}</span>
     </span>
   );
 }
 
-/** Horizontal step chain: `SQL Query → Crew Analyst → Save Memory` */
+/** Horizontal step chain: `SQL Query → AI Analyst → Save Memory` */
 export function PipelineChain({
   spec,
   max = 5,
@@ -261,11 +268,11 @@ export function PipelineChain({
 // Template Gallery
 // =============================================================================
 
-type CapabilityFilter = 'all' | 'crew' | 'cli' | 'db' | 'web' | 'control';
+type CapabilityFilter = 'all' | 'multi_agent' | 'cli' | 'db' | 'web' | 'control';
 
 const CAPABILITY_FILTERS: { id: CapabilityFilter; label: string; icon: LucideIcon }[] = [
   { id: 'all', label: 'All', icon: LayoutGrid },
-  { id: 'crew', label: 'Crew Multi-Agent', icon: Users },
+  { id: 'multi_agent', label: 'Multi-Agent', icon: Users },
   { id: 'cli', label: 'Agent CLI', icon: Terminal },
   { id: 'db', label: 'Database SQL', icon: Database },
   { id: 'web', label: 'Web Search', icon: Globe },
@@ -285,7 +292,7 @@ const CATEGORY_ICONS: Record<string, LucideIcon> = {
 
 const CATEGORY_LONG_LABELS: Record<string, string> = {
   all: 'All Templates',
-  crews: 'Multi-Agent Crews',
+  crews: 'Multi-Agent Pipelines',
   executive: 'Executive & Email/Plaud',
   engineering: 'Engineering & Code Audit',
   research: 'Research & Web Intelligence',
@@ -309,8 +316,12 @@ function matchesCapability(tpl: WorkflowTemplateDto, cap: CapabilityFilter): boo
   );
   const capHas = (...needles: string[]) => caps.some((c) => needles.some((n) => c.includes(n)));
   switch (cap) {
-    case 'crew':
-      return types.has('crew_agent') || types.has('crew_synthesizer') || capHas('crew');
+    case 'multi_agent':
+      return (
+        types.has('crew_agent') ||
+        types.has('crew_synthesizer') ||
+        capHas('multi_agent', 'parallel_agents', 'sequential_agents', 'crew')
+      );
     case 'cli':
       return types.has('cli_agent') || capHas('cli');
     case 'db':
@@ -327,7 +338,19 @@ function templateBucket(tpl: WorkflowTemplateDto): string {
 }
 
 export function prettyCapability(cap: string): string {
+  const normalized = cap.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (
+    normalized === 'crew' ||
+    normalized === 'crews' ||
+    normalized === 'parallel_crew' ||
+    normalized === 'sequential_crew' ||
+    normalized === 'crew_multi_agent' ||
+    normalized === 'multi_agent'
+  ) {
+    return 'Multi-Agent';
+  }
   return cap
+    .replace(/\bcrews?\b/gi, 'Multi-Agent')
     .replace(/[_-]+/g, ' ')
     .replace(/\b\w/g, (m) => m.toUpperCase());
 }
@@ -462,7 +485,7 @@ export function TemplateGalleryModal({
                     Workflow Template Gallery
                   </h2>
                   <p className="text-xs text-[var(--text-muted)]">
-                    {allTemplates.length} prebuilt Crew, CLI, Data &amp; Web pipelines — preview the DAG, then load
+                    {allTemplates.length} prebuilt AI Agent, CLI, Data &amp; Web pipelines — preview the DAG, then load
                     into the canvas in one click.
                   </p>
                 </div>
@@ -715,7 +738,7 @@ function TemplatePreviewPane({
   }, [tpl.graph_spec]);
   const columns = useMemo(() => computeStageColumns(spec), [spec]);
   const titleByKey = useMemo(() => new Map(spec.nodes.map((n) => [n.key, n.title || n.key])), [spec]);
-  const crewNodes = spec.nodes.filter((n) => {
+  const agentNodes = spec.nodes.filter((n) => {
     const c = n.config || {};
     return typeof c.role === 'string' || typeof c.goal === 'string' || typeof c.task === 'string';
   });
@@ -796,7 +819,7 @@ function TemplatePreviewPane({
                           </span>
                         </div>
                         <div className="mt-1 text-[10.5px] text-[var(--text-muted)]">
-                          {meta?.label || n.node_type}
+                          {meta?.label || fallbackStepTypeLabel(n.node_type)}
                           {deps.length > 0 && <> · after {deps.map((d) => titleByKey.get(d)).join(', ')}</>}
                         </div>
                       </div>
@@ -808,11 +831,11 @@ function TemplatePreviewPane({
           </ol>
         </div>
 
-        {crewNodes.length > 0 && (
+        {agentNodes.length > 0 && (
           <div>
-            <div className="ui-section-title mb-2">Crew Roles &amp; Goals</div>
+            <div className="ui-section-title mb-2">Agent Roles &amp; Goals</div>
             <div className="flex flex-col gap-2">
-              {crewNodes.map((n) => {
+              {agentNodes.map((n) => {
                 const c = n.config || {};
                 const role = typeof c.role === 'string' ? c.role : '';
                 const goal = typeof c.goal === 'string' ? c.goal : '';

@@ -1,5 +1,5 @@
 /**
- * Workflow Step Catalog, Crew Persona Presets, Built-in Templates & Graph Helpers.
+ * Workflow Step Catalog, Agent Persona Presets, Built-in Templates & Graph Helpers.
  *
  * Shared by the Canvas IDE (`components/workflow/*`) and the Workflows Hub
  * (`views/WorkflowsView.tsx`). Pure data + pure functions — no React imports.
@@ -36,7 +36,7 @@ export interface StepTypeDefinition {
 }
 
 export const STEP_CATEGORIES: { id: StepCategoryId; label: string; description: string }[] = [
-  { id: 'agents', label: 'AI Agents & Crews', description: 'LLM crew agents, headless CLI agents and synthesizers' },
+  { id: 'agents', label: 'AI Agents & Models', description: 'LLM agents, headless CLI agents, and multi-agent synthesizers' },
   { id: 'data', label: 'Data & Memory', description: 'SQL, Brain knowledge graph, synced connectors and memory' },
   { id: 'web', label: 'Web & Integrations', description: 'Web search, page fetch, HTTP APIs and MCP tools' },
   { id: 'control', label: 'Logic & Control', description: 'Branching, fan-out, JSON transforms and shell commands' },
@@ -51,9 +51,9 @@ export const STEP_TYPE_CATALOG: Record<string, StepTypeDefinition> = {
   crew_agent: {
     type: 'crew_agent',
     category: 'agents',
-    label: 'Crew Agent',
-    shortLabel: 'Crew',
-    description: 'CrewAI-style LLM agent with Role, System Prompt, Goal and Task. Any cloud or local model.',
+    label: 'AI Agent',
+    shortLabel: 'Agent',
+    description: 'Role-driven LLM agent with System Prompt, Goal, and Task on any cloud or local model.',
     iconName: 'Bot',
     colorHex: '#8b5cf6',
     pillClass: 'bg-violet-500/15 text-violet-300 border border-violet-500/30',
@@ -104,17 +104,17 @@ export const STEP_TYPE_CATALOG: Record<string, StepTypeDefinition> = {
   crew_synthesizer: {
     type: 'crew_synthesizer',
     category: 'agents',
-    label: 'Crew Synthesizer',
-    shortLabel: 'Synth',
-    description: 'Judge, critique and merge the outputs of parallel crew agents into one decision.',
+    label: 'Agent Synthesizer',
+    shortLabel: 'Synthesizer',
+    description: 'Judge, critique, and merge the outputs of parallel agents into one decision.',
     iconName: 'Combine',
     colorHex: '#d946ef',
     pillClass: 'bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/30',
     iconBgClass: 'bg-fuchsia-500/20 text-fuchsia-300',
     defaultConfig: {
-      role: 'Crew Judge & Synthesizer',
+      role: 'Lead Judge & Synthesizer',
       system_prompt: 'You compare multiple expert reports, resolve conflicts with explicit reasoning, and produce a single authoritative synthesis.',
-      goal: 'Merge all upstream crew outputs into one prioritized, de-duplicated recommendation.',
+      goal: 'Merge all upstream agent outputs into one prioritized, de-duplicated recommendation.',
       rubric: 'Score each upstream report 1-5 on correctness, evidence and actionability. Call out disagreements explicitly.',
       expected_output: 'markdown',
       model: '',
@@ -330,6 +330,7 @@ const STEP_TYPE_ALIASES: Record<string, string> = {
   command: 'shell_cmd',
   shell: 'shell_cmd',
   llm: 'crew_agent',
+  ai_agent: 'crew_agent',
   crew: 'crew_agent',
   sql: 'db_query',
   http: 'http_request',
@@ -360,7 +361,7 @@ export function getStepTypeMeta(nodeType: string): StepTypeDefinition {
 }
 
 // =============================================================================
-// Crew persona presets
+// Agent persona presets
 // =============================================================================
 
 export interface CrewPersonaPreset {
@@ -445,12 +446,12 @@ export const CREW_PERSONA_PRESETS: CrewPersonaPreset[] = [
     expected_output: 'markdown',
   },
   {
-    id: 'crew_judge',
-    name: 'Crew Judge & Synthesizer',
+    id: 'lead_judge',
+    name: 'Lead Judge & Synthesizer',
     badge: '⚖️',
-    role: 'Crew Judge & Synthesizer',
+    role: 'Lead Judge & Synthesizer',
     system_prompt:
-      'You are the impartial judge of a multi-agent crew. You receive several expert reports, score each on correctness, evidence and actionability, explicitly resolve disagreements with reasoning, remove duplicates, and produce one prioritized final answer. Be decisive: end with a clear recommendation.',
+      'You are the impartial judge of a multi-agent team. You receive several expert reports, score each on correctness, evidence and actionability, explicitly resolve disagreements with reasoning, remove duplicates, and produce one prioritized final answer. Be decisive: end with a clear recommendation.',
     goal: 'Merge parallel expert outputs into one authoritative, prioritized decision.',
     expected_output: 'markdown',
   },
@@ -497,7 +498,7 @@ export type TemplateCategoryId =
 
 export const TEMPLATE_CATEGORIES: { id: TemplateCategoryId; label: string; description: string }[] = [
   { id: 'all', label: 'All Templates', description: 'Every built-in and saved template' },
-  { id: 'crews', label: 'Multi-Agent Crews', description: 'Parallel expert crews merged by a synthesizer/judge' },
+  { id: 'crews', label: 'Multi-Agent Pipelines', description: 'Parallel specialist agents merged by a synthesizer or judge' },
   { id: 'executive', label: 'Executive & Inbox', description: 'Email, Plaud meetings, briefs and action items' },
   { id: 'engineering', label: 'Engineering', description: 'Code review, refactoring, tests and code-graph Q&A' },
   { id: 'research', label: 'Web Research', description: 'Search, fetch, fact-check and competitive intel' },
@@ -595,15 +596,15 @@ const BRAIN_MCP_URL = 'http://127.0.0.1:8787/mcp';
 // =============================================================================
 
 export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
-  // ---------------------------------------------------------------- CREWS ---
+  // ------------------------------------------------ MULTI-AGENT PIPELINES ---
   tpl(
-    'parallel-architecture-review-crew',
+    'parallel-architecture-review-pipeline',
     'crews',
-    'Parallel Architecture Review Crew',
+    'Parallel Architecture Review Pipeline',
     '🏛️',
     'Architect + Security + Refactor experts review in parallel, a judge merges.',
-    'Pulls code-graph context for your question, fans out to three specialist crew agents running concurrently, then a Crew Judge scores, de-duplicates and merges their findings into one prioritized plan that is saved to Brain memory.',
-    ['llm', 'brain_graph', 'parallel_crew'],
+    'Pulls code-graph context for your question, fans out to three specialist AI agents running concurrently, then a Lead Judge scores, de-duplicates and merges their findings into one prioritized plan that is saved to Brain memory.',
+    ['llm', 'brain_graph', 'parallel_agents'],
     [
       n('context', 'Code Graph Context', 'graph_query', 0, 1, { query: '{{prompt}}' }),
       n('architect', 'Principal Architect', 'crew_agent', 1, 0, {
@@ -621,14 +622,14 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
         task: 'Propose a sequenced refactoring plan for: {{prompt}}\n\nContext:\n{{context.output}}',
         auto_inject_upstream: false,
       }, ['context']),
-      n('judge', 'Crew Judge', 'crew_synthesizer', 2, 1, {
-        ...persona('crew_judge'),
+      n('judge', 'Lead Judge', 'crew_synthesizer', 2, 1, {
+        ...persona('lead_judge'),
         rubric: 'Score each report 1-5 on correctness, evidence and actionability. Produce: 1) Consensus findings, 2) Disagreements and your ruling, 3) Top-7 prioritized action plan with owners (architecture/security/refactor).',
       }, ['architect', 'security', 'refactor']),
       n('save', 'Save Review to Brain', 'store_memory', 3, 1, {
         topic: 'architecture-reviews',
         thread_title: 'Architecture Review: {{prompt}}',
-        source_agent: 'brain-crew',
+        source_agent: 'brain-workflow',
         content: '{{judge.output}}',
       }, ['judge']),
     ],
@@ -640,7 +641,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
     '⚖️',
     'Two opposing agents argue, a judge rules with a JSON verdict.',
     'Grounds the debate in your Brain memories, then an optimistic and a skeptical strategist argue the decision in parallel. A judge returns a structured JSON verdict which is rendered into a one-page decision memo.',
-    ['llm', 'brain_graph', 'parallel_crew', 'json_mode'],
+    ['llm', 'brain_graph', 'parallel_agents', 'json_mode'],
     [
       n('memories', 'Recall Related Memories', 'graph_query', 0, 1, { query: '{{prompt}}' }),
       n('bull', 'Bull Strategist', 'crew_agent', 1, 0, {
@@ -658,7 +659,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
         auto_inject_upstream: false,
       }, ['memories']),
       n('verdict', 'Judge Verdict (JSON)', 'crew_synthesizer', 2, 1, {
-        ...persona('crew_judge'),
+        ...persona('lead_judge'),
         expected_output: 'json',
         rubric: 'Return JSON: {"decision":"go|no_go|go_with_conditions","confidence":0-1,"strongest_bull_point":"","strongest_bear_point":"","conditions":[""],"next_steps":[""]}',
       }, ['bull', 'bear']),
@@ -675,8 +676,8 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
     'Claude Code + Local Ollama Cross-Review',
     '🤝',
     'Two different models review the same diff; a judge reconciles them.',
-    'Captures the current git diff, has Claude Code (headless `claude -p`) and a fully local Ollama model review it independently, then a Crew Judge reconciles both reviews to cut false positives. Result saved to Brain.',
-    ['cli:claude', 'cli:ollama', 'shell', 'parallel_crew'],
+    'Captures the current git diff, has Claude Code (headless `claude -p`) and a fully local Ollama model review it independently, then a Lead Judge reconciles both reviews to cut false positives. Result saved to Brain.',
+    ['cli:claude', 'cli:ollama', 'shell', 'parallel_agents'],
     [
       n('diff', 'Git Diff', 'shell_cmd', 0, 1, { command: 'git --no-pager diff HEAD --stat && git --no-pager diff HEAD | head -c 60000', timeout_seconds: 60 }),
       n('claude', 'Claude Code Review', 'cli_agent', 1, 0, {
@@ -697,25 +698,25 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
         timeout_seconds: 900,
       }, ['diff']),
       n('reconcile', 'Reconcile Reviews', 'crew_synthesizer', 2, 1, {
-        ...persona('crew_judge'),
+        ...persona('lead_judge'),
         rubric: 'Issues flagged by BOTH reviewers are high-confidence. Issues flagged by one: verify against the diff and keep only if clearly real. Output a final ordered review with blockers first and a merge recommendation (approve / request changes).',
       }, ['claude', 'ollama']),
       n('save', 'Save Review', 'store_memory', 3, 1, {
         topic: 'code-reviews',
         thread_title: 'Cross-model review {{input.branch}}',
-        source_agent: 'brain-crew',
+        source_agent: 'brain-workflow',
         content: '{{reconcile.output}}',
       }, ['reconcile']),
     ],
   ),
   tpl(
-    'research-writer-editor-crew',
+    'research-writer-editor-pipeline',
     'crews',
-    'Research → Writer → Editor Content Crew',
+    'Research → Writer → Editor Content Pipeline',
     '✍️',
-    'Sequential crew turns live web research into a polished article.',
+    'Sequential specialist agents turn live web research into a polished article.',
     'Searches the web, a researcher builds a sourced fact base, a writer drafts a clear article from it, and an editor tightens style and verifies every claim is sourced before saving.',
-    ['web_search', 'llm', 'sequential_crew'],
+    ['web_search', 'llm', 'sequential_agents'],
     [
       n('search', 'Web Search', 'web_search', 0, 1, { provider: 'auto', query: '{{prompt}}', max_results: 8 }),
       n('researcher', 'Researcher', 'crew_agent', 1, 1, {
@@ -742,7 +743,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
       n('save', 'Save Article', 'store_memory', 4, 1, {
         topic: 'content',
         thread_title: 'Article: {{prompt}}',
-        source_agent: 'brain-crew',
+        source_agent: 'brain-workflow',
         content: '{{editor.output}}',
       }, ['editor']),
     ],
@@ -939,7 +940,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
       n('save', 'Save Plan', 'store_memory', 3, 1, {
         topic: 'refactors',
         thread_title: 'Refactor plan: {{prompt}}',
-        source_agent: 'brain-crew',
+        source_agent: 'brain-workflow',
         content: '{{critique.output}}',
       }, ['critique']),
     ],
@@ -965,7 +966,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
       }, ['target']),
       n('run', 'Run Test Suite', 'shell_cmd', 2, 1, { command: '{{input.test_command}}', timeout_seconds: 600 }, ['codex']),
       n('grade', 'Grade Tests', 'crew_synthesizer', 3, 1, {
-        ...persona('crew_judge'),
+        ...persona('lead_judge'),
         rubric: 'Given the generated tests and test-run output, report: pass/fail counts, failing tests with likely cause, missing edge cases, and a final quality grade A-F.',
       }, ['codex', 'run']),
     ],
@@ -1000,10 +1001,10 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
   tpl(
     'web-search-fetch-fact-check',
     'research',
-    'Web Search → Fetch → Fact-Check Crew',
+    'Web Search → Fetch → Fact-Check Pipeline',
     '🔎',
     'Read the top sources in full, then cross-check every claim.',
-    'Runs a zero-key web search, fetches the full text of the top two results, a Web Intelligence Researcher extracts claims with citations, and a Crew Judge cross-checks them for contradictions and assigns confidence.',
+    'Runs a zero-key web search, fetches the full text of the top two results, a Web Intelligence Researcher extracts claims with citations, and a Lead Judge cross-checks them for contradictions and assigns confidence.',
     ['web_search', 'web_fetch', 'llm'],
     [
       n('search', 'Web Search', 'web_search', 0, 1, { provider: 'auto', query: '{{prompt}}', max_results: 6 }),
@@ -1015,7 +1016,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
         auto_inject_upstream: false,
       }, ['page1', 'page2']),
       n('factcheck', 'Fact-Check Verdict', 'crew_synthesizer', 3, 1, {
-        ...persona('crew_judge'),
+        ...persona('lead_judge'),
         role: 'Fact-Check Editor',
         rubric: 'For each claim: SUPPORTED / CONTESTED / UNSUPPORTED with reasoning and citations. Finish with a 3-sentence answer to the original question and an overall confidence level.',
       }, ['research']),
@@ -1118,7 +1119,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
   tpl(
     'sql-parallel-map-analyst',
     'database',
-    'SQL → Parallel Map → Crew Analyst',
+    'SQL → Parallel Map → AI Analyst',
     '🧮',
     'Query failed runs, diagnose each row in parallel, then synthesize.',
     'Runs a read-only SQL query for recent failed task runs, fans out an LLM diagnosis per row with Parallel Map, and a SQL Data Scientist aggregates the per-row diagnoses into failure patterns and fixes.',
@@ -1339,13 +1340,13 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowTemplateDto[] = [
     'Pre-Deploy Readiness Gate',
     '🚦',
     'Git state + health + changes → judge GO/NO-GO before deploying.',
-    'Gathers uncommitted changes, recent commits and a live health check in parallel, a Crew Judge issues a structured GO / NO-GO decision as JSON, and the Condition Router records the release approval or the blocking reasons.',
+    'Gathers uncommitted changes, recent commits and a live health check in parallel, a Lead Judge issues a structured GO / NO-GO decision as JSON, and the Condition Router records the release approval or the blocking reasons.',
     ['shell', 'http', 'llm', 'json_mode', 'branching'],
     [
       n('git', 'Git State', 'shell_cmd', 0, 0, { command: 'git status --short; echo ---; git --no-pager log --oneline -15; echo ---; git --no-pager diff --stat HEAD~5..HEAD', timeout_seconds: 30 }),
       n('health', 'Current Health', 'http_request', 0, 2, { method: 'GET', url: '{{input.health_url}}', timeout_seconds: 10, fail_on_error: false }),
       n('judge', 'GO / NO-GO Judge', 'crew_synthesizer', 1, 1, {
-        ...persona('crew_judge'),
+        ...persona('lead_judge'),
         role: 'Release Manager',
         expected_output: 'json',
         rubric: 'Block if: uncommitted changes, current health non-2xx, or risky migrations/infra changes without notes. Return JSON {"go":true|false,"risk":"low|medium|high","blockers":[""],"release_notes":""}',
@@ -1551,7 +1552,7 @@ export function summarizeNodeCard(node: WorkflowNodeSpec): string {
       const goal = str(c.goal) || str(c.task) || str(c.prompt);
       const provider = str(c.provider_kind);
       const head = [role, model || provider].filter(Boolean).join(' · ');
-      return clip(head ? `${head} — ${goal}` : goal || 'Crew agent');
+      return clip(head ? `${head} — ${goal}` : goal || 'AI agent');
     }
     case 'cli_agent': {
       const cli = str(c.cli_name) || 'claude';
@@ -1559,7 +1560,7 @@ export function summarizeNodeCard(node: WorkflowNodeSpec): string {
       return clip(`${cli}${model ? ` (${model})` : ''} — ${goal || 'headless CLI agent'}`);
     }
     case 'crew_synthesizer':
-      return clip(`${modelTag}Merge upstream — ${str(c.goal) || str(c.rubric) || 'synthesize crew outputs'}`);
+      return clip(`${modelTag}Merge upstream — ${str(c.goal) || str(c.rubric) || 'synthesize upstream outputs'}`);
     case 'agent_task':
       return clip(`${str(c.agent_type) || 'brain agent'} — ${str(c.prompt) || str(c.task) || '{{prompt}}'}`);
     case 'db_query': {

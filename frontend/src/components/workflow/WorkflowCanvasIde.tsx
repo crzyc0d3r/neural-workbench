@@ -160,6 +160,23 @@ const STEP_MIME = 'application/x-brain-step';
 
 const CATEGORY_OPTIONS = ['general', 'crews', 'executive', 'engineering', 'research', 'database', 'devops', 'custom'];
 
+const CATEGORY_LABELS: Record<string, string> = {
+  general: 'General',
+  crews: 'Multi-Agent',
+  executive: 'Executive',
+  engineering: 'Engineering',
+  research: 'Research',
+  database: 'Database',
+  devops: 'DevOps',
+  custom: 'Custom',
+};
+
+function formatCategoryLabel(cat: string): string {
+  const key = (cat || 'general').toLowerCase();
+  if (CATEGORY_LABELS[key]) return CATEGORY_LABELS[key];
+  return cat.replace(/\bcrews?\b/gi, 'Multi-Agent');
+}
+
 const KEY_BASE: Record<string, string> = {
   crew_agent: 'agent',
   agent_task: 'brain_agent',
@@ -578,7 +595,7 @@ export function WorkflowCanvasIde(props: WorkflowCanvasIdeProps) {
         position: freeSpot(p.x + 36, p.y + 36),
         depends_on: [],
       };
-      // Keep the same upstream wiring for the copy (parallel crew pattern).
+      // Keep the same upstream wiring for the copy (parallel multi-agent pattern).
       const inbound = cur.edges.filter((e) => e.to === key).map((e) => ({ ...e, id: `e-${e.from}-${nk}${edgeHandle(e) ? `-${edgeHandle(e)}` : ''}`, to: nk }));
       commit([...cur.nodes, copy], [...cur.edges, ...inbound]);
       setSelectedKey(nk);
@@ -1210,12 +1227,12 @@ export function WorkflowCanvasIde(props: WorkflowCanvasIdeProps) {
             <select
               value={category || 'general'}
               onChange={(e) => onChangeMeta({ category: e.target.value })}
-              className="hidden lg:block shrink-0 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold capitalize text-[var(--accent)] outline-none"
+              className="hidden lg:block shrink-0 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] outline-none"
               title="Category"
             >
               {[...new Set([...CATEGORY_OPTIONS, category || 'general'])].map((c) => (
                 <option key={c} value={c}>
-                  {c}
+                  {formatCategoryLabel(c)}
                 </option>
               ))}
             </select>
@@ -1248,12 +1265,13 @@ export function WorkflowCanvasIde(props: WorkflowCanvasIdeProps) {
                 </label>
                 <label className="block">
                   <span className="mb-1 block text-[11px] font-semibold text-[var(--text-secondary)]">Category</span>
-                  <input className={FIELD_INPUT} list="wfc-categories" value={category} onChange={(e) => onChangeMeta({ category: e.target.value })} />
-                  <datalist id="wfc-categories">
-                    {CATEGORY_OPTIONS.map((c) => (
-                      <option key={c} value={c} />
+                  <select className={FIELD_INPUT} value={category || 'general'} onChange={(e) => onChangeMeta({ category: e.target.value })}>
+                    {[...new Set([...CATEGORY_OPTIONS, category || 'general'])].map((c) => (
+                      <option key={c} value={c}>
+                        {formatCategoryLabel(c)}
+                      </option>
                     ))}
-                  </datalist>
+                  </select>
                 </label>
                 <div className="flex justify-end">
                   <button type="button" className={BTN_PRIMARY} onClick={() => setGoalOpen(false)}>
@@ -1760,7 +1778,7 @@ export function WorkflowCanvasIde(props: WorkflowCanvasIdeProps) {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
                           <span className="truncate text-[10px] font-bold uppercase tracking-wider" style={{ color }}>
-                            {meta?.shortLabel || meta?.label || node.node_type}
+                            {(meta?.shortLabel || meta?.label || node.node_type).replace(/\bcrews?\b/gi, 'Agent')}
                           </span>
                           <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 font-mono text-[9.5px] text-[var(--text-muted)]">#{idx + 1}</span>
                         </div>
@@ -1872,14 +1890,14 @@ export function WorkflowCanvasIde(props: WorkflowCanvasIdeProps) {
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
                 <div className="pointer-events-auto max-w-md rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/90 p-6 text-center shadow-[var(--shadow-card)] backdrop-blur" data-canvas-ui>
                   <Sparkles className="mx-auto h-7 w-7 text-[var(--accent)]" />
-                  <h3 className="mt-2 text-sm font-semibold text-[var(--text-primary)]">Build your first Crew workflow</h3>
+                  <h3 className="mt-2 text-sm font-semibold text-[var(--text-primary)]">Build your first workflow</h3>
                   <p className="mt-1 text-xs text-[var(--text-muted)]">Drag steps from the palette, click + to add them, or start from a battle-tested template.</p>
                   <div className="mt-4 flex flex-wrap justify-center gap-2">
                     <button type="button" className={BTN_PRIMARY} onClick={onOpenTemplateGallery}>
                       <LayoutTemplate className="h-3.5 w-3.5" /> Browse templates
                     </button>
                     <button type="button" className={BTN_SECONDARY} onClick={() => addStep('crew_agent')}>
-                      <Plus className="h-3.5 w-3.5" /> Add Crew Agent
+                      <Plus className="h-3.5 w-3.5" /> Add AI Agent
                     </button>
                   </div>
                 </div>

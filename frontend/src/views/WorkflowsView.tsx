@@ -106,7 +106,7 @@ interface TemplateDraft {
 
 const LIBRARY_CATEGORIES: { id: LibraryCategory; label: string }[] = [
   { id: 'all', label: 'All' },
-  { id: 'crews', label: 'Multi-Agent Crews' },
+  { id: 'crews', label: 'Multi-Agent Pipelines' },
   { id: 'executive', label: 'Executive' },
   { id: 'engineering', label: 'Engineering' },
   { id: 'research', label: 'Research' },
@@ -116,7 +116,7 @@ const LIBRARY_CATEGORIES: { id: LibraryCategory; label: string }[] = [
 ];
 
 const CATEGORY_LABEL: Record<string, string> = {
-  crews: 'Multi-Agent Crew',
+  crews: 'Multi-Agent',
   executive: 'Executive',
   engineering: 'Engineering',
   research: 'Research',
@@ -169,7 +169,7 @@ function workflowCategory(wf: WorkflowDto): LibraryCategory {
 function deriveCapabilities(spec: WorkflowGraphSpec): string[] {
   const t = nodeTypes(spec);
   const caps: string[] = [];
-  if (t.has('crew_agent') || t.has('crew_synthesizer') || t.has('agent_task')) caps.push('crew_multi_agent');
+  if (t.has('crew_agent') || t.has('crew_synthesizer') || t.has('agent_task')) caps.push('multi_agent');
   if (t.has('cli_agent')) caps.push('agent_cli');
   if (t.has('db_query')) caps.push('database_sql');
   if (t.has('web_search') || t.has('web_fetch')) caps.push('web_search');
@@ -300,8 +300,8 @@ function makeStarterSpec(): WorkflowGraphSpec {
   return {
     nodes: [
       {
-        key: 'crew_analyst',
-        title: 'Crew Analyst',
+        key: 'ai_analyst',
+        title: 'AI Analyst',
         node_type: 'crew_agent',
         depends_on: [],
         position: { x: 120, y: 160 },
@@ -363,7 +363,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
   // Canvas draft
   const [draft, setDraft] = useState<CanvasDraft>(() => ({
     workflowId: null,
-    name: 'Untitled Crew Workflow',
+    name: 'Untitled Workflow',
     description: '',
     category: 'crews',
     defaultProviderId: '',
@@ -627,7 +627,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
   const startNewWorkflow = useCallback(() => {
     setDraft({
       workflowId: null,
-      name: 'Untitled Crew Workflow',
+      name: 'Untitled Workflow',
       description: '',
       category: 'crews',
       defaultProviderId: '',
@@ -1175,7 +1175,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2.5 flex-wrap">
-                  <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">Workflows &amp; Crew Studio</h1>
+                  <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">Workflows &amp; Agent Studio</h1>
                   {liveRunCount > 0 && (
                     <button
                       type="button"
@@ -1191,7 +1191,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
                   )}
                 </div>
                 <p className="mt-0.5 text-[13px] text-[var(--text-secondary)] max-w-2xl">
-                  Design multi-agent Crews, CLI agents, SQL &amp; web pipelines on a visual canvas — then run, schedule, and
+                  Design multi-agent pipelines, CLI agents, and SQL &amp; web automations on a visual canvas — then run, schedule, and
                   watch every step live.
                 </p>
               </div>
@@ -1306,7 +1306,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
             onLoadTemplate={loadTemplateIntoCanvas}
             onBrowseAll={() => openGallery('all')}
             onBlank={startBlankCanvas}
-            onNewCrew={startNewWorkflow}
+            onNewWorkflow={startNewWorkflow}
           />
         ) : (
           <>
@@ -1321,7 +1321,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
                   onClick={() => openGallery('all')}
                   className="text-left text-[13px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent)] transition-colors"
                 >
-                  Explore {builtinCount}+ Prebuilt Crew &amp; Data Templates <ArrowRight className="inline h-3.5 w-3.5 -mt-0.5" />
+                  Explore {builtinCount}+ Prebuilt Agent &amp; Data Templates <ArrowRight className="inline h-3.5 w-3.5 -mt-0.5" />
                 </button>
               </div>
               <div className="flex items-center gap-1.5 overflow-x-auto md:ml-auto pb-0.5">
@@ -1787,14 +1787,14 @@ function EmptyLibrary({
   onLoadTemplate,
   onBrowseAll,
   onBlank,
-  onNewCrew,
+  onNewWorkflow,
 }: {
   featured: WorkflowTemplateDto[];
   builtinCount: number;
   onLoadTemplate: (tpl: WorkflowTemplateDto) => void;
   onBrowseAll: () => void;
   onBlank: () => void;
-  onNewCrew: () => void;
+  onNewWorkflow: () => void;
 }) {
   return (
     <section className="ui-card p-6 lg:p-8 flex flex-col gap-6">
@@ -1804,9 +1804,9 @@ function EmptyLibrary({
             <Bot className="h-6 w-6" />
           </span>
           <div>
-            <h2 className="text-lg font-semibold text-[var(--text-primary)]">Build your first Crew workflow</h2>
+            <h2 className="text-lg font-semibold text-[var(--text-primary)]">Build your first workflow</h2>
             <p className="mt-1 text-[13px] text-[var(--text-secondary)] max-w-xl">
-              Start from a prebuilt pipeline — multi-agent Crews, Claude/Ollama CLI reviews, SQL analytics, web research,
+              Start from a prebuilt pipeline — multi-agent teams, Claude/Ollama CLI reviews, SQL analytics, web research,
               and executive briefs — or design from scratch on the canvas.
             </p>
           </div>
@@ -1815,8 +1815,8 @@ function EmptyLibrary({
           <button type="button" className="ui-btn-primary" onClick={onBrowseAll}>
             <LayoutGrid className="h-4 w-4" /> Browse All {builtinCount}+ Templates by Category
           </button>
-          <button type="button" className="ui-btn-secondary" onClick={onNewCrew}>
-            <Bot className="h-4 w-4" /> New Crew Workflow
+          <button type="button" className="ui-btn-secondary" onClick={onNewWorkflow}>
+            <Bot className="h-4 w-4" /> New Workflow
           </button>
           <button type="button" className="ui-btn-ghost" onClick={onBlank}>
             <Plus className="h-4 w-4" /> Start Blank Canvas
@@ -1949,7 +1949,7 @@ function SaveTemplateDialog({
             <input
               className="ui-input"
               value={draft.tagline}
-              placeholder="e.g. SQL Query → Parallel Crew Analysts → Synthesizer"
+              placeholder="e.g. SQL Query → Parallel AI Analysts → Synthesizer"
               onChange={(e) => onChange({ ...draft, tagline: e.target.value })}
             />
           </div>

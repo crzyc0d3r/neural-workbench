@@ -1701,7 +1701,7 @@ fn map_agent_type_to_cli(agent_type: &str) -> Option<&'static str> {
 fn agent_type_uses_workflow_default(agent_type: &str) -> bool {
     matches!(
         agent_type.trim().to_lowercase().as_str(),
-        "" | "default" | "crew" | "workflow" | "llm" | "auto"
+        "" | "default" | "crew" | "workflow-agent" | "workflow_agent" | "ai_agent" | "workflow" | "llm" | "auto"
     )
 }
 
@@ -1983,7 +1983,7 @@ async fn run_cli_agent_call(
     Ok((output, logs, gh, dr))
 }
 
-/// `agent_task` (legacy + Crew-capable) and `crew_agent` executor.
+/// `agent_task` (legacy + role-driven) and `crew_agent` / `ai_agent` executor.
 async fn execute_agent_node(
     ctx: &NodeRunCtx<'_>,
     node_type: &str,
@@ -1994,7 +1994,7 @@ async fn execute_agent_node(
     let agent_type = cfg_str(config, "agent_type")
         .unwrap_or_else(|| {
             if is_crew {
-                "crew".to_string()
+                "workflow-agent".to_string()
             } else {
                 ctx.run.agent_type.clone()
             }
@@ -2307,7 +2307,7 @@ async fn execute_crew_synthesizer_node(ctx: &NodeRunCtx<'_>, config: &Value, inp
             });
             Ok((v, text, 0, 0))
         }
-        Err(e) => Err(AppError::BadGateway(format!("crew_synthesizer LLM call failed: {e}"))),
+        Err(e) => Err(AppError::BadGateway(format!("Agent synthesizer LLM call failed: {e}"))),
     }
 }
 
@@ -2570,9 +2570,10 @@ pub const WORKFLOW_NODE_TYPES: &[&str] = &[
 pub fn normalize_node_type(raw: &str) -> Option<String> {
     let t = raw.trim().to_lowercase().replace('-', "_");
     let mapped = match t.as_str() {
+        "ai_agent" => "crew_agent",
         "command" | "shell" => "shell_cmd",
         "condition" | "router" | "if_else" => "condition_router",
-        "synthesizer" => "crew_synthesizer",
+        "synthesizer" | "agent_synthesizer" => "crew_synthesizer",
         "sql" => "db_query",
         "http" => "http_request",
         "mcp" => "mcp_tool",
@@ -7660,7 +7661,7 @@ mod tests {
         let spec = json!({
             "viewport": { "x": 10, "y": 20, "zoom": 0.9 },
             "nodes": [
-                { "key": "n1", "node_type": "crew_agent", "position": { "x": 60, "y": 60 } },
+                { "key": "n1", "node_type": "ai_agent", "position": { "x": 60, "y": 60 } },
                 { "key": "n2", "node_type": "cli_agent" },
                 { "key": "n3", "node_type": "crew_synthesizer", "depends_on": ["n1", "n2"] },
                 { "key": "n4", "node_type": "db_query" },

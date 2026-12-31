@@ -853,7 +853,7 @@ interface TestState {
   at: number;
 }
 
-const CREW_CARRY_KEYS = [
+const AGENT_CARRY_KEYS = [
   'role',
   'system_prompt',
   'goal',
@@ -1013,7 +1013,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
             <Sparkles className="mx-auto h-6 w-6 text-[var(--accent)]" />
             <p className="mt-2 text-sm font-semibold text-[var(--text-primary)]">Select a step to configure it</p>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
-              Assign models or CLIs, write Crew role / goal / task, bind upstream variables and test the step in isolation.
+              Assign models or CLIs, define agent role / goal / task, bind upstream variables and test the step in isolation.
             </p>
           </div>
           {nodes.length > 0 && (
@@ -1382,7 +1382,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                 <Field label="Command" hint="Binary to execute (absolute path or on PATH).">
                   <input className={FIELD_MONO} value={s('custom_command')} onChange={(e) => set({ custom_command: e.target.value || undefined })} placeholder={s('cli_name') === 'agy' ? 'agy' : '/usr/local/bin/my-agent'} />
                 </Field>
-                <Field label="Arguments" hint="One per line. Use {{prompt}} where the full Crew prompt goes (appended otherwise).">
+                <Field label="Arguments" hint="One per line. Use {{prompt}} where the full agent prompt goes (appended otherwise).">
                   <textarea
                     className={`${FIELD_MONO} resize-y`}
                     rows={3}
@@ -1399,14 +1399,14 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
     );
   };
 
-  // ------------------------------------------------------------------ crew
-  const renderCrew = () => {
+  // ------------------------------------------------------------------ agent role, goal & task
+  const renderAgentAnatomy = () => {
     const expected = s('expected_output', 'markdown') === 'json' ? 'json' : 'markdown';
     const taskValue = config.task !== undefined ? s('task') : s('prompt');
     const setTask = (v: string) => set(type === 'agent_task' ? { task: v, prompt: v } : { task: v });
     const activePreset = CREW_PERSONA_PRESETS.find((p) => p.role === s('role'));
     return (
-      <Section title="Crew Anatomy" icon={Users} accent={color}>
+      <Section title="Agent Role, Goal & Task" icon={Users} accent={color}>
         <div>
           <div className="mb-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">Persona preset</div>
           <div className="flex flex-wrap gap-1">
@@ -1909,7 +1909,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               <Segmented
                 value={pm as 'llm' | 'http' | 'template'}
                 options={[
-                  { value: 'llm', label: 'Crew LLM Prompt', icon: Bot },
+                  { value: 'llm', label: 'AI LLM Prompt', icon: Bot },
                   { value: 'http', label: 'HTTP Request', icon: Send },
                   { value: 'template', label: 'Template', icon: Braces },
                 ]}
@@ -2034,7 +2034,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
     const nextMeta = getStepTypeMeta(nextType);
     const fresh: Record<string, unknown> = JSON.parse(JSON.stringify(nextMeta?.defaultConfig ?? {}));
     if (AI_STEP_TYPES.has(nextType) && isAi) {
-      for (const k of CREW_CARRY_KEYS) if (config[k] !== undefined) fresh[k] = config[k];
+      for (const k of AGENT_CARRY_KEYS) if (config[k] !== undefined) fresh[k] = config[k];
       if (nextType === 'agent_task' && fresh.task !== undefined) fresh.prompt = fresh.task;
     }
     const nodePatch: Partial<WorkflowNodeSpec> = { node_type: nextType };
@@ -2202,7 +2202,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
           {tab === 'configure' && (
             <>
               {usesExecutor && renderExecutor()}
-              {isAi && renderCrew()}
+              {isAi && renderAgentAnatomy()}
               {renderTypeConfig()}
               {!isAi && !renderTypeConfig() && (
                 <Section title="Raw Config" icon={Code} accent={color}>

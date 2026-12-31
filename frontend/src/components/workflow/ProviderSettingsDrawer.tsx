@@ -208,7 +208,7 @@ export function ProviderSettingsDrawer({
                 Models, Agent CLIs &amp; Databases
               </h2>
               <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                Configure the executors your Crew steps run on and the databases <code className="text-[11px]">db_query</code> steps can read.
+                Configure the executors your agent steps run on and the databases <code className="text-[11px]">db_query</code> steps can read.
               </p>
             </div>
             <button
@@ -918,7 +918,7 @@ function LocalAndCliTab({
             </div>
             <div className="sm:col-span-2">
               <label className="ui-label">
-                Arguments <span className="font-normal text-[var(--text-muted)]">— use {'{{prompt}}'} to place the Crew prompt (appended otherwise)</span>
+                Arguments <span className="font-normal text-[var(--text-muted)]">— use {'{{prompt}}'} to place the agent prompt (appended otherwise)</span>
               </label>
               <input
                 className="ui-input font-mono !text-[12.5px]"
@@ -945,7 +945,7 @@ function LocalAndCliTab({
         {cliProfiles.length === 0 && !cliForm ? (
           <p className="text-xs text-[var(--text-muted)]">
             Register any headless agent binary (e.g. <span className="font-mono">agy</span>, an internal tool, or a wrapper
-            script) so Crew steps can run it.
+            script) so workflow steps can run it.
           </p>
         ) : (
           <div className="flex flex-col gap-2">
