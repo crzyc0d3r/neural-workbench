@@ -1,75 +1,36 @@
-# Connecting ChatGPT to Brain MCP (Remote HTTPS + OAuth 2.1 / Bearer)
+# Connecting ChatGPT to Brain MCP
 
-Because ChatGPT runs in OpenAI's cloud, it requires a **public HTTPS URL** pointing to your Brain server's Streamable HTTP endpoint (`https://<your-domain>/mcp`). Brain natively implements **OAuth 2.1 with Dynamic Client Registration (RFC 7591), Authorization Server Metadata (RFC 8414), Protected Resource Metadata (RFC 9728), and PKCE `S256`**, as well as Bearer API keys.
+[Home](../../README.md) · [Connecting agents](../../docs/agents.md) · [MCP protocol](../../docs/mcp-protocol.md)
 
----
+Use the remote connector when your ChatGPT workspace allows custom MCP servers. The connector needs an HTTPS address reachable from the client. The installer prints the settings and instructions for ChatGPT without modifying local files.
 
-## Step 1 — Expose Brain Over HTTPS (Pick One)
+## 1. Check the Brain endpoint
 
-### Option A: Cloudflare Tunnel (Zero Open Firewall Ports — Recommended)
+Follow [Deployment and security](../../docs/deployment-security.md) to configure a secured Brain server behind Caddy or Cloudflare Tunnel. Set `PUBLIC_URL` to the HTTPS base URL, without `/mcp`. Substitute your own host in these checks.
 
-1. In the Cloudflare Zero Trust Dashboard, create a Tunnel and point a public hostname (e.g., `brain.yourdomain.com`) to `http://brain:8787`.
-2. Edit `.env` in your Brain repository root:
-   ```env
-   AUTH_MODE=secured
-   ADMIN_PASSCODE=choose-a-strong-passcode
-   PUBLIC_URL=https://brain.yourdomain.com
-   CLOUDFLARE_TUNNEL_TOKEN=eyJ...your-tunnel-token...
-   ```
-3. Start Brain + Cloudflare Tunnel:
-   ```bash
-   docker compose --profile tunnel up -d --build
-   ```
-
-### Option B: Caddy Automatic TLS (VPS / Public IP with Ports 80 & 443)
-
-1. Point an `A`/`AAAA` DNS record for `brain.yourdomain.com` to your server.
-2. Edit `.env`:
-   ```env
-   AUTH_MODE=secured
-   ADMIN_PASSCODE=choose-a-strong-passcode
-   BRAIN_DOMAIN=brain.yourdomain.com
-   PUBLIC_URL=https://brain.yourdomain.com
-   ```
-3. Start Brain + Caddy:
-   ```bash
-   docker compose --profile caddy up -d --build
-   ```
-
-Verify discovery endpoints before connecting ChatGPT:
-```bash
-curl -s https://brain.yourdomain.com/.well-known/oauth-protected-resource | jq .
-curl -s https://brain.yourdomain.com/.well-known/oauth-authorization-server | jq .
-curl -s https://brain.yourdomain.com/api/health | jq .
+```sh
+curl -fsS https://brain.example.com/api/health
+curl -fsS https://brain.example.com/.well-known/oauth-protected-resource
+curl -fsS https://brain.example.com/.well-known/oauth-authorization-server
 ```
 
----
+The protected resource should end in `/mcp`. Check that the authorization server, registration and token URLs all point to your Brain domain.
 
-## Step 2 — Add Brain as a Custom MCP Connector in ChatGPT
+## 2. Connect the client
 
-1. Open **ChatGPT** → **Settings → Apps & Connectors → Advanced settings** and enable **Developer Mode** (available on ChatGPT Plus / Pro / Team / Enterprise / Edu plans).
-2. Click **Create** (or **New Connector**):
-   - **Name**: `Brain Memory`
-   - **Description**: `Shared cross-agent long-term memory and knowledge graph`
-   - **MCP Server URL**: `https://brain.yourdomain.com/mcp`
-   - **Authentication**:
-     - **OAuth (Recommended)**: Select **OAuth**. ChatGPT automatically discovers `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`, calls `POST /oauth/register`, and opens Brain's dark-mode consent screen at `/oauth/authorize`. Enter your `ADMIN_PASSCODE` and click **Approve**.
-     - **Bearer Token (Alternative)**: If your connector UI supports static headers, create an API key in Brain Web UI (**Agent Setup Hub → API Keys**) and set `Authorization: Bearer <BRAIN_API_KEY>`.
-3. Save the connector and confirm ChatGPT discovers all **7 Brain MCP tools** (`memory_recall`, `memory_resume`, `memory_store_turn`, `memory_update_handoff`, `memory_graph_query`, `memory_list_timeline`, `memory_manage`).
+1. In the Workbench, open [Agent Setup](../../docs/screens/setup-hub.png) → **Remote HTTPS** → **ChatGPT**. Enter the public base URL. You can also preview the connection instructions with `node scripts/brain-connect.mjs --agent chatgpt --url https://brain.example.com`.
+2. In the client’s custom MCP settings, name the connection **Brain Memory** and enter `https://brain.example.com/mcp` as the server URL. Select OAuth when available. Brain supports dynamic client registration and PKCE with `S256`.
+3. On Brain’s **Authorize MCP Client** page, verify the domain, client and redirect URI. Enter the admin passcode only on your own Brain server, then choose **Approve Access**.
+4. Enable the connection in a conversation. Ask for `memory_list_timeline` with `limit: 1` to verify access. Brain advertises [seven memory and five workspace tools](../../docs/mcp-protocol.md#mcp-tools). Client settings can limit which tools appear.
 
----
+If the client accepts static authorization headers, a dedicated key from **Agent Setup** → **Bearer API Key Manager** can supply `Authorization: Bearer <key>`. Keep the key out of prompts and instructions. MCP access includes tools that change or delete stored data.
 
-## Step 3 — Install Custom Instructions
+## 3. Verify cross-agent continuity
 
-Copy the prompt from [`integrations/chatgpt/custom-instructions.md`](./custom-instructions.md) into **ChatGPT → Settings → Personalization → Custom Instructions** so ChatGPT automatically runs the 3-phase memory loop (`source_agent: "chatgpt"`).
+Copy the instruction block from [ChatGPT Custom Instructions](custom-instructions.md) to the relevant client or project instructions. It uses `source_agent: "chatgpt"`.
 
----
+1. Ask ChatGPT to store a test decision on the topic `demo-map` using `memory_store_turn`.
+2. Open [Conversations](../../docs/screens/threads-handoff.png) in the Workbench. Check that the decision and ChatGPT badge appear.
+3. Ask another connected agent to call `memory_resume` for `demo-map`. Verify the same decision in its handoff.
 
-## Step 4 — Verify Cross-Agent Continuity
-
-1. Start a chat in ChatGPT with the Brain connector enabled and say:
-   > *"Resume my latest thread from Brain, or start a new topic `architecture-notes` and store a test decision."*
-2. Open **Brain Web UI** (`https://brain.yourdomain.com`) → **Timeline** or **Knowledge Graph** and confirm the turn appears with the emerald **`chatgpt`** badge.
-3. Jump to **Antigravity** or **Claude Code** and say:
-   > *"Continue what I was just discussing in ChatGPT."*
-   It will call `memory_resume` and pick up right where ChatGPT left off!
+Without a remote connector, select the conversation in the Workbench, choose `chatgpt` as the target and use **Copy Handoff Prompt**. Review the copied text before pasting it into a chat.

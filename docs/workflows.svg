@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="682" viewBox="0 0 1000 682" role="img" aria-labelledby="title desc">
+  <title id="title">Workflow count — execution and history</title>
+  <desc id="desc">A workflow counts saved workflows and formats the number. Both steps have outputs in run history. An optional third step can save the report to memory.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #eef5ff; }
+      .heading, .branch, .start { font-size: 24px; font-weight: 700; }
+      .body, .caption { font-size: 18px; fill: #c4d4e7; }
+      .start { fill: #102239; }
+      .caption { fill: #25415e; }
+      .branch, .mid, .result, .strong, .highlight { text-anchor: middle; }
+      .strong, .highlight { font-size: 18px; font-weight: 700; fill: #d9e8fb; }
+      .highlight { fill: #ffb27a; }
+      .result { font-size: 28px; font-weight: 700; }
+      .teal { color: #51e1cb; fill: #51e1cb; }
+      .blue { color: #91b5ff; fill: #91b5ff; }
+      .amber { color: #ffb27a; fill: #ffb27a; }
+      .dark { color: #155757; }
+      .left { fill: #103632; stroke: #2c8b7b; stroke-width: 1.5; }
+      .right { fill: #182e4c; stroke: #4972a6; stroke-width: 1.5; }
+      .icon { stroke: currentColor; stroke-width: 2.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+      .link { fill: none; stroke-width: 3; stroke-linejoin: round; }
+      .a { stroke: #51e1cb; marker-end: url(#teal-arrow); }
+      .b { stroke: #91b5ff; marker-end: url(#blue-arrow); }
+    </style>
+    <marker id="teal-arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="11" refX="10" refY="5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#51e1cb"/>
+    </marker>
+    <marker id="blue-arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="11" refX="10" refY="5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#91b5ff"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="998" height="680" rx="24" fill="#101c2b" stroke="#30445c" stroke-width="2"/>
+
+  <!-- One starting point, two paths -->
+  <rect x="255" y="26" width="490" height="72" rx="36" fill="#d9e8fb"/>
+  <g class="icon dark" transform="translate(311 62)">
+    <rect x="-18" y="-18" height="14" width="14" rx="3"/>
+    <rect x="4" y="4" height="14" width="14" rx="3"/>
+    <path d="M-11 -4 V5 Q-11 11 -5 11 H3 M-4 -11 H6 Q11 -11 11 -5 V4"/>
+  </g>
+  <text class="start" x="348" y="56">Workflow count</text>
+  <text class="caption" x="348" y="80">Run now or every Friday at 09:00 UTC</text>
+  <path class="link a" d="M435 97 V109 Q435 122 422 122 H276 Q254 122 254 143 V153"/>
+  <path class="link b" d="M565 97 V109 Q565 122 578 122 H724 Q746 122 746 143 V153"/>
+  <text class="branch teal" x="254" y="181">Two-step report</text>
+  <text class="branch blue" x="746" y="181">Run history and memory</text>
+
+  <!-- Two-step report -->
+  <rect class="left" x="34" y="202" width="440" height="100" rx="15"/>
+  <g class="icon teal" transform="translate(82 252)">
+    <ellipse cx="0" cy="-13" rx="17" ry="6.5"/>
+    <path d="M-17 -13 V13 C-17 22 17 22 17 13 V-13 M-17 0 C-17 9 17 9 17 0"/>
+  </g>
+  <text class="heading" x="130" y="234">SQL Query</text>
+  <text class="body" x="130" y="260">Count the workflows in Brain.</text>
+  <text class="body" x="130" y="284">Return the count as total.</text>
+  <path class="link a" d="M254 302 V340"/>
+  <rect class="left" x="34" y="346" width="440" height="100" rx="15"/>
+  <g class="icon teal" transform="translate(82 396)">
+    <path d="M-9 -17 H-13 Q-17 -17 -17 -12 V-5 Q-17 0 -22 0 Q-17 0 -17 5 V12 Q-17 17 -13 17 H-9 M9 -17 H13 Q17 -17 17 -12 V-5 Q17 0 22 0 Q17 0 17 5 V12 Q17 17 13 17 H9 M-5 -6 H5 M0 -6 V7 M-3 7 H3"/>
+  </g>
+  <text class="heading" x="130" y="378">Transform / Template</text>
+  <text class="body" x="130" y="404">Insert {{previous.rows.0.total}}</text>
+  <text class="body" x="130" y="428">into the report text.</text>
+  <path class="link a" d="M254 446 V484"/>
+  <rect class="left" x="34" y="490" width="440" height="111" rx="15"/>
+  <text class="branch teal" x="254" y="521">First run on a fresh server</text>
+  <text class="result" x="254" y="556">Saved workflows — 1</text>
+  <text class="body mid" x="254" y="582">The count includes this workflow.</text>
+
+  <!-- Run history and memory -->
+  <rect class="right" x="526" y="202" width="440" height="244" rx="15"/>
+  <text class="heading mid" x="746" y="237">Run Console</text>
+  <text class="body mid" x="746" y="265">Inspect both steps in Run History.</text>
+  <text class="highlight" x="746" y="290">2 completed steps · 1 optional step</text>
+  <g class="icon blue" aria-label="Two completed steps followed by an optional memory write">
+    <rect x="609" y="304" width="66" height="26" rx="5" fill="#91b5ff" stroke="none"/>
+    <rect x="713" y="304" width="66" height="26" rx="5" fill="#91b5ff" stroke="none"/>
+    <path d="M635 317 L640 322 L649 312 M739 317 L744 322 L753 312" stroke="#182e4c"/>
+    <path d="M682 317 H706 M700 312 L706 317 L700 322"/>
+    <path d="M786 317 H809" stroke="#ffb27a" stroke-dasharray="3 5"/>
+  </g>
+  <g class="icon amber">
+    <rect x="817" y="304" width="66" height="26" rx="5"/>
+    <path d="M843 317 H857 M850 310 V324"/>
+  </g>
+  <text class="body mid" x="746" y="359">To make the report searchable, add</text>
+  <text class="strong" x="746" y="384">Store Memory</text>
+  <text class="body mid" x="746" y="421">Set Content to {{format.output}}.</text>
+  <path class="link b" d="M746 446 V484"/>
+  <rect class="right" x="526" y="490" width="440" height="111" rx="15"/>
+  <text class="branch blue" x="746" y="521">With Store Memory</text>
+  <text class="result" x="746" y="556">Searchable report</text>
+  <text class="body mid" x="746" y="582">Brain saves the result as an agent_run.</text>
+
+  <path stroke="#223144" stroke-width="2" d="M50 625 H950"/>
+  <text class="body mid" x="500" y="657">The run keeps its output. Adding Store Memory also makes the report available to agents.</text>
+</svg>

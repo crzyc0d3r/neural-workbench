@@ -1,54 +1,37 @@
-# Connecting Grok to Brain MCP (Remote HTTPS + OAuth 2.1 / Bearer)
+# Connecting Grok to Brain MCP
 
-Grok supports remote Streamable HTTP MCP servers via **xAI Responses API (`mcp` tool)**, **Grok MCP Connectors**, and MCP-enabled desktop/CLI clients. Because Grok runs remotely, expose Brain over HTTPS first.
+[Home](../../README.md) · [Connecting agents](../../docs/agents.md) · [MCP protocol](../../docs/mcp-protocol.md)
 
----
+Choose the CLI for a local connection or the remote MCP endpoint for a hosted client. Both use `grok` as the agent ID.
 
-## Step 1 — Expose Brain Over HTTPS
+## 1. Connect Grok CLI
 
-Use either **Cloudflare Tunnel** (`docker compose --profile tunnel up -d --build`) or **Caddy** (`docker compose --profile caddy up -d --build`) with `AUTH_MODE=secured`, `ADMIN_PASSCODE`, and `PUBLIC_URL=https://brain.yourdomain.com` in `.env`.
+From the repository root, preview the installer changes with Node 22+.
 
-Create a dedicated Bearer API key for Grok in Brain Web UI (**Agent Setup Hub → API Keys → Create Key**, e.g. named `grok`) or use OAuth 2.1 where supported.
-
-Verify your remote endpoint:
-```bash
-curl -s https://brain.yourdomain.com/api/health
+```sh
+node scripts/brain-connect.mjs --agent grok --url http://127.0.0.1:8787 --dry-run
 ```
 
----
+Review the Brain section of `~/.grok/config.toml`, the [skill](SKILL.md) and the [always-on rule](always-on-rule.md). For a secured server, supply a dedicated `BRAIN_API_KEY` to the installer. The generated HTTP config includes the Bearer header, so keep the preview, config and backups private.
 
-## Step 2 — Connect Grok to Brain
+Repeat the command with `--apply` in place of `--dry-run` to install the files. Restart the client and ask it to call `memory_list_timeline` with `limit: 1`.
 
-### Option A: Grok Web / App MCP Connector (When Available on Your Account)
-1. Open **Grok → Settings → Connectors / Tools → Add MCP Server**.
-2. Configure:
-   - **Name**: `Brain Memory`
-   - **Server URL**: `https://brain.yourdomain.com/mcp`
-   - **Auth**: Choose **OAuth 2.1** (approve via `/oauth/authorize` with your `ADMIN_PASSCODE`) or **Bearer Token** (`Authorization: Bearer <BRAIN_API_KEY>`).
+## 2. Connect a remote client
 
-### Option B: xAI API / Grok SDK Remote MCP Tool
-Pass Brain as a remote MCP server in xAI Responses API requests:
-```json
-{
-  "model": "grok-4",
-  "tools": [
-    {
-      "type": "mcp",
-      "server_label": "brain",
-      "server_url": "https://brain.yourdomain.com/mcp",
-      "authorization": "Bearer YOUR_BRAIN_API_KEY"
-    }
-  ]
-}
-```
+If the client supports remote MCP, follow [Deployment and security](../../docs/deployment-security.md) to make a secured HTTPS endpoint available. In [Agent Setup](../../docs/screens/setup-hub.png), choose **Remote HTTPS** and **Grok**. Set the public base URL and use the following connection details in the client or API integration.
 
-### Option C: Zero-Connector Handoff Fallback (Grok Web Free / Mobile)
-If you are using a Grok surface where custom MCP connectors are not enabled yet:
-1. Open **Brain Web UI → Threads → Copy Handoff Prompt** (select target agent `grok`) and paste it into Grok to continue instantly with full goal/decision/next-step context.
-2. When done, paste or export your Grok chat into **Brain Web UI → Import / Export** (`format: "grok"` or `"markdown"`).
+| Setting | Value |
+| --- | --- |
+| Name | `Brain Memory` |
+| MCP server URL | `https://brain.example.com/mcp` with your own domain |
+| OAuth discovery | `https://brain.example.com/.well-known/oauth-protected-resource` |
+| OAuth authorization | Check the client and redirect URI on your Brain domain before choosing **Approve Access**. |
+| Static header, if supported | `Authorization: Bearer <key>` from **Agent Setup** → **Bearer API Key Manager** → **Create Key** |
 
----
+Copy the [Grok Custom Instructions](custom-instructions.md) into the client or system prompt. Keep credentials out of prompts. Verify the connection with a read before allowing writes. Brain exposes [all 12 MCP tools](../../docs/mcp-protocol.md#mcp-tools) through the same endpoint.
 
-## Step 3 — Install Custom Instructions
+## 3. Continue a conversation
 
-Copy the prompt from [`integrations/grok/custom-instructions.md`](./custom-instructions.md) into **Grok → Settings → Customize Grok** so Grok tags all writes with `source_agent: "grok"` and respects `"off the record"` / `"[private]"`.
+Ask Grok to call `memory_resume` with an existing topic and `target_agent: "grok"`. Check the returned goal and next step against the [Conversations](../../docs/screens/threads-handoff.png) view. When storing the next turn, reuse the thread ID and set `source_agent: "grok"`.
+
+If your client has no MCP support, open **Conversations**, select the thread, choose `grok` as the target and click **Copy Handoff Prompt**. Review the text before sharing it. To bring the conversation back, choose **Import & Backup** and select **Grok** for an export JSON file or **Markdown** for a transcript.

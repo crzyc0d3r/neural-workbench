@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="682" viewBox="0 0 1000 682" role="img" aria-labelledby="title desc">
+  <title id="title">A handoff from Codex to Cursor</title>
+  <desc id="desc">Codex saves a map decision and an open task. Brain returns a thread ID. Cursor resumes that thread, reads the handoff and checks the first map marker.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #eef5ff; }
+      .heading, .branch, .start { font-size: 24px; font-weight: 700; }
+      .body, .caption { font-size: 18px; fill: #c4d4e7; }
+      .start { fill: #102239; }
+      .caption { fill: #25415e; }
+      .branch, .mid, .result, .strong, .highlight { text-anchor: middle; }
+      .strong, .highlight { font-size: 18px; font-weight: 700; fill: #d9e8fb; }
+      .highlight { fill: #ffb27a; }
+      .result { font-size: 28px; font-weight: 700; }
+      .teal { color: #51e1cb; fill: #51e1cb; }
+      .blue { color: #91b5ff; fill: #91b5ff; }
+      .amber { color: #ffb27a; fill: #ffb27a; }
+      .dark { color: #155757; }
+      .left { fill: #103632; stroke: #2c8b7b; stroke-width: 1.5; }
+      .right { fill: #182e4c; stroke: #4972a6; stroke-width: 1.5; }
+      .icon { stroke: currentColor; stroke-width: 2.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+      .link { fill: none; stroke-width: 3; stroke-linejoin: round; }
+      .a { stroke: #51e1cb; marker-end: url(#teal-arrow); }
+      .b { stroke: #91b5ff; marker-end: url(#blue-arrow); }
+    </style>
+    <marker id="teal-arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="11" refX="10" refY="5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#51e1cb"/>
+    </marker>
+    <marker id="blue-arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="11" refX="10" refY="5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#91b5ff"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="998" height="680" rx="24" fill="#101c2b" stroke="#30445c" stroke-width="2"/>
+
+  <!-- One starting point, two paths -->
+  <rect x="255" y="26" width="490" height="72" rx="36" fill="#d9e8fb"/>
+  <g class="icon dark" transform="translate(311 62)">
+    <path d="M-15 -19 H5 L15 -9 V19 H-15 Z M5 -19 V-8 H15 M-8 -2 H5 M-8 4 H-2 M1 10 L5 14 L17 2"/>
+  </g>
+  <text class="start" x="348" y="56">Map planning</text>
+  <text class="caption" x="348" y="80">Plot trailheads on a map</text>
+  <path class="link a" d="M435 97 V109 Q435 122 422 122 H276 Q254 122 254 143 V153"/>
+  <path class="link b" d="M565 97 V109 Q565 122 578 122 H724 Q746 122 746 143 V153"/>
+  <text class="branch teal" x="254" y="181">Codex saves the decision</text>
+  <text class="branch blue" x="746" y="181">Cursor resumes the thread</text>
+
+  <!-- Codex saves the decision -->
+  <rect class="left" x="34" y="202" width="440" height="100" rx="15"/>
+  <g class="icon teal" transform="translate(82 252)">
+    <path d="M-14 -17 H14 Q19 -17 19 -12 V6 Q19 11 14 11 H-3 L-14 19 V11 Q-19 11 -19 6 V-12 Q-19 -17 -14 -17 Z M-10 -7 H10 M-10 1 H3"/>
+  </g>
+  <text class="heading" x="130" y="234">memory_store_turn</text>
+  <text class="body" x="130" y="260">Save the question and reply under</text>
+  <text class="body" x="130" y="284">the demo-map topic.</text>
+  <path class="link a" d="M254 302 V340"/>
+  <rect class="left" x="34" y="346" width="440" height="100" rx="15"/>
+  <g class="icon teal" transform="translate(82 396)">
+    <circle cx="0" cy="0" r="20"/>
+    <path d="M-10 0 L-3 7 L11 -8"/>
+  </g>
+  <text class="heading" x="130" y="378">Rolling handoff</text>
+  <text class="body" x="130" y="404">Record the goal, the decision and</text>
+  <text class="body" x="130" y="428">the next step for the map.</text>
+  <path class="link a" d="M254 446 V484"/>
+  <rect class="left" x="34" y="490" width="440" height="111" rx="15"/>
+  <text class="branch teal" x="254" y="521">Brain returns</text>
+  <text class="result" x="254" y="556">One thread ID</text>
+  <text class="body mid" x="254" y="582">Keep it with the conversation.</text>
+
+  <!-- Cursor resumes the thread -->
+  <rect class="right" x="526" y="202" width="440" height="244" rx="15"/>
+  <text class="heading mid" x="746" y="237">memory_resume</text>
+  <text class="body mid" x="746" y="265">Request the thread by its ID.</text>
+  <text class="highlight" x="746" y="290">1 decision · 1 open step</text>
+  <g class="icon blue" aria-label="A saved decision leads to an open task">
+    <circle cx="666" cy="317" r="14"/>
+    <path d="M659 317 L664 322 L673 312"/>
+    <path d="M689 317 H803 M795 310 L803 317 L795 324"/>
+  </g>
+  <g class="icon amber">
+    <circle cx="826" cy="317" r="14"/>
+    <circle cx="826" cy="317" r="3" fill="#ffb27a"/>
+  </g>
+  <text class="body mid" x="746" y="359">Saved decision</text>
+  <text class="strong" x="746" y="384">Use decimal degrees.</text>
+  <text class="body mid" x="746" y="421">Store latitude and longitude for each point.</text>
+  <path class="link b" d="M746 446 V484"/>
+  <rect class="right" x="526" y="490" width="440" height="111" rx="15"/>
+  <text class="branch blue" x="746" y="521">Next step</text>
+  <text class="result" x="746" y="556">Check the first marker</text>
+  <text class="body mid" x="746" y="582">Save the result in the same thread.</text>
+
+  <path stroke="#223144" stroke-width="2" d="M50 625 H950"/>
+  <text class="body mid" x="500" y="657">Several threads can share a topic. The thread ID selects the exact conversation.</text>
+</svg>
