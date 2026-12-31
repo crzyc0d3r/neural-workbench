@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{core::upsert_graph_items, ws::record_and_broadcast, AppState};
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, Clone)]
 #[allow(dead_code)]
 struct PendingMemory {
     id: Uuid,
@@ -19,7 +19,7 @@ struct PendingMemory {
     updated_at: DateTime<Utc>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, Clone)]
 struct PendingNode {
     id: Uuid,
     name: String,
@@ -31,6 +31,9 @@ pub fn spawn_background_worker(state: Arc<AppState>) {
     // 1. Primary embedding worker task
     let embed_state = state.clone();
     tokio::spawn(async move {
+        // Recover any in-flight 'processing' rows orphaned by a prior container stop/crash
+        reap_stale_processing_seconds(&embed_state.pool, 5).await;
+
         embed_state.embeddings.warmup().await;
 
         let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -57,18 +60,18 @@ pub fn spawn_background_worker(state: Arc<AppState>) {
         }
     });
 
-    // 2. Periodic 60s stale-'processing' reaper (>5 min -> reset to 'pending')
+    // 2. Periodic 30s stale-'processing' reaper (>2 min -> reset to 'pending')
     let reaper_state = state.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            reap_stale_processing(&reaper_state.pool).await;
+            reap_stale_processing_seconds(&reaper_state.pool, 120).await;
         }
     });
 
-    // 3. Independent optional LLM enrichment task (never blocks local ONNX embedding loop)
+    // 3. Independent optional LLM enrichment task (never blocks local embedding loop)
     if state.enrichment.is_enabled() {
         let enrich_state = state.clone();
         tokio::spawn(async move {
@@ -85,22 +88,24 @@ pub fn spawn_background_worker(state: Arc<AppState>) {
     }
 }
 
-async fn reap_stale_processing(pool: &PgPool) {
+async fn reap_stale_processing_seconds(pool: &PgPool, stale_secs: i64) {
     match sqlx::query(
         r#"
         UPDATE memories
         SET embedding_status = 'pending', embedding_claimed_at = NULL, updated_at = now()
         WHERE embedding_status = 'processing'
-          AND COALESCE(embedding_claimed_at, updated_at) < now() - interval '5 minutes'
+          AND COALESCE(embedding_claimed_at, updated_at) < now() - ($1 * interval '1 second')
         "#,
     )
+    .bind(stale_secs)
     .execute(pool)
     .await
     {
         Ok(res) if res.rows_affected() > 0 => {
-            tracing::warn!(
+            tracing::info!(
                 reaped = res.rows_affected(),
-                "Reaped stale processing memory rows back to pending"
+                stale_secs,
+                "Recovered stale processing memory rows back to pending"
             );
         }
         Err(e) => tracing::warn!(error = %e, "Failed reaping stale processing memories"),
@@ -112,16 +117,18 @@ async fn reap_stale_processing(pool: &PgPool) {
         UPDATE graph_nodes
         SET embedding_status = 'pending', embedding_claimed_at = NULL
         WHERE embedding_status = 'processing'
-          AND COALESCE(embedding_claimed_at, last_seen) < now() - interval '5 minutes'
+          AND COALESCE(embedding_claimed_at, last_seen) < now() - ($1 * interval '1 second')
         "#,
     )
+    .bind(stale_secs)
     .execute(pool)
     .await
     {
         Ok(res) if res.rows_affected() > 0 => {
-            tracing::warn!(
+            tracing::info!(
                 reaped = res.rows_affected(),
-                "Reaped stale processing graph_nodes back to pending"
+                stale_secs,
+                "Recovered stale processing graph_nodes back to pending"
             );
         }
         Err(e) => tracing::warn!(error = %e, "Failed reaping stale processing graph_nodes"),
@@ -130,7 +137,10 @@ async fn reap_stale_processing(pool: &PgPool) {
 }
 
 async fn process_memory_batch(state: &Arc<AppState>) -> (usize, bool) {
-    let rows = match sqlx::query_as::<_, PendingMemory>(
+    let claim_limit = state.embeddings.recommended_claim_size() as i64;
+    let sub_batch_size = state.embeddings.recommended_subbatch_size();
+
+    let mut rows = match sqlx::query_as::<_, PendingMemory>(
         r#"
         UPDATE memories
         SET embedding_status = 'processing', embedding_claimed_at = now(), updated_at = now()
@@ -138,12 +148,13 @@ async fn process_memory_batch(state: &Arc<AppState>) -> (usize, bool) {
             SELECT id FROM memories
             WHERE embedding_status = 'pending'
             ORDER BY created_at ASC
-            LIMIT 32
+            LIMIT $1
             FOR UPDATE SKIP LOCKED
         )
         RETURNING id, thread_id, content, summary, source_agent, updated_at
         "#,
     )
+    .bind(claim_limit)
     .fetch_all(&state.pool)
     .await
     {
@@ -158,75 +169,113 @@ async fn process_memory_batch(state: &Arc<AppState>) -> (usize, bool) {
         return (0, false);
     }
 
-    let texts: Vec<String> = rows
-        .iter()
-        .map(|r| {
-            if r.summary.is_empty() {
-                r.content.clone()
-            } else {
-                format!("{}\n{}", r.summary, r.content)
-            }
-        })
-        .collect();
+    // Sort claimed rows by effective input length ascending so each sub-batch pads only
+    // to the max token length of similar-sized turns instead of padding short turns to 512 tokens.
+    rows.sort_by_key(|r| (r.summary.len() + r.content.len()).min(2048));
 
-    let count = rows.len();
+    let total_claimed = rows.len();
     let mut had_err = false;
-    match state.embeddings.embed_batch(&texts).await {
-        Ok(vectors) => {
-            let mut ids = Vec::with_capacity(count);
-            for (row, vec) in rows.into_iter().zip(vectors.into_iter()) {
-                let pgv = Vector::from(vec);
-                if save_memory_embedding_with_retry(&state.pool, row.id, row.updated_at, &pgv).await
-                {
-                    ids.push(row.id);
+    let mut all_saved_ids = Vec::with_capacity(total_claimed);
+
+    for chunk in rows.chunks(sub_batch_size) {
+        let texts: Vec<String> = chunk
+            .iter()
+            .map(|r| {
+                if r.summary.is_empty() {
+                    r.content.clone()
                 } else {
-                    had_err = true;
+                    format!("{}\n{}", r.summary, r.content)
+                }
+            })
+            .collect();
+
+        match state.embeddings.embed_batch(&texts).await {
+            Ok(vectors) => {
+                match save_memory_embeddings_bulk(&state.pool, chunk, &vectors).await {
+                    Ok(saved_ids) => {
+                        all_saved_ids.extend(saved_ids);
+                    }
+                    Err(bulk_err) => {
+                        tracing::warn!(
+                            error = %bulk_err,
+                            count = chunk.len(),
+                            "Bulk UNNEST memory embedding update failed; falling back to per-row retry"
+                        );
+                        for (row, vec) in chunk.iter().zip(vectors.iter()) {
+                            let pgv = Vector::from(vec.clone());
+                            if save_memory_embedding_with_retry(
+                                &state.pool,
+                                row.id,
+                                row.updated_at,
+                                &pgv,
+                            )
+                            .await
+                            {
+                                all_saved_ids.push(row.id);
+                            } else {
+                                had_err = true;
+                            }
+                        }
+                    }
                 }
             }
-
-            if !ids.is_empty() {
-                record_and_broadcast(
-                    &state.pool,
-                    &state.ws,
-                    "memory_embedded",
-                    "worker",
-                    &format!("Embedded {} memory item(s)", ids.len()),
-                    json!({ "memory_ids": ids, "count": ids.len() }),
-                )
-                .await;
-            }
-        }
-        Err(e) => {
-            had_err = true;
-            let err_msg = e.to_string();
-            tracing::error!(error = %err_msg, count, "Batch memory embedding failed");
-            for row in rows {
-                if let Err(db_err) = sqlx::query(
-                    r#"
-                    UPDATE memories
-                    SET embedding_status = 'failed',
-                        embedding_error = $1,
-                        embedding_claimed_at = NULL,
-                        updated_at = now()
-                    WHERE id = $2 AND embedding_status = 'processing' AND updated_at = $3
-                    "#,
-                )
-                .bind(&err_msg)
-                .bind(row.id)
-                .bind(row.updated_at)
-                .execute(&state.pool)
-                .await
-                {
-                    tracing::warn!(error = %db_err, memory_id = %row.id, "Failed marking memory embedding failed");
+            Err(e) => {
+                had_err = true;
+                let err_msg = e.to_string();
+                tracing::error!(error = %err_msg, count = chunk.len(), "Batch memory embedding failed");
+                for row in chunk {
+                    if let Err(db_err) = sqlx::query(
+                        r#"
+                        UPDATE memories
+                        SET embedding_status = 'failed',
+                            embedding_error = $1,
+                            embedding_claimed_at = NULL,
+                            updated_at = now()
+                        WHERE id = $2 AND embedding_status = 'processing' AND updated_at = $3
+                        "#,
+                    )
+                    .bind(&err_msg)
+                    .bind(row.id)
+                    .bind(row.updated_at)
+                    .execute(&state.pool)
+                    .await
+                    {
+                        tracing::warn!(
+                            error = %db_err,
+                            memory_id = %row.id,
+                            "Failed marking memory embedding failed"
+                        );
+                    }
                 }
             }
         }
     }
 
-    (count, had_err)
+    if !all_saved_ids.is_empty() {
+        record_and_broadcast(
+            &state.pool,
+            &state.ws,
+            "memory_embedded",
+            "worker",
+            &format!(
+                "Embedded {} memory item(s) on {}",
+                all_saved_ids.len(),
+                state.embeddings.device_name()
+            ),
+            json!({
+                "memory_ids": all_saved_ids,
+                "count": all_saved_ids.len(),
+                "device": state.embeddings.device_name()
+            }),
+        )
+        .await;
+    }
+
+    (total_claimed, had_err)
 }
 
 async fn process_node_batch(state: &Arc<AppState>) -> (usize, bool) {
+    let claim_limit = state.embeddings.recommended_subbatch_size() as i64;
     let rows = match sqlx::query_as::<_, PendingNode>(
         r#"
         UPDATE graph_nodes
@@ -235,12 +284,13 @@ async fn process_node_batch(state: &Arc<AppState>) -> (usize, bool) {
             SELECT id FROM graph_nodes
             WHERE embedding_status = 'pending'
             ORDER BY first_seen ASC
-            LIMIT 32
+            LIMIT $1
             FOR UPDATE SKIP LOCKED
         )
         RETURNING id, name, node_type, description
         "#,
     )
+    .bind(claim_limit)
     .fetch_all(&state.pool)
     .await
     {
@@ -270,10 +320,17 @@ async fn process_node_batch(state: &Arc<AppState>) -> (usize, bool) {
     let mut had_err = false;
     match state.embeddings.embed_batch(&texts).await {
         Ok(vectors) => {
-            for (row, vec) in rows.into_iter().zip(vectors.into_iter()) {
-                let pgv = Vector::from(vec);
-                if !save_node_embedding_with_retry(&state.pool, row.id, &pgv).await {
-                    had_err = true;
+            if let Err(bulk_err) = save_node_embeddings_bulk(&state.pool, &rows, &vectors).await {
+                tracing::warn!(
+                    error = %bulk_err,
+                    count,
+                    "Bulk graph_nodes embedding update failed; falling back to per-row retry"
+                );
+                for (row, vec) in rows.into_iter().zip(vectors.into_iter()) {
+                    let pgv = Vector::from(vec);
+                    if !save_node_embedding_with_retry(&state.pool, row.id, &pgv).await {
+                        had_err = true;
+                    }
                 }
             }
         }
@@ -370,6 +427,91 @@ async fn process_enrichment_batch(state: &Arc<AppState>) -> usize {
         }
     }
     count
+}
+
+fn format_pgvector_literal(vec: &[f32]) -> String {
+    let mut s = String::with_capacity(vec.len() * 12 + 2);
+    s.push('[');
+    for (i, v) in vec.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{v}");
+    }
+    s.push(']');
+    s
+}
+
+async fn save_memory_embeddings_bulk(
+    pool: &PgPool,
+    rows: &[PendingMemory],
+    vectors: &[Vec<f32>],
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut claimed_ats = Vec::with_capacity(rows.len());
+    let mut vec_literals = Vec::with_capacity(rows.len());
+
+    for (r, v) in rows.iter().zip(vectors.iter()) {
+        ids.push(r.id);
+        claimed_ats.push(r.updated_at);
+        vec_literals.push(format_pgvector_literal(v));
+    }
+
+    let updated_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        UPDATE memories AS m
+        SET embedding = u.emb::vector,
+            embedding_status = 'ready',
+            embedding_error = NULL,
+            embedding_claimed_at = NULL,
+            updated_at = now()
+        FROM UNNEST($1::uuid[], $2::timestamptz[], $3::text[]) AS u(id, claimed_at, emb)
+        WHERE m.id = u.id
+          AND m.embedding_status = 'processing'
+          AND m.updated_at = u.claimed_at
+        RETURNING m.id
+        "#,
+    )
+    .bind(&ids)
+    .bind(&claimed_ats)
+    .bind(&vec_literals)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(updated_ids)
+}
+
+async fn save_node_embeddings_bulk(
+    pool: &PgPool,
+    rows: &[PendingNode],
+    vectors: &[Vec<f32>],
+) -> Result<(), sqlx::Error> {
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut vec_literals = Vec::with_capacity(rows.len());
+
+    for (r, v) in rows.iter().zip(vectors.iter()) {
+        ids.push(r.id);
+        vec_literals.push(format_pgvector_literal(v));
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE graph_nodes AS gn
+        SET embedding = u.emb::vector,
+            embedding_status = 'ready',
+            embedding_claimed_at = NULL
+        FROM UNNEST($1::uuid[], $2::text[]) AS u(id, emb)
+        WHERE gn.id = u.id
+          AND gn.embedding_status = 'processing'
+        "#,
+    )
+    .bind(&ids)
+    .bind(&vec_literals)
+    .execute(pool)
+    .await?;
+
+    Ok(())
 }
 
 async fn save_memory_embedding_with_retry(

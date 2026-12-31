@@ -59,6 +59,8 @@ export function Sidebar({
     (serverStatus?.queue.pending_memories ?? 0) + (serverStatus?.queue.pending_nodes ?? 0);
   const readyMemories = serverStatus?.queue.ready_memories ?? 0;
   const failedMemories = serverStatus?.queue.failed_memories ?? 0;
+  const activeDevice = (serverStatus?.embedding_device || 'cpu').toLowerCase();
+  const isGpu = activeDevice === 'cuda' || activeDevice === 'metal' || activeDevice === 'gpu';
 
   const wsIndicator =
     wsStatus === 'connected'
@@ -115,9 +117,13 @@ export function Sidebar({
             title={`Embeddings: ${readyMemories} ready, ${pendingTotal} queued, ${failedMemories} failed (${serverStatus?.embedding_model || 'bge-small'})`}
           >
             <span className="inline-flex items-center gap-1 text-slate-400 truncate">
-              <Cpu className="h-3 w-3 text-cyan-400 shrink-0" />
+              <Cpu className={`h-3 w-3 shrink-0 ${isGpu ? 'text-emerald-400' : 'text-cyan-400'}`} />
               {pendingTotal > 0 ? (
-                <span className="text-amber-300 font-medium">{pendingTotal} queued</span>
+                <span className="truncate">
+                  <span className="text-slate-300">{formatNumber(readyMemories)}</span>
+                  <span className="text-slate-600 mx-0.5">·</span>
+                  <span className="text-amber-300 font-medium">{formatNumber(pendingTotal)} q</span>
+                </span>
               ) : failedMemories > 0 ? (
                 <span className="text-rose-300 font-medium">{failedMemories} err</span>
               ) : (
@@ -200,7 +206,11 @@ export function Sidebar({
 
         <div className="flex items-center justify-between text-[10px] text-slate-500 px-0.5">
           <span className="truncate font-mono" title={serverStatus?.embedding_model || 'local'}>
-            {serverStatus?.embedding_provider || 'local'} · DiskANN
+            {serverStatus?.embedding_provider || 'local'} ·{' '}
+            <span className={isGpu ? 'text-emerald-400 font-semibold' : ''}>
+              {activeDevice.toUpperCase()}
+            </span>{' '}
+            · DiskANN
           </span>
           {authMode === 'secured' && onLogout && (
             <button

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { api, setAuthToken, setOnUnauthorized } from './lib/api';
 import { useBrainSocket } from './hooks/useBrainSocket';
@@ -27,6 +27,7 @@ export function App() {
   const [quickCaptureOpen, setQuickCaptureOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const wsStatusTimerRef = useRef<number | null>(null);
 
   const notify = useCallback((kind: ToastItem['kind'], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -85,7 +86,7 @@ export function App() {
 
   const handleWsEvent = useCallback(
     (ev: ActivityEventDto) => {
-      // Refresh status badge smoothly on memory/embedding/import events
+      // Coalesce bursty WS events (e.g. 50+ restore_completed / memory_embedded frames/sec)
       if (
         ev.event_type === 'memory_stored' ||
         ev.event_type === 'memory_embedded' ||
@@ -93,11 +94,24 @@ export function App() {
         ev.event_type === 'threads_merged' ||
         ev.event_type === 'restore_completed'
       ) {
-        void fetchStatus();
+        if (wsStatusTimerRef.current === null) {
+          wsStatusTimerRef.current = window.setTimeout(() => {
+            wsStatusTimerRef.current = null;
+            void fetchStatus();
+          }, 350);
+        }
       }
     },
     [fetchStatus],
   );
+
+  useEffect(() => {
+    return () => {
+      if (wsStatusTimerRef.current !== null) {
+        window.clearTimeout(wsStatusTimerRef.current);
+      }
+    };
+  }, []);
 
   const { status: wsStatus, liveEvents } = useBrainSocket({
     enabled: authChecked && authenticated,

@@ -18,6 +18,11 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 pgvector = { version = "=0.4.1", features = ["sqlx"] }
 
 fastembed = { version = "4", default-features = false, features = ["online", "hf-hub-rustls-tls", "ort-download-binaries"] }
+candle-core = "0.9"
+candle-nn = "0.9"
+candle-transformers = "0.9"
+hf-hub = { version = "0.4", default-features = false, features = ["ureq", "rustls-tls"] }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 serde = { version = "1", features = ["derive"] }
@@ -38,6 +43,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 futures-util = "0.3"
 url = "2"
+
+[features]
+default = []
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
 
 [profile.release]
 opt-level = 3

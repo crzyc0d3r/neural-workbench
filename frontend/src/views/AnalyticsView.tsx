@@ -195,8 +195,11 @@ export function AnalyticsView({
                     / {pendingEmb} pending
                   </span>
                 </div>
-                <div className="text-[10px] font-mono text-slate-500 truncate">
-                  {status?.embedding_model || 'BAAI/bge-small-en-v1.5'}
+                <div className="flex items-center justify-between gap-1.5 text-[10px] font-mono text-slate-500">
+                  <span className="truncate">{status?.embedding_model || 'BAAI/bge-small-en-v1.5'}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 uppercase shrink-0">
+                    {status?.embedding_device || analytics?.embedding_health?.device || 'cpu'}
+                  </span>
                 </div>
               </div>
             </section>

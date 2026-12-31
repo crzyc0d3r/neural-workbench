@@ -38,8 +38,11 @@ cd neural-workbench
 ### 2. Start the stack
 
 ```sh
-docker compose up -d --build
+# Automatically enables NVIDIA GPU passthrough (CUDA) when available, or starts on CPU
+./scripts/start.sh
 ```
+
+(Or run `docker compose up -d --build` directly; add `-f docker-compose.yml -f docker-compose.gpu.yml` or `COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml` in `.env` for automatic GPU passthrough.)
 
 Docker builds the React workbench and Rust `brain-server` binary in a multi-stage image and starts `timescale/timescaledb-ha:pg17` with `vector` and `vectorscale` preloaded. The first build downloads Rust crates and caches the local ONNX embedding model (`BAAI/bge-small-en-v1.5`, ~130 MB) inside the `brain_models` volume.
 
