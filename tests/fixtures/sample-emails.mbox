@@ -1,0 +1,73 @@
+From alice@acme-sec.example Mon Dec 28 10:15:00 2026
+Return-Path: <alice@acme-sec.example>
+From: Alice Vance <alice@acme-sec.example>
+To: Bob Chen <bob@acme-sec.example>
+Subject: Lattice-Based Cryptography Audit & Key Rotation
+Date: Mon, 28 Dec 2026 10:15:00 +0000
+Message-ID: <e2e-msg-001@brain-test.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+Hi Bob,
+
+We completed the initial ML-KEM-768 handshake latency audit across the edge gateways — median overhead is 145 μs per TLS session.
+
+Key takeaways for the Q1 security résumé:
+1. Rotate ephemeral enclave wrapping keys every 24 hours via HSM quorum.
+2. Pin post-quantum hybrid cipher suites on spark-54b2 and spark-7df1 ingress nodes.
+
+Best,
+Alice
+
+From bob@acme-sec.example Mon Dec 28 11:02:00 2026
+Return-Path: <bob@acme-sec.example>
+From: Bob Chen <bob@acme-sec.example>
+To: Alice Vance <alice@acme-sec.example>
+Cc: Security Ops <secops@acme-sec.example>
+Subject: Re: Lattice-Based Cryptography Audit & Key Rotation
+Date: Mon, 28 Dec 2026 11:02:00 +0000
+Message-ID: <e2e-msg-002@brain-test.example>
+In-Reply-To: <e2e-msg-001@brain-test.example>
+References: <e2e-msg-001@brain-test.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b1-brain-mbox-boundary"
+
+--b1-brain-mbox-boundary
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+Thanks Alice!
+
+I verified the HSM quorum rotation script on staging (MOAB cluster) and confirmed zero dropped connections during rollover.
+We will schedule the automated key-rotation workflow to run daily at 03:00 UTC.
+
+— Bob
+
+--b1-brain-mbox-boundary
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+<html><body>
+<p>Thanks Alice!</p>
+<p>I verified the HSM quorum rotation script on staging (<strong>MOAB cluster</strong>) and confirmed zero dropped connections during rollover.</p>
+<p>We will schedule the automated key-rotation workflow to run daily at 03:00 UTC.</p>
+<p>&mdash; Bob</p>
+</body></html>
+
+--b1-brain-mbox-boundary--
+
+From alice@acme-sec.example Mon Dec 28 12:40:00 2026
+Return-Path: <alice@acme-sec.example>
+From: Alice Vance <alice@acme-sec.example>
+To: Bob Chen <bob@acme-sec.example>
+Subject: Re: Lattice-Based Cryptography Audit & Key Rotation — Sign-off
+Date: Mon, 28 Dec 2026 12:40:00 +0000
+Message-ID: <e2e-msg-003@brain-test.example>
+In-Reply-To: <e2e-msg-002@brain-test.example>
+References: <e2e-msg-001@brain-test.example> <e2e-msg-002@brain-test.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+Signed off! All three clusters (spark-54b2, spark-7df1, MOAB) are cleared for hybrid ML-KEM rollout.

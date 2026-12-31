@@ -2,6 +2,8 @@ import type {
   AnalyticsResponse,
   ApiKeyDto,
   AuthMeResponse,
+  CodeFileResponse,
+  CodeSearchResponse,
   CreateApiKeyResponse,
   EntityInput,
   GraphNodeDetailResponse,
@@ -10,18 +12,36 @@ import type {
   HandoffPromptResponse,
   ImportRequest,
   ImportResponse,
+  IngestResponse,
+  IngestionConnectorDto,
+  IngestionRunDto,
   LoginResponse,
   MemoryDto,
+  ProjectDetailResponse,
+  ProjectDto,
+  PullWorkspaceResponse,
+  PushWorkspacePayload,
+  PushWorkspaceResponse,
   RelationInput,
+  ScheduledTaskDto,
   SearchRequest,
   SearchResponse,
   SetupConfigsResponse,
   StatusResponse,
   StoreTurnResult,
+  SyncWorkspaceResponse,
+  TaskRunDetailResponse,
+  TaskRunDto,
   ThreadDetailResponse,
   ThreadDto,
   TimelineResponse,
   TopicDto,
+  WorkflowDto,
+  WorkflowGraphSpec,
+  WorkspaceDetailResponse,
+  WorkspaceDto,
+  WorkspaceFileDto,
+  WorkspaceSnapshotDto,
 } from '../types/api';
 
 const TOKEN_STORAGE_KEY = 'brain_auth_token';
@@ -221,6 +241,11 @@ export const api = {
     node_type?: string;
     q?: string;
     limit?: number;
+    category?: 'all' | 'memory' | 'code' | string;
+    project_id?: string;
+    workspace_id?: string;
+    root_id?: string;
+    hops?: number;
   }): Promise<GraphResponse> {
     const qs = buildQuery(params || {});
     const res = await request<GraphResponse>(`/api/graph${qs}`);
@@ -237,6 +262,8 @@ export const api = {
       neighbors: Array.isArray(res.neighbors) ? res.neighbors : [],
       edges: Array.isArray(res.edges) ? res.edges : [],
       evidence_memories: Array.isArray(res.evidence_memories) ? res.evidence_memories : [],
+      code_file: res.code_file ?? null,
+      code_symbols: Array.isArray(res.code_symbols) ? res.code_symbols : [],
     };
   },
 
@@ -246,6 +273,7 @@ export const api = {
     to?: string;
     agent?: string;
     topic?: string;
+    memory_type?: string;
   }): Promise<TimelineResponse> {
     const qs = buildQuery(params || {});
     const res = await request<TimelineResponse>(`/api/timeline${qs}`);
@@ -275,6 +303,7 @@ export const api = {
     topic?: string;
     agent?: string;
     q?: string;
+    memory_type?: string;
     include_private?: boolean;
     limit?: number;
   }): Promise<ThreadDto[]> {
@@ -367,6 +396,10 @@ export const api = {
     handoff?: HandoffInput;
     entities?: EntityInput[];
     relations?: RelationInput[];
+    memory_type?: string;
+    external_id?: string;
+    project_id?: string;
+    workspace_id?: string;
   }): Promise<StoreTurnResult> {
     return request<StoreTurnResult>('/api/memories', {
       method: 'POST',
@@ -467,5 +500,378 @@ export const api = {
   async getSetupConfigs(url?: string, signal?: AbortSignal): Promise<SetupConfigsResponse> {
     const qs = buildQuery({ url });
     return request<SetupConfigsResponse>(`/api/setup/configs${qs}`, { signal });
+  },
+
+  // R1: Projects, Workspaces, Uncommitted Code Sync & Code Graph
+  async listProjects(): Promise<ProjectDto[]> {
+    const res = await request<{ projects?: ProjectDto[] } | ProjectDto[]>('/api/projects');
+    return Array.isArray(res) ? res : res.projects || [];
+  },
+
+  async createProject(payload: {
+    name: string;
+    slug?: string;
+    description?: string;
+    repo_url?: string;
+    default_branch?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<ProjectDto> {
+    return request<ProjectDto>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getProject(id: string): Promise<ProjectDetailResponse> {
+    return request<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(id)}`);
+  },
+
+  async updateProject(
+    id: string,
+    payload: Partial<{
+      name: string;
+      description: string;
+      repo_url: string;
+      default_branch: string;
+      metadata: Record<string, unknown>;
+    }>,
+  ): Promise<ProjectDto> {
+    return request<ProjectDto>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteProject(id: string): Promise<void> {
+    await request<void>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async listWorkspaces(params?: { project_id?: string; machine_name?: string }): Promise<WorkspaceDto[]> {
+    const qs = buildQuery(params || {});
+    const res = await request<{ workspaces?: WorkspaceDto[] } | WorkspaceDto[]>(`/api/workspaces${qs}`);
+    return Array.isArray(res) ? res : res.workspaces || [];
+  },
+
+  async createWorkspace(
+    projectId: string,
+    payload: {
+      name: string;
+      machine_name: string;
+      local_path?: string;
+      branch?: string;
+      base_commit?: string;
+      metadata?: Record<string, unknown>;
+    },
+  ): Promise<WorkspaceDto> {
+    return request<WorkspaceDto>(`/api/projects/${encodeURIComponent(projectId)}/workspaces`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getWorkspace(id: string): Promise<WorkspaceDetailResponse> {
+    return request<WorkspaceDetailResponse>(`/api/workspaces/${encodeURIComponent(id)}`);
+  },
+
+  async deleteWorkspace(id: string): Promise<void> {
+    await request<void>(`/api/workspaces/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async pushWorkspace(id: string, payload: PushWorkspacePayload): Promise<PushWorkspaceResponse> {
+    return request<PushWorkspaceResponse>(`/api/workspaces/${encodeURIComponent(id)}/push`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async pullWorkspace(
+    id: string,
+    params?: {
+      source_workspace_id?: string;
+      snapshot_id?: string;
+      since_snapshot_id?: string;
+      path_prefix?: string;
+      include_deleted?: boolean;
+    },
+  ): Promise<PullWorkspaceResponse> {
+    const qs = buildQuery(params || {});
+    return request<PullWorkspaceResponse>(`/api/workspaces/${encodeURIComponent(id)}/pull${qs}`);
+  },
+
+  async syncWorkspaceFrom(id: string, sourceId: string): Promise<SyncWorkspaceResponse> {
+    return request<SyncWorkspaceResponse>(
+      `/api/workspaces/${encodeURIComponent(id)}/sync-from/${encodeURIComponent(sourceId)}`,
+      { method: 'POST' },
+    );
+  },
+
+  async listWorkspaceSnapshots(id: string): Promise<WorkspaceSnapshotDto[]> {
+    const res = await request<{ snapshots?: WorkspaceSnapshotDto[] } | WorkspaceSnapshotDto[]>(
+      `/api/workspaces/${encodeURIComponent(id)}/snapshots`,
+    );
+    return Array.isArray(res) ? res : res.snapshots || [];
+  },
+
+  async listWorkspaceFiles(id: string): Promise<WorkspaceFileDto[]> {
+    const res = await request<{ files?: WorkspaceFileDto[] } | WorkspaceFileDto[]>(
+      `/api/workspaces/${encodeURIComponent(id)}/files`,
+    );
+    return Array.isArray(res) ? res : res.files || [];
+  },
+
+  async getCodeFile(workspaceId: string, path: string): Promise<CodeFileResponse> {
+    const qs = buildQuery({ workspace_id: workspaceId, path });
+    return request<CodeFileResponse>(`/api/code/file${qs}`);
+  },
+
+  async searchCode(params: {
+    q?: string;
+    project_id?: string;
+    workspace_id?: string;
+    language?: string;
+    symbol_kind?: string;
+    limit?: number;
+  }): Promise<CodeSearchResponse> {
+    const qs = buildQuery(params);
+    return request<CodeSearchResponse>(`/api/code/search${qs}`);
+  },
+
+  // R3: Workflows, Remote Agents & Scheduled Tasks
+  async listWorkflows(): Promise<WorkflowDto[]> {
+    const res = await request<{ workflows?: WorkflowDto[] } | WorkflowDto[]>('/api/workflows');
+    return Array.isArray(res) ? res : res.workflows || [];
+  },
+
+  async createWorkflow(payload: {
+    name: string;
+    description?: string;
+    project_id?: string;
+    workspace_id?: string;
+    graph_spec: WorkflowGraphSpec;
+    is_active?: boolean;
+  }): Promise<WorkflowDto> {
+    return request<WorkflowDto>('/api/workflows', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getWorkflow(id: string): Promise<WorkflowDto> {
+    return request<WorkflowDto>(`/api/workflows/${encodeURIComponent(id)}`);
+  },
+
+  async deleteWorkflow(id: string): Promise<void> {
+    await request<void>(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async runWorkflow(
+    id: string,
+    payload?: {
+      prompt?: string;
+      project_id?: string;
+      workspace_id?: string;
+      input?: Record<string, unknown>;
+    },
+  ): Promise<TaskRunDto> {
+    return request<TaskRunDto>(`/api/workflows/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
+  async runAgent(payload: {
+    title?: string;
+    project_id?: string;
+    workspace_id?: string;
+    agent_type?: string;
+    prompt: string;
+    file_paths?: string[];
+    allow_disk_fallback?: boolean;
+    command?: string;
+  }): Promise<TaskRunDto> {
+    return request<TaskRunDto>('/api/agents/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listRuns(params?: { workspace_id?: string; status?: string; limit?: number }): Promise<TaskRunDto[]> {
+    const qs = buildQuery(params || {});
+    const res = await request<{ runs?: TaskRunDto[] } | TaskRunDto[]>(`/api/runs${qs}`);
+    return Array.isArray(res) ? res : res.runs || [];
+  },
+
+  async getRun(id: string): Promise<TaskRunDetailResponse> {
+    return request<TaskRunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`);
+  },
+
+  async cancelRun(id: string): Promise<void> {
+    await request<void>(`/api/runs/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    });
+  },
+
+  async listSchedules(): Promise<ScheduledTaskDto[]> {
+    const res = await request<{ schedules?: ScheduledTaskDto[] } | ScheduledTaskDto[]>('/api/schedules');
+    return Array.isArray(res) ? res : res.schedules || [];
+  },
+
+  async createSchedule(payload: {
+    name: string;
+    description?: string;
+    project_id?: string;
+    workspace_id?: string;
+    workflow_id?: string;
+    schedule_kind?: 'interval' | 'cron' | 'once' | string;
+    cron_expr?: string;
+    interval_seconds?: number;
+    run_at?: string;
+    task_template?: Record<string, unknown>;
+    enabled?: boolean;
+  }): Promise<ScheduledTaskDto> {
+    return request<ScheduledTaskDto>('/api/schedules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateSchedule(
+    id: string,
+    payload: Partial<{
+      name: string;
+      description: string;
+      project_id: string | null;
+      workspace_id: string | null;
+      workflow_id: string | null;
+      schedule_kind: string;
+      cron_expr: string | null;
+      interval_seconds: number | null;
+      run_at: string | null;
+      task_template: Record<string, unknown>;
+      enabled: boolean;
+    }>,
+  ): Promise<ScheduledTaskDto> {
+    return request<ScheduledTaskDto>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteSchedule(id: string): Promise<void> {
+    await request<void>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async triggerSchedule(id: string): Promise<{ schedule: ScheduledTaskDto; run: TaskRunDto }> {
+    return request<{ schedule: ScheduledTaskDto; run: TaskRunDto }>(
+      `/api/schedules/${encodeURIComponent(id)}/trigger`,
+      { method: 'POST' },
+    );
+  },
+
+  // R4: Ingestion Connectors & Typed Memory Ingestion
+  async listConnectors(): Promise<IngestionConnectorDto[]> {
+    const res = await request<{ connectors?: IngestionConnectorDto[] } | IngestionConnectorDto[]>('/api/connectors');
+    return Array.isArray(res) ? res : res.connectors || [];
+  },
+
+  async createConnector(payload: {
+    name: string;
+    connector_type: string;
+    topic_slug?: string;
+    config?: Record<string, unknown>;
+    enabled?: boolean;
+  }): Promise<IngestionConnectorDto> {
+    return request<IngestionConnectorDto>('/api/connectors', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateConnector(
+    id: string,
+    payload: Partial<{
+      name: string;
+      topic_slug: string;
+      config: Record<string, unknown>;
+      enabled: boolean;
+    }>,
+  ): Promise<IngestionConnectorDto> {
+    return request<IngestionConnectorDto>(`/api/connectors/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteConnector(id: string): Promise<void> {
+    await request<void>(`/api/connectors/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async syncConnector(id: string): Promise<IngestionRunDto> {
+    return request<IngestionRunDto>(`/api/connectors/${encodeURIComponent(id)}/sync`, {
+      method: 'POST',
+    });
+  },
+
+  async listConnectorRuns(id: string): Promise<IngestionRunDto[]> {
+    const res = await request<{ runs?: IngestionRunDto[] } | IngestionRunDto[]>(
+      `/api/connectors/${encodeURIComponent(id)}/runs`,
+    );
+    return Array.isArray(res) ? res : res.runs || [];
+  },
+
+  async ingestEmail(payload: {
+    format?: 'mbox' | 'eml' | 'json' | string;
+    content?: string;
+    messages?: Record<string, unknown>[];
+    topic?: string;
+    connector_id?: string;
+    project_id?: string;
+    workspace_id?: string;
+  }): Promise<IngestResponse> {
+    return request<IngestResponse>('/api/ingest/email', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async ingestPlaud(payload: {
+    recordings?: Record<string, unknown>[];
+    recording?: Record<string, unknown>;
+    topic?: string;
+    connector_id?: string;
+    project_id?: string;
+    workspace_id?: string;
+  }): Promise<IngestResponse> {
+    return request<IngestResponse>('/api/ingest/plaud', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async ingestMcp(payload: {
+    source_name?: string;
+    mcp_url?: string;
+    bearer_token?: string;
+    fetch_live?: boolean;
+    items?: Record<string, unknown>[];
+    topic?: string;
+    connector_id?: string;
+    project_id?: string;
+    workspace_id?: string;
+  }): Promise<IngestResponse> {
+    return request<IngestResponse>('/api/ingest/mcp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

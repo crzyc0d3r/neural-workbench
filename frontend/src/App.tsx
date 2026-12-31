@@ -11,6 +11,8 @@ import { GraphView } from './views/GraphView';
 import { TimelineView } from './views/TimelineView';
 import { ThreadsView } from './views/ThreadsView';
 import { SearchView } from './views/SearchView';
+import { ProjectsView } from './views/ProjectsView';
+import { ConnectorsView } from './views/ConnectorsView';
 import { AnalyticsView } from './views/AnalyticsView';
 import { ImportExportView } from './views/ImportExportView';
 import { SetupHubView } from './views/SetupHubView';
@@ -28,6 +30,7 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const wsStatusTimerRef = useRef<number | null>(null);
+  const wsViewTimerRef = useRef<number | null>(null);
 
   const notify = useCallback((kind: ToastItem['kind'], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -86,20 +89,32 @@ export function App() {
 
   const handleWsEvent = useCallback(
     (ev: ActivityEventDto) => {
-      // Coalesce bursty WS events (e.g. 50+ restore_completed / memory_embedded frames/sec)
-      if (
+      const isMutationEvent =
         ev.event_type === 'memory_stored' ||
-        ev.event_type === 'memory_embedded' ||
         ev.event_type === 'import_completed' ||
         ev.event_type === 'threads_merged' ||
-        ev.event_type === 'restore_completed'
-      ) {
+        ev.event_type === 'restore_completed' ||
+        ev.event_type === 'workspace_pushed' ||
+        ev.event_type === 'task_run_completed' ||
+        ev.event_type === 'connector_synced';
+
+      // Coalesce bursty WS events (e.g. 50+ restore_completed / memory_embedded frames/sec)
+      if (isMutationEvent || ev.event_type === 'memory_embedded') {
         if (wsStatusTimerRef.current === null) {
           wsStatusTimerRef.current = window.setTimeout(() => {
             wsStatusTimerRef.current = null;
             void fetchStatus();
           }, 350);
         }
+      }
+
+      // Live-refresh active views (Threads, Timeline, Graph, Projects, Connectors, Analytics)
+      // on real data mutations without jittering on background memory_embedded ticks.
+      if (isMutationEvent && wsViewTimerRef.current === null) {
+        wsViewTimerRef.current = window.setTimeout(() => {
+          wsViewTimerRef.current = null;
+          setRefreshSignal((s) => s + 1);
+        }, 1200);
       }
     },
     [fetchStatus],
@@ -109,6 +124,9 @@ export function App() {
     return () => {
       if (wsStatusTimerRef.current !== null) {
         window.clearTimeout(wsStatusTimerRef.current);
+      }
+      if (wsViewTimerRef.current !== null) {
+        window.clearTimeout(wsViewTimerRef.current);
       }
     };
   }, []);
@@ -198,6 +216,22 @@ export function App() {
 
         {workspace === 'search' && (
           <SearchView onOpenThread={handleOpenThread} onNotify={notify} />
+        )}
+
+        {workspace === 'projects' && (
+          <ProjectsView
+            refreshSignal={refreshSignal}
+            onNotify={notify}
+            onDataMutated={handleDataMutated}
+          />
+        )}
+
+        {workspace === 'connectors' && (
+          <ConnectorsView
+            refreshSignal={refreshSignal}
+            onNotify={notify}
+            onDataMutated={handleDataMutated}
+          />
         )}
 
         {workspace === 'analytics' && (

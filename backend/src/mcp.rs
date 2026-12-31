@@ -12,11 +12,16 @@ use uuid::Uuid;
 use crate::{
     auth::require_mcp_auth,
     core::{
-        build_timeline, graph_query, hybrid_search, merge_threads, resume_handoff, store_turn,
-        update_thread_handoff,
+        build_timeline, escape_like_pattern, graph_query, hybrid_search, merge_threads,
+        resume_handoff, store_turn, update_thread_handoff,
     },
     error::AppError,
-    models::{GraphQueryInput, ResumeInput, SearchRequest, StoreTurnInput, Topic},
+    models::{
+        CodeSymbolDto, GraphEdgeDto, GraphNodeDto, GraphQueryInput, Memory, ProjectWithStats,
+        ResumeInput, SearchRequest, StoreTurnInput, Topic, Workspace, WorkspaceFileSummary,
+        WorkspaceSnapshot, WorkspaceWithProject,
+    },
+    workspaces::validate_relative_path,
     AppState,
 };
 
@@ -247,6 +252,10 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 limit: args.get("limit").and_then(|v| v.as_i64()),
+                memory_type: args
+                    .get("memory_type")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
             };
             let res = hybrid_search(state, req).await?;
             Ok(serde_json::to_value(res).unwrap_or_default())
@@ -416,6 +425,571 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                 ))),
             }
         }
+        "workspace_list" => {
+            let project_id = args
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let machine_name = args
+                .get("machine_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let projects = sqlx::query_as::<_, ProjectWithStats>(
+                r#"
+                SELECT p.id, p.slug, p.name, p.description, p.repo_url, p.default_branch, p.metadata,
+                       (SELECT COUNT(*)::bigint FROM workspaces w WHERE w.project_id = p.id) AS workspace_count,
+                       (SELECT COUNT(*)::bigint FROM workspace_files wf WHERE wf.project_id = p.id AND NOT wf.is_deleted) AS file_count,
+                       (SELECT COUNT(*)::bigint FROM code_symbols cs WHERE cs.project_id = p.id) AS symbol_count,
+                       p.created_at, p.updated_at
+                FROM projects p
+                WHERE ($1::uuid IS NULL OR p.id = $1)
+                ORDER BY p.updated_at DESC
+                "#,
+            )
+            .bind(project_id)
+            .fetch_all(&state.pool)
+            .await?;
+
+            let workspaces = sqlx::query_as::<_, WorkspaceWithProject>(
+                r#"
+                SELECT w.id, w.project_id, p.name AS project_name, p.slug AS project_slug,
+                       w.name, w.machine_name, w.local_path, w.branch, w.base_commit,
+                       w.last_snapshot_id,
+                       (SELECT COUNT(*)::bigint FROM workspace_files wf WHERE wf.workspace_id = w.id AND NOT wf.is_deleted) AS file_count,
+                       (SELECT COUNT(*)::bigint FROM code_symbols cs WHERE cs.workspace_id = w.id) AS symbol_count,
+                       w.metadata, w.created_at, w.updated_at
+                FROM workspaces w
+                JOIN projects p ON p.id = w.project_id
+                WHERE ($1::uuid IS NULL OR w.project_id = $1)
+                  AND ($2::text IS NULL OR lower(w.machine_name) = lower($2))
+                ORDER BY w.updated_at DESC
+                "#,
+            )
+            .bind(project_id)
+            .bind(machine_name)
+            .fetch_all(&state.pool)
+            .await?;
+
+            Ok(json!({
+                "projects": projects,
+                "workspaces": workspaces
+            }))
+        }
+        "workspace_sync_status" => {
+            let workspace_id = parse_uuid_arg(&args, "workspace_id")?;
+            let workspace = sqlx::query_as::<_, Workspace>(
+                r#"
+                SELECT id, project_id, name, machine_name, local_path, branch, base_commit,
+                       last_snapshot_id, metadata, created_at, updated_at
+                FROM workspaces WHERE id = $1
+                "#,
+            )
+            .bind(workspace_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Workspace not found".into()))?;
+
+            let snapshots = sqlx::query_as::<_, WorkspaceSnapshot>(
+                r#"
+                SELECT id, workspace_id, project_id, parent_snapshot_id, machine_name, branch,
+                       base_commit, message, file_count, changed_count, manifest, created_at
+                FROM workspace_snapshots
+                WHERE workspace_id = $1
+                ORDER BY created_at DESC
+                LIMIT 20
+                "#,
+            )
+            .bind(workspace_id)
+            .fetch_all(&state.pool)
+            .await?;
+
+            let file_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM workspace_files WHERE workspace_id = $1 AND NOT is_deleted",
+            )
+            .bind(workspace_id)
+            .fetch_one(&state.pool)
+            .await?;
+
+            let symbol_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM code_symbols WHERE workspace_id = $1",
+            )
+            .bind(workspace_id)
+            .fetch_one(&state.pool)
+            .await?;
+
+            let latest_snapshot = snapshots.first().cloned();
+            Ok(json!({
+                "workspace": workspace,
+                "file_count": file_count,
+                "symbol_count": symbol_count,
+                "snapshot_count": snapshots.len(),
+                "latest_snapshot": latest_snapshot,
+                "snapshots": snapshots
+            }))
+        }
+        "code_graph_query" => {
+            let workspace_id = args
+                .get("workspace_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let project_id = args
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let query_str = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let file_path = args
+                .get("file_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let symbol_name = args
+                .get("symbol_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let hops = args.get("hops").and_then(|v| v.as_i64()).unwrap_or(2).clamp(1, 3) as i32;
+            let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(60).clamp(1, 200);
+
+            let ws_str = workspace_id.map(|u| u.to_string());
+            let proj_str = project_id.map(|u| u.to_string());
+            let q_pat = query_str
+                .as_deref()
+                .map(|s| format!("%{}%", escape_like_pattern(s)));
+            let fp_pat = file_path
+                .as_deref()
+                .map(|s| format!("%{}%", escape_like_pattern(s)));
+            let sym_pat = symbol_name
+                .as_deref()
+                .map(|s| format!("%{}%", escape_like_pattern(s)));
+
+            let seed_ids: Vec<Uuid> = sqlx::query_scalar(
+                r#"
+                SELECT id FROM graph_nodes
+                WHERE node_type IN ('code_file', 'code_symbol', 'workspace')
+                  AND ($1::text IS NULL OR properties->>'workspace_id' = $1)
+                  AND ($2::text IS NULL OR properties->>'project_id' = $2)
+                  AND ($3::text IS NULL OR properties->>'file_path' ILIKE $3 ESCAPE '\' OR name ILIKE $3 ESCAPE '\')
+                  AND ($4::text IS NULL OR (node_type = 'code_symbol' AND (name ILIKE $4 ESCAPE '\' OR properties->>'qualified_name' ILIKE $4 ESCAPE '\')))
+                  AND ($5::text IS NULL OR name ILIKE $5 ESCAPE '\' OR description ILIKE $5 ESCAPE '\' OR properties->>'file_path' ILIKE $5 ESCAPE '\')
+                ORDER BY CASE WHEN node_type = 'code_symbol' THEN 0 WHEN node_type = 'code_file' THEN 1 ELSE 2 END,
+                         last_seen DESC
+                LIMIT 20
+                "#,
+            )
+            .bind(&ws_str)
+            .bind(&proj_str)
+            .bind(&fp_pat)
+            .bind(&sym_pat)
+            .bind(&q_pat)
+            .fetch_all(&state.pool)
+            .await?;
+
+            let (nodes, edges, evidence_memories) = if seed_ids.is_empty() {
+                (vec![], vec![], vec![])
+            } else {
+                let nodes = sqlx::query_as::<_, GraphNodeDto>(
+                    r#"
+                    WITH RECURSIVE walk(node_id, depth, path) AS (
+                        SELECT s.id, 0 AS depth, ARRAY[s.id] AS path
+                        FROM unnest($1::uuid[]) AS s(id)
+                        UNION ALL
+                        SELECT next_step.next_id, w.depth + 1, array_append(w.path, next_step.next_id)
+                        FROM walk w
+                        JOIN LATERAL (
+                            SELECT e.target_id AS next_id FROM graph_edges e WHERE e.source_id = w.node_id
+                            UNION ALL
+                            SELECT e.source_id AS next_id FROM graph_edges e WHERE e.target_id = w.node_id
+                        ) next_step ON true
+                        WHERE w.depth < $2
+                          AND NOT (next_step.next_id = ANY(w.path))
+                    ),
+                    unique_nodes AS (
+                        SELECT node_id, MIN(depth) AS min_depth FROM walk GROUP BY node_id
+                    )
+                    SELECT gn.id, gn.name, gn.canonical_name, gn.node_type, gn.description, gn.properties,
+                           gn.embedding_status, gn.mention_count, gn.first_seen, gn.last_seen
+                    FROM unique_nodes u
+                    JOIN graph_nodes gn ON gn.id = u.node_id
+                    ORDER BY u.min_depth ASC, gn.mention_count DESC
+                    LIMIT $3
+                    "#,
+                )
+                .bind(&seed_ids)
+                .bind(hops)
+                .bind(limit)
+                .fetch_all(&state.pool)
+                .await?;
+
+                let node_ids: Vec<Uuid> = nodes.iter().map(|n| n.id).collect();
+                let edges = sqlx::query_as::<_, GraphEdgeDto>(
+                    r#"
+                    SELECT id, source_id, target_id, relation, weight, evidence_memory_id, properties, created_at
+                    FROM graph_edges
+                    WHERE source_id = ANY($1) AND target_id = ANY($1)
+                    ORDER BY weight DESC
+                    LIMIT 250
+                    "#,
+                )
+                .bind(&node_ids)
+                .fetch_all(&state.pool)
+                .await?;
+
+                let evidence_memories = sqlx::query_as::<_, Memory>(
+                    r#"
+                    SELECT DISTINCT m.id, m.thread_id, m.topic_id, m.date_bucket, m.role, m.content, m.summary,
+                           m.source_agent, m.model, m.turn_index, m.token_count, m.pinned, m.is_private,
+                           m.tags, m.metadata, m.memory_type, m.source_connector_id, m.external_id,
+                           m.project_id, m.workspace_id, m.embedding_status, m.embedding_error, m.created_at, m.updated_at
+                    FROM memory_entities me
+                    JOIN memories m ON m.id = me.memory_id
+                    WHERE me.node_id = ANY($1) AND NOT m.is_private
+                    ORDER BY m.created_at DESC
+                    LIMIT 15
+                    "#,
+                )
+                .bind(&node_ids)
+                .fetch_all(&state.pool)
+                .await?;
+
+                (nodes, edges, evidence_memories)
+            };
+
+            let files = sqlx::query_as::<_, WorkspaceFileSummary>(
+                r#"
+                SELECT id, workspace_id, project_id, snapshot_id, file_path, blob_hash, language,
+                       change_kind, is_deleted, line_count, ast_summary, graph_node_id, updated_at
+                FROM workspace_files
+                WHERE NOT is_deleted
+                  AND ($1::uuid IS NULL OR workspace_id = $1)
+                  AND ($2::uuid IS NULL OR project_id = $2)
+                  AND ($3::text IS NULL OR file_path ILIKE $3 ESCAPE '\')
+                  AND ($4::text IS NULL OR file_path ILIKE $4 ESCAPE '\')
+                ORDER BY updated_at DESC
+                LIMIT $5
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(project_id)
+            .bind(&fp_pat)
+            .bind(&q_pat)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?;
+
+            let symbols = sqlx::query_as::<_, CodeSymbolDto>(
+                r#"
+                SELECT id, workspace_id, project_id, file_id, file_path, symbol_name, qualified_name,
+                       symbol_kind, language, signature, start_line, end_line, exported, parent_symbol,
+                       graph_node_id, metadata, updated_at
+                FROM code_symbols
+                WHERE ($1::uuid IS NULL OR workspace_id = $1)
+                  AND ($2::uuid IS NULL OR project_id = $2)
+                  AND ($3::text IS NULL OR file_path ILIKE $3 ESCAPE '\')
+                  AND ($4::text IS NULL OR symbol_name ILIKE $4 ESCAPE '\' OR qualified_name ILIKE $4 ESCAPE '\')
+                  AND ($5::text IS NULL OR symbol_name ILIKE $5 ESCAPE '\' OR qualified_name ILIKE $5 ESCAPE '\' OR signature ILIKE $5 ESCAPE '\' OR file_path ILIKE $5 ESCAPE '\')
+                ORDER BY exported DESC, start_line ASC
+                LIMIT $6
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(project_id)
+            .bind(&fp_pat)
+            .bind(&sym_pat)
+            .bind(&q_pat)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?;
+
+            Ok(json!({
+                "source": "brain_postgres_graph",
+                "nodes": nodes,
+                "edges": edges,
+                "files": files,
+                "symbols": symbols,
+                "evidence_memories": evidence_memories
+            }))
+        }
+        "code_get_file" => {
+            let workspace_id = parse_uuid_arg(&args, "workspace_id")?;
+            let raw_path = args
+                .get("file_path")
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| AppError::BadRequest("file_path is required".into()))?;
+            let clean_path = validate_relative_path(raw_path)?;
+
+            #[derive(sqlx::FromRow)]
+            struct FileBlobRow {
+                id: Uuid,
+                workspace_id: Uuid,
+                project_id: Uuid,
+                snapshot_id: Option<Uuid>,
+                file_path: String,
+                blob_hash: String,
+                language: String,
+                change_kind: String,
+                is_deleted: bool,
+                line_count: i32,
+                ast_summary: Value,
+                graph_node_id: Option<Uuid>,
+                updated_at: chrono::DateTime<chrono::Utc>,
+                content: String,
+            }
+
+            let row = sqlx::query_as::<_, FileBlobRow>(
+                r#"
+                SELECT wf.id, wf.workspace_id, wf.project_id, wf.snapshot_id, wf.file_path, wf.blob_hash,
+                       wf.language, wf.change_kind, wf.is_deleted, wf.line_count, wf.ast_summary,
+                       wf.graph_node_id, wf.updated_at, cb.content
+                FROM workspace_files wf
+                JOIN code_blobs cb ON cb.hash = wf.blob_hash
+                WHERE wf.workspace_id = $1 AND wf.file_path = $2 AND NOT wf.is_deleted
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(&clean_path)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| {
+                AppError::NotFound(format!("File '{clean_path}' not found in workspace"))
+            })?;
+
+            let symbols = sqlx::query_as::<_, CodeSymbolDto>(
+                r#"
+                SELECT id, workspace_id, project_id, file_id, file_path, symbol_name, qualified_name,
+                       symbol_kind, language, signature, start_line, end_line, exported, parent_symbol,
+                       graph_node_id, metadata, updated_at
+                FROM code_symbols
+                WHERE file_id = $1
+                ORDER BY start_line ASC
+                "#,
+            )
+            .bind(row.id)
+            .fetch_all(&state.pool)
+            .await?;
+
+            #[derive(sqlx::FromRow, Serialize)]
+            struct NamedDep {
+                relation: String,
+                node_id: Uuid,
+                node_name: String,
+                node_type: String,
+                properties: Value,
+            }
+
+            let (outgoing_deps, incoming_deps) = if let Some(node_id) = row.graph_node_id {
+                let outgoing = sqlx::query_as::<_, NamedDep>(
+                    r#"
+                    SELECT e.relation, gn.id AS node_id, gn.name AS node_name, gn.node_type, e.properties
+                    FROM graph_edges e
+                    JOIN graph_nodes gn ON gn.id = e.target_id
+                    WHERE e.source_id = $1
+                    ORDER BY e.relation ASC, gn.name ASC
+                    "#,
+                )
+                .bind(node_id)
+                .fetch_all(&state.pool)
+                .await?;
+
+                let incoming = sqlx::query_as::<_, NamedDep>(
+                    r#"
+                    SELECT e.relation, gn.id AS node_id, gn.name AS node_name, gn.node_type, e.properties
+                    FROM graph_edges e
+                    JOIN graph_nodes gn ON gn.id = e.source_id
+                    WHERE e.target_id = $1
+                    ORDER BY e.relation ASC, gn.name ASC
+                    "#,
+                )
+                .bind(node_id)
+                .fetch_all(&state.pool)
+                .await?;
+
+                (outgoing, incoming)
+            } else {
+                (vec![], vec![])
+            };
+
+            let file = WorkspaceFileSummary {
+                id: row.id,
+                workspace_id: row.workspace_id,
+                project_id: row.project_id,
+                snapshot_id: row.snapshot_id,
+                file_path: row.file_path,
+                blob_hash: row.blob_hash,
+                language: row.language,
+                change_kind: row.change_kind,
+                is_deleted: row.is_deleted,
+                line_count: row.line_count,
+                ast_summary: row.ast_summary,
+                graph_node_id: row.graph_node_id,
+                updated_at: row.updated_at,
+            };
+
+            Ok(json!({
+                "source": "brain_postgres_graph",
+                "file": file,
+                "content": row.content,
+                "symbols": symbols,
+                "dependencies": {
+                    "outgoing": outgoing_deps,
+                    "incoming": incoming_deps
+                }
+            }))
+        }
+        "code_get_symbol" => {
+            let workspace_id = parse_uuid_arg(&args, "workspace_id")?;
+            let symbol_name = args
+                .get("symbol_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::BadRequest("symbol_name is required".into()))?;
+            let file_path = match args
+                .get("file_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(p) => Some(validate_relative_path(p)?),
+                None => None,
+            };
+
+            let pat = format!("%{}%", escape_like_pattern(symbol_name));
+            let symbols = sqlx::query_as::<_, CodeSymbolDto>(
+                r#"
+                SELECT id, workspace_id, project_id, file_id, file_path, symbol_name, qualified_name,
+                       symbol_kind, language, signature, start_line, end_line, exported, parent_symbol,
+                       graph_node_id, metadata, updated_at
+                FROM code_symbols
+                WHERE workspace_id = $1
+                  AND ($2::text IS NULL OR file_path = $2)
+                  AND (symbol_name = $3 OR qualified_name = $3 OR symbol_name ILIKE $4 ESCAPE '\' OR qualified_name ILIKE $4 ESCAPE '\')
+                ORDER BY CASE WHEN qualified_name = $3 THEN 0 WHEN symbol_name = $3 THEN 1 ELSE 2 END,
+                         start_line ASC
+                LIMIT 15
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(&file_path)
+            .bind(symbol_name)
+            .bind(&pat)
+            .fetch_all(&state.pool)
+            .await?;
+
+            if symbols.is_empty() {
+                return Err(AppError::NotFound(format!(
+                    "Symbol '{symbol_name}' not found in workspace"
+                )));
+            }
+
+            let file_ids: Vec<Uuid> = symbols.iter().map(|s| s.file_id).collect();
+            #[derive(sqlx::FromRow)]
+            struct FileContentRow {
+                id: Uuid,
+                content: String,
+                ast_summary: Value,
+                graph_node_id: Option<Uuid>,
+            }
+            let file_rows = sqlx::query_as::<_, FileContentRow>(
+                r#"
+                SELECT wf.id, cb.content, wf.ast_summary, wf.graph_node_id
+                FROM workspace_files wf
+                JOIN code_blobs cb ON cb.hash = wf.blob_hash
+                WHERE wf.id = ANY($1) AND NOT wf.is_deleted
+                "#,
+            )
+            .bind(&file_ids)
+            .fetch_all(&state.pool)
+            .await?;
+
+            let file_map: std::collections::HashMap<Uuid, FileContentRow> =
+                file_rows.into_iter().map(|f| (f.id, f)).collect();
+
+            #[derive(sqlx::FromRow, Serialize)]
+            struct CallLink {
+                relation: String,
+                node_id: Uuid,
+                name: String,
+                node_type: String,
+                properties: Value,
+            }
+
+            let mut results = Vec::with_capacity(symbols.len());
+            for sym in symbols {
+                let (source_slice, imports, file_calls) = if let Some(fr) = file_map.get(&sym.file_id) {
+                    let lines: Vec<&str> = fr.content.lines().collect();
+                    let start = (sym.start_line.max(1) as usize).saturating_sub(1);
+                    let end = (sym.end_line.max(sym.start_line) as usize).min(lines.len());
+                    let slice = if start < lines.len() && start < end {
+                        lines[start..end].join("\n")
+                    } else {
+                        String::new()
+                    };
+                    let imports = fr
+                        .ast_summary
+                        .get("imports")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                    let fcalls = if let Some(fnode) = fr.graph_node_id {
+                        sqlx::query_as::<_, CallLink>(
+                            r#"
+                            SELECT e.relation, gn.id AS node_id, gn.name, gn.node_type, e.properties
+                            FROM graph_edges e
+                            JOIN graph_nodes gn ON gn.id = e.target_id
+                            WHERE e.source_id = $1 AND e.relation IN ('calls', 'imports')
+                            "#,
+                        )
+                        .bind(fnode)
+                        .fetch_all(&state.pool)
+                        .await?
+                    } else {
+                        vec![]
+                    };
+                    (slice, imports, fcalls)
+                } else {
+                    (String::new(), json!([]), vec![])
+                };
+
+                let callers = if let Some(snode) = sym.graph_node_id {
+                    sqlx::query_as::<_, CallLink>(
+                        r#"
+                        SELECT e.relation, gn.id AS node_id, gn.name, gn.node_type, e.properties
+                        FROM graph_edges e
+                        JOIN graph_nodes gn ON gn.id = e.source_id
+                        WHERE e.target_id = $1 AND e.relation IN ('calls', 'contains', 'defines')
+                        "#,
+                    )
+                    .bind(snode)
+                    .fetch_all(&state.pool)
+                    .await?
+                } else {
+                    vec![]
+                };
+
+                results.push(json!({
+                    "symbol": sym,
+                    "source_slice": source_slice,
+                    "file_imports": imports,
+                    "callers": callers,
+                    "file_calls_and_imports": file_calls
+                }));
+            }
+
+            Ok(json!({
+                "source": "brain_postgres_graph",
+                "matches": results
+            }))
+        }
         other => Err(AppError::NotFound(format!("Unknown MCP tool: {other}"))),
     }
 }
@@ -428,8 +1002,8 @@ fn parse_uuid_arg(args: &Value, key: &str) -> Result<Uuid, AppError> {
 }
 
 fn mcp_tools_schema() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "memory_recall",
             "description": "Hybrid Reciprocal Rank Fusion (RRF) search across all agents, topics, and dates combining pgvectorscale DiskANN cosine vector search, Postgres full-text search, and knowledge-graph neighborhood boost. Call BEFORE answering any question that may relate to prior cross-agent context.",
             "inputSchema": {
@@ -442,13 +1016,14 @@ fn mcp_tools_schema() -> Value {
                     "date_from": { "type": "string", "description": "Optional start date YYYY-MM-DD" },
                     "date_to": { "type": "string", "description": "Optional end date YYYY-MM-DD" },
                     "pinned_only": { "type": "boolean", "default": false, "description": "Return only pinned memories" },
+                    "memory_type": { "type": "string", "enum": ["conversation", "email", "plaud", "mcp", "code", "agent_run", "note"], "description": "Optional memory_type filter" },
                     "limit": { "type": "integer", "default": 10, "minimum": 1, "maximum": 100 },
                     "include_private": { "type": "boolean", "default": false }
                 },
                 "required": ["query"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_resume",
             "description": "One-call cross-agent handoff brief! Call this when switching agents or continuing a conversation thread. Returns thread metadata, rolling handoff (current_goal, key_decisions, open_next_steps, summary), recent verbatim turns with source_agent provenance, connected knowledge graph entities/relations, and a ready-to-continue markdown handoff_brief.",
             "inputSchema": {
@@ -463,8 +1038,8 @@ fn mcp_tools_schema() -> Value {
                     "include_private": { "type": "boolean", "default": false }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_store_turn",
             "description": "Ultra-fast non-blocking write! Persists user/assistant turns into Postgres immediately (async background DiskANN embedding) and updates topic, thread provenance, rolling handoff state, and knowledge graph nodes/edges. Call AFTER answering unless the user explicitly requested off-the-record / private.",
             "inputSchema": {
@@ -523,8 +1098,8 @@ fn mcp_tools_schema() -> Value {
                 },
                 "required": ["source_agent", "topic"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_update_handoff",
             "description": "Update rolling handoff state (current_goal, key_decisions, open_next_steps, summary, title) on an existing thread.",
             "inputSchema": {
@@ -540,8 +1115,8 @@ fn mcp_tools_schema() -> Value {
                 },
                 "required": ["thread_id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_graph_query",
             "description": "Multi-hop recursive knowledge graph traversal (1..=3 hops) starting from an entity name, node_id, topic, or agent. Returns connected nodes, edges, and supporting evidence_memories.",
             "inputSchema": {
@@ -555,8 +1130,8 @@ fn mcp_tools_schema() -> Value {
                     "limit": { "type": "integer", "default": 80, "minimum": 1, "maximum": 300 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_list_timeline",
             "description": "List dates, topics, and conversation threads chronologically with activity heatmap counts and agent provenance.",
             "inputSchema": {
@@ -570,8 +1145,8 @@ fn mcp_tools_schema() -> Value {
                     "limit": { "type": "integer", "default": 50 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_manage",
             "description": "Manage stored memories and threads: pin, unpin, set_private, delete_memory, delete_thread, merge_threads, or update_memory.",
             "inputSchema": {
@@ -592,7 +1167,70 @@ fn mcp_tools_schema() -> Value {
                 },
                 "required": ["action"]
             }
-        }
+        }),
+        json!({
+            "name": "workspace_list",
+            "description": "List Brain projects and their machine-scoped workspaces (e.g. spark-54b2, spark-7df1, MOAB) with file and symbol counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Optional project UUID filter" },
+                    "machine_name": { "type": "string", "description": "Optional machine_name filter" }
+                }
+            }
+        }),
+        json!({
+            "name": "workspace_sync_status",
+            "description": "Inspect synchronization status, file/symbol counts, and recent uncommitted snapshots for a workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": { "type": "string", "description": "Workspace UUID" }
+                },
+                "required": ["workspace_id"]
+            }
+        }),
+        json!({
+            "name": "code_graph_query",
+            "description": "Query and traverse the multi-language AST/symbol and dependency code graph stored in Brain Postgres (never reads local disk). Returns matching files, symbols, dependency edges, and linked memories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": { "type": "string", "description": "Optional workspace UUID filter" },
+                    "project_id": { "type": "string", "description": "Optional project UUID filter" },
+                    "query": { "type": "string", "description": "Keyword match across file paths, symbols, and signatures" },
+                    "file_path": { "type": "string", "description": "Optional file path filter" },
+                    "symbol_name": { "type": "string", "description": "Optional symbol name filter" },
+                    "hops": { "type": "integer", "default": 2, "minimum": 1, "maximum": 3 },
+                    "limit": { "type": "integer", "default": 60, "minimum": 1, "maximum": 200 }
+                }
+            }
+        }),
+        json!({
+            "name": "code_get_file",
+            "description": "Retrieve full uncommitted file content, parsed AST symbols, and incoming/outgoing graph dependencies directly from the Brain Postgres code graph without touching local disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": { "type": "string", "description": "Workspace UUID" },
+                    "file_path": { "type": "string", "description": "Relative file path inside the workspace" }
+                },
+                "required": ["workspace_id", "file_path"]
+            }
+        }),
+        json!({
+            "name": "code_get_symbol",
+            "description": "Retrieve symbol metadata, exact source code slice (start_line..end_line), callers/callees, and file imports directly from the Brain Postgres code graph without touching local disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": { "type": "string", "description": "Workspace UUID" },
+                    "symbol_name": { "type": "string", "description": "Symbol name or qualified name" },
+                    "file_path": { "type": "string", "description": "Optional relative file path to narrow the match" }
+                },
+                "required": ["workspace_id", "symbol_name"]
+            }
+        })
     ])
 }
 

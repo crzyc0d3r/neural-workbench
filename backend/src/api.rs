@@ -6,6 +6,7 @@ use axum::{
 use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -98,15 +99,85 @@ pub async fn status_handler(
     })))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct GraphFilterQuery {
-    pub agent: Option<String>,
-    pub topic: Option<String>,
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub node_type: Option<String>,
-    pub q: Option<String>,
-    pub limit: Option<i64>,
+fn normalize_graph_category(raw: Option<&str>) -> String {
+    match raw
+        .map(|s| s.trim().to_lowercase())
+        .as_deref()
+    {
+        Some("memory") => "memory".to_string(),
+        Some("code") => "code".to_string(),
+        _ => "all".to_string(),
+    }
+}
+
+fn balance_graph_nodes(
+    memory_nodes: Vec<GraphNodeDto>,
+    code_nodes: Vec<GraphNodeDto>,
+    limit: usize,
+) -> Vec<GraphNodeDto> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mem_target = (limit + 1) / 2;
+    let code_target = limit / 2;
+
+    let mut result = Vec::with_capacity(limit);
+    let mut seen = HashSet::with_capacity(limit);
+
+    let mut mem_iter = memory_nodes.into_iter();
+    let mut code_iter = code_nodes.into_iter();
+    let mut mem_rem = Vec::new();
+    let mut code_rem = Vec::new();
+
+    for n in mem_iter.by_ref() {
+        if result.len() < mem_target {
+            if seen.insert(n.id) {
+                result.push(n);
+            }
+        } else {
+            mem_rem.push(n);
+        }
+    }
+
+    let mut code_taken = 0usize;
+    for n in code_iter.by_ref() {
+        if code_taken < code_target && result.len() < limit {
+            if seen.insert(n.id) {
+                result.push(n);
+                code_taken += 1;
+            }
+        } else {
+            code_rem.push(n);
+        }
+    }
+
+    for n in mem_rem.into_iter().chain(code_rem.into_iter()) {
+        if result.len() >= limit {
+            break;
+        }
+        if seen.insert(n.id) {
+            result.push(n);
+        }
+    }
+
+    result
+}
+
+fn truncate_code_preview(content: &str, max_chars: usize) -> String {
+    let mut end_idx = content.len();
+    let mut count = 0usize;
+    for (idx, _) in content.char_indices() {
+        if count == max_chars {
+            end_idx = idx;
+            break;
+        }
+        count += 1;
+    }
+    if end_idx < content.len() {
+        format!("{}\n...", &content[..end_idx])
+    } else {
+        content.to_string()
+    }
 }
 
 pub async fn get_graph_handler(
@@ -138,10 +209,65 @@ pub async fn get_graph_handler(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!("%{}%", escape_like_pattern(s.trim())));
+    let category = normalize_graph_category(q.category.as_deref());
+    let project_id_str = q.project_id.map(|id| id.to_string());
+    let workspace_id_str = q.workspace_id.map(|id| id.to_string());
+    let hops = q.hops.unwrap_or(1).clamp(1, 3);
 
     let has_memory_filter = from.is_some() || to.is_some() || agent.is_some() || topic.is_some();
 
-    let nodes = if has_memory_filter {
+    let nodes = if let Some(root_id) = q.root_id {
+        sqlx::query_as::<_, GraphNodeDto>(
+            r#"
+            WITH RECURSIVE walk(node_id, depth, path) AS (
+                SELECT $1::uuid AS node_id, 0 AS depth, ARRAY[$1::uuid] AS path
+                UNION ALL
+                SELECT next_step.next_id, w.depth + 1, array_append(w.path, next_step.next_id)
+                FROM walk w
+                JOIN LATERAL (
+                    SELECT e.target_id AS next_id FROM graph_edges e WHERE e.source_id = w.node_id
+                    UNION ALL
+                    SELECT e.source_id AS next_id FROM graph_edges e WHERE e.target_id = w.node_id
+                ) next_step ON true
+                WHERE w.depth < $2
+                  AND NOT (next_step.next_id = ANY(w.path))
+            ),
+            unique_nodes AS (
+                SELECT node_id, MIN(depth) AS min_depth FROM walk GROUP BY node_id
+            )
+            SELECT gn.id, gn.name, gn.canonical_name, gn.node_type, gn.description, gn.properties,
+                   gn.embedding_status, gn.mention_count, gn.first_seen, gn.last_seen
+            FROM unique_nodes u
+            JOIN graph_nodes gn ON gn.id = u.node_id
+            WHERE (
+                gn.id = $1
+                OR (
+                    (
+                        $3::text = 'all'
+                        OR ($3::text = 'memory' AND lower(gn.node_type) NOT IN ('code_file', 'code_symbol', 'workspace', 'project'))
+                        OR ($3::text = 'code' AND lower(gn.node_type) IN ('code_file', 'code_symbol', 'workspace', 'project'))
+                    )
+                    AND ($4::text IS NULL OR gn.properties->>'project_id' = $4)
+                    AND ($5::text IS NULL OR gn.properties->>'workspace_id' = $5)
+                    AND ($6::text IS NULL OR lower(gn.node_type) = $6)
+                    AND ($7::text IS NULL OR gn.name ILIKE $7 ESCAPE '\' OR gn.description ILIKE $7 ESCAPE '\')
+                )
+            )
+            ORDER BY u.min_depth ASC, gn.mention_count DESC, gn.last_seen DESC
+            LIMIT $8
+            "#,
+        )
+        .bind(root_id)
+        .bind(hops)
+        .bind(&category)
+        .bind(&project_id_str)
+        .bind(&workspace_id_str)
+        .bind(&node_type)
+        .bind(&search)
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await?
+    } else if has_memory_filter {
         sqlx::query_as::<_, GraphNodeDto>(
             r#"
             SELECT DISTINCT gn.id, gn.name, gn.canonical_name, gn.node_type, gn.description,
@@ -156,6 +282,13 @@ pub async fn get_graph_handler(
               AND ($4::text IS NULL OR t.slug = $4)
               AND ($5::text IS NULL OR lower(gn.node_type) = $5)
               AND ($6::text IS NULL OR gn.name ILIKE $6 ESCAPE '\' OR gn.description ILIKE $6 ESCAPE '\')
+              AND (
+                  $8::text = 'all'
+                  OR ($8::text = 'memory' AND lower(gn.node_type) NOT IN ('code_file', 'code_symbol', 'workspace', 'project'))
+                  OR ($8::text = 'code' AND lower(gn.node_type) IN ('code_file', 'code_symbol', 'workspace', 'project'))
+              )
+              AND ($9::text IS NULL OR gn.properties->>'project_id' = $9)
+              AND ($10::text IS NULL OR gn.properties->>'workspace_id' = $10)
             ORDER BY gn.mention_count DESC, gn.last_seen DESC
             LIMIT $7
             "#,
@@ -167,8 +300,53 @@ pub async fn get_graph_handler(
         .bind(&node_type)
         .bind(&search)
         .bind(limit)
+        .bind(&category)
+        .bind(&project_id_str)
+        .bind(&workspace_id_str)
         .fetch_all(&state.pool)
         .await?
+    } else if category == "all" && node_type.is_none() {
+        let memory_nodes = sqlx::query_as::<_, GraphNodeDto>(
+            r#"
+            SELECT id, name, canonical_name, node_type, description, properties,
+                   embedding_status, mention_count, first_seen, last_seen
+            FROM graph_nodes
+            WHERE lower(node_type) NOT IN ('code_file', 'code_symbol', 'workspace', 'project')
+              AND ($1::text IS NULL OR properties->>'project_id' = $1)
+              AND ($2::text IS NULL OR properties->>'workspace_id' = $2)
+              AND ($3::text IS NULL OR name ILIKE $3 ESCAPE '\' OR description ILIKE $3 ESCAPE '\')
+            ORDER BY mention_count DESC, last_seen DESC
+            LIMIT $4
+            "#,
+        )
+        .bind(&project_id_str)
+        .bind(&workspace_id_str)
+        .bind(&search)
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await?;
+
+        let code_nodes = sqlx::query_as::<_, GraphNodeDto>(
+            r#"
+            SELECT id, name, canonical_name, node_type, description, properties,
+                   embedding_status, mention_count, first_seen, last_seen
+            FROM graph_nodes
+            WHERE lower(node_type) IN ('code_file', 'code_symbol', 'workspace', 'project')
+              AND ($1::text IS NULL OR properties->>'project_id' = $1)
+              AND ($2::text IS NULL OR properties->>'workspace_id' = $2)
+              AND ($3::text IS NULL OR name ILIKE $3 ESCAPE '\' OR description ILIKE $3 ESCAPE '\')
+            ORDER BY mention_count DESC, last_seen DESC
+            LIMIT $4
+            "#,
+        )
+        .bind(&project_id_str)
+        .bind(&workspace_id_str)
+        .bind(&search)
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await?;
+
+        balance_graph_nodes(memory_nodes, code_nodes, limit as usize)
     } else {
         sqlx::query_as::<_, GraphNodeDto>(
             r#"
@@ -177,6 +355,13 @@ pub async fn get_graph_handler(
             FROM graph_nodes
             WHERE ($1::text IS NULL OR lower(node_type) = $1)
               AND ($2::text IS NULL OR name ILIKE $2 ESCAPE '\' OR description ILIKE $2 ESCAPE '\')
+              AND (
+                  $4::text = 'all'
+                  OR ($4::text = 'memory' AND lower(node_type) NOT IN ('code_file', 'code_symbol', 'workspace', 'project'))
+                  OR ($4::text = 'code' AND lower(node_type) IN ('code_file', 'code_symbol', 'workspace', 'project'))
+              )
+              AND ($5::text IS NULL OR properties->>'project_id' = $5)
+              AND ($6::text IS NULL OR properties->>'workspace_id' = $6)
             ORDER BY mention_count DESC, last_seen DESC
             LIMIT $3
             "#,
@@ -184,6 +369,9 @@ pub async fn get_graph_handler(
         .bind(&node_type)
         .bind(&search)
         .bind(limit)
+        .bind(&category)
+        .bind(&project_id_str)
+        .bind(&workspace_id_str)
         .fetch_all(&state.pool)
         .await?
     };
@@ -196,7 +384,7 @@ pub async fn get_graph_handler(
             FROM graph_edges
             WHERE source_id = ANY($1) AND target_id = ANY($1)
             ORDER BY weight DESC
-            LIMIT 1000
+            LIMIT 1500
             "#,
         )
         .bind(&node_ids)
@@ -209,11 +397,21 @@ pub async fn get_graph_handler(
     Ok(Json(json!({ "nodes": nodes, "edges": edges })))
 }
 
+#[derive(sqlx::FromRow)]
+struct CodeFilePreviewRow {
+    id: Uuid,
+    workspace_id: Uuid,
+    file_path: String,
+    language: String,
+    line_count: i32,
+    content: String,
+}
+
 pub async fn get_graph_node_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Json<GraphNodeDetailResponse>> {
     require_auth(&state, &headers).await?;
 
     let node = sqlx::query_as::<_, GraphNodeDto>(
@@ -265,7 +463,9 @@ pub async fn get_graph_node_handler(
         r#"
         SELECT m.id, m.thread_id, m.topic_id, m.date_bucket, m.role, m.content, m.summary,
                m.source_agent, m.model, m.turn_index, m.token_count, m.pinned, m.is_private,
-               m.tags, m.metadata, m.embedding_status, m.embedding_error, m.created_at, m.updated_at
+               m.tags, m.metadata, m.memory_type, m.source_connector_id, m.external_id,
+               m.project_id, m.workspace_id, m.embedding_status, m.embedding_error,
+               m.created_at, m.updated_at
         FROM memory_entities me
         JOIN memories m ON m.id = me.memory_id
         WHERE me.node_id = $1
@@ -277,12 +477,92 @@ pub async fn get_graph_node_handler(
     .fetch_all(&state.pool)
     .await?;
 
-    Ok(Json(json!({
-        "node": node,
-        "neighbors": neighbors,
-        "edges": edges,
-        "evidence_memories": evidence_memories
-    })))
+    let direct_symbols = sqlx::query_as::<_, CodeSymbolDto>(
+        r#"
+        SELECT id, workspace_id, project_id, file_id, file_path, symbol_name, qualified_name,
+               symbol_kind, language, signature, start_line, end_line, exported, parent_symbol,
+               graph_node_id, metadata, updated_at
+        FROM code_symbols
+        WHERE graph_node_id = $1
+        ORDER BY start_line ASC
+        LIMIT 50
+        "#,
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let prop_file_id = node
+        .properties
+        .get("file_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+
+    let direct_file_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workspace_files WHERE graph_node_id = $1 AND is_deleted = false LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    let resolved_file_id = direct_file_id
+        .or_else(|| direct_symbols.first().map(|s| s.file_id))
+        .or(prop_file_id);
+
+    let code_file = if let Some(file_id) = resolved_file_id {
+        sqlx::query_as::<_, CodeFilePreviewRow>(
+            r#"
+            SELECT wf.id, wf.workspace_id, wf.file_path, wf.language, wf.line_count, cb.content
+            FROM workspace_files wf
+            JOIN code_blobs cb ON cb.hash = wf.blob_hash
+            WHERE wf.id = $1 AND wf.is_deleted = false
+            LIMIT 1
+            "#,
+        )
+        .bind(file_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .map(|row| CodeFilePreview {
+            id: row.id,
+            workspace_id: row.workspace_id,
+            file_path: row.file_path,
+            language: row.language,
+            line_count: row.line_count,
+            content_preview: truncate_code_preview(&row.content, 4000),
+        })
+    } else {
+        None
+    };
+
+    let code_symbols = if !direct_symbols.is_empty() {
+        direct_symbols
+    } else if let Some(file_id) = resolved_file_id {
+        sqlx::query_as::<_, CodeSymbolDto>(
+            r#"
+            SELECT id, workspace_id, project_id, file_id, file_path, symbol_name, qualified_name,
+                   symbol_kind, language, signature, start_line, end_line, exported, parent_symbol,
+                   graph_node_id, metadata, updated_at
+            FROM code_symbols
+            WHERE file_id = $1
+            ORDER BY start_line ASC
+            LIMIT 100
+            "#,
+        )
+        .bind(file_id)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        vec![]
+    };
+
+    Ok(Json(GraphNodeDetailResponse {
+        node,
+        neighbors,
+        edges,
+        evidence_memories,
+        code_file,
+        code_symbols,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,9 +571,161 @@ pub struct TimelineQuery {
     pub to: Option<String>,
     pub agent: Option<String>,
     pub topic: Option<String>,
+    pub memory_type: Option<String>,
     #[serde(default)]
     pub include_private: bool,
     pub limit: Option<i64>,
+}
+
+async fn build_timeline_with_memory_type(
+    state: &AppState,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+    agent: Option<&str>,
+    topic: Option<&str>,
+    memory_type: &str,
+    include_private: bool,
+    limit: i64,
+) -> AppResult<Value> {
+    let from = parse_date_opt(date_from);
+    let to = parse_date_opt(date_to);
+    let agent_f = agent
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let topic_f = topic.filter(|s| !s.trim().is_empty()).map(slugify);
+
+    #[derive(sqlx::FromRow)]
+    struct HeatRow {
+        date_bucket: NaiveDate,
+        count: i64,
+        agents: Vec<String>,
+    }
+
+    let heat_rows = sqlx::query_as::<_, HeatRow>(
+        r#"
+        SELECT m.date_bucket,
+               COUNT(*)::bigint AS count,
+               ARRAY_AGG(DISTINCT m.source_agent) AS agents
+        FROM memories m
+        LEFT JOIN topics t ON t.id = m.topic_id
+        WHERE ($5::bool OR NOT m.is_private)
+          AND ($1::date IS NULL OR m.date_bucket >= $1)
+          AND ($2::date IS NULL OR m.date_bucket <= $2)
+          AND ($3::text IS NULL OR lower(m.source_agent) = $3)
+          AND ($4::text IS NULL OR t.slug = $4)
+          AND m.memory_type = $6
+        GROUP BY m.date_bucket
+        ORDER BY m.date_bucket DESC
+        LIMIT 365
+        "#,
+    )
+    .bind(from)
+    .bind(to)
+    .bind(&agent_f)
+    .bind(&topic_f)
+    .bind(include_private)
+    .bind(memory_type)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let threads = sqlx::query_as::<_, ThreadListItem>(
+        r#"
+        SELECT th.id, th.topic_id,
+               t.name AS topic_name, t.slug AS topic_slug, t.color AS topic_color,
+               th.title, th.date_bucket, th.summary, th.current_goal,
+               th.key_decisions, th.open_next_steps, th.active_agents, th.last_agent,
+               th.is_private,
+               (SELECT COUNT(*)::bigint FROM memories m WHERE m.thread_id = th.id AND m.memory_type = $7 AND ($6::bool OR NOT m.is_private)) AS memory_count,
+               th.metadata, th.created_at, th.updated_at
+        FROM threads th
+        LEFT JOIN topics t ON t.id = th.topic_id
+        WHERE ($6::bool OR NOT th.is_private)
+          AND ($1::date IS NULL OR th.date_bucket >= $1)
+          AND ($2::date IS NULL OR th.date_bucket <= $2)
+          AND ($3::text IS NULL OR $3 = ANY(th.active_agents) OR lower(th.last_agent) = $3)
+          AND ($4::text IS NULL OR t.slug = $4)
+          AND EXISTS (
+              SELECT 1 FROM memories m
+              WHERE m.thread_id = th.id
+                AND m.memory_type = $7
+                AND ($6::bool OR NOT m.is_private)
+          )
+        ORDER BY th.date_bucket DESC, th.updated_at DESC
+        LIMIT $5
+        "#,
+    )
+    .bind(from)
+    .bind(to)
+    .bind(&agent_f)
+    .bind(&topic_f)
+    .bind(limit.clamp(1, 500))
+    .bind(include_private)
+    .bind(memory_type)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut by_day: HashMap<NaiveDate, Vec<ThreadListItem>> = HashMap::new();
+    for th in threads {
+        by_day.entry(th.date_bucket).or_default().push(th);
+    }
+
+    let mut day_keys: Vec<NaiveDate> = by_day.keys().copied().collect();
+    day_keys.sort_by(|a, b| b.cmp(a));
+
+    let days: Vec<Value> = day_keys
+        .into_iter()
+        .map(|d| {
+            let day_threads = by_day.remove(&d).unwrap_or_default();
+            let mut agents_set: Vec<String> = Vec::new();
+            let mut topics_map: HashMap<String, Value> = HashMap::new();
+            let mut mem_count = 0i64;
+
+            for th in &day_threads {
+                mem_count += th.memory_count;
+                for a in &th.active_agents {
+                    if !agents_set.contains(a) {
+                        agents_set.push(a.clone());
+                    }
+                }
+                if let Some(ref slug) = th.topic_slug {
+                    topics_map.entry(slug.clone()).or_insert_with(|| {
+                        json!({
+                            "id": th.topic_id,
+                            "slug": slug,
+                            "name": th.topic_name.clone().unwrap_or_else(|| slug.clone()),
+                            "color": th.topic_color.clone().unwrap_or_else(|| "#6366f1".into())
+                        })
+                    });
+                }
+            }
+
+            let topics_list: Vec<Value> = topics_map.into_values().collect();
+            json!({
+                "date": d.to_string(),
+                "memory_count": mem_count,
+                "thread_count": day_threads.len(),
+                "agents": agents_set,
+                "topics": topics_list,
+                "threads": day_threads
+            })
+        })
+        .collect();
+
+    let heatmap: Vec<Value> = heat_rows
+        .into_iter()
+        .map(|h| {
+            json!({
+                "date": h.date_bucket.to_string(),
+                "count": h.count,
+                "agents": h.agents
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "heatmap": heatmap,
+        "days": days
+    }))
 }
 
 pub async fn get_timeline_handler(
@@ -302,16 +734,36 @@ pub async fn get_timeline_handler(
     Query(q): Query<TimelineQuery>,
 ) -> AppResult<Json<Value>> {
     require_auth(&state, &headers).await?;
-    let val = build_timeline(
-        &state,
-        q.from.as_deref(),
-        q.to.as_deref(),
-        q.agent.as_deref(),
-        q.topic.as_deref(),
-        q.include_private,
-        q.limit.unwrap_or(200),
-    )
-    .await?;
+    let memory_type = q
+        .memory_type
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let val = if let Some(ref mt) = memory_type {
+        build_timeline_with_memory_type(
+            &state,
+            q.from.as_deref(),
+            q.to.as_deref(),
+            q.agent.as_deref(),
+            q.topic.as_deref(),
+            mt,
+            q.include_private,
+            q.limit.unwrap_or(200),
+        )
+        .await?
+    } else {
+        build_timeline(
+            &state,
+            q.from.as_deref(),
+            q.to.as_deref(),
+            q.agent.as_deref(),
+            q.topic.as_deref(),
+            q.include_private,
+            q.limit.unwrap_or(200),
+        )
+        .await?
+    };
     Ok(Json(val))
 }
 
@@ -392,6 +844,7 @@ pub struct ThreadsQuery {
     pub topic: Option<String>,
     pub agent: Option<String>,
     pub q: Option<String>,
+    pub memory_type: Option<String>,
     #[serde(default)]
     pub include_private: bool,
     pub limit: Option<i64>,
@@ -419,6 +872,11 @@ pub async fn list_threads_handler(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!("%{}%", escape_like_pattern(s.trim())));
+    let memory_type = q
+        .memory_type
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
 
     let threads = sqlx::query_as::<_, ThreadListItem>(
@@ -428,7 +886,7 @@ pub async fn list_threads_handler(
                th.title, th.date_bucket, th.summary, th.current_goal,
                th.key_decisions, th.open_next_steps, th.active_agents, th.last_agent,
                th.is_private,
-               (SELECT COUNT(*)::bigint FROM memories m WHERE m.thread_id = th.id) AS memory_count,
+               (SELECT COUNT(*)::bigint FROM memories m WHERE m.thread_id = th.id AND ($7::text IS NULL OR m.memory_type = $7)) AS memory_count,
                th.metadata, th.created_at, th.updated_at
         FROM threads th
         LEFT JOIN topics t ON t.id = th.topic_id
@@ -437,6 +895,12 @@ pub async fn list_threads_handler(
           AND ($3::text IS NULL OR t.slug = $3 OR lower(t.name) = $3)
           AND ($4::text IS NULL OR $4 = ANY(th.active_agents) OR lower(th.last_agent) = $4)
           AND ($5::text IS NULL OR th.title ILIKE $5 ESCAPE '\' OR th.summary ILIKE $5 ESCAPE '\' OR th.current_goal ILIKE $5 ESCAPE '\')
+          AND ($7::text IS NULL OR EXISTS (
+              SELECT 1 FROM memories m2
+              WHERE m2.thread_id = th.id
+                AND m2.memory_type = $7
+                AND ($1::bool OR NOT m2.is_private)
+          ))
         ORDER BY th.updated_at DESC
         LIMIT $6
         "#,
@@ -447,6 +911,7 @@ pub async fn list_threads_handler(
     .bind(&agent)
     .bind(&search)
     .bind(limit)
+    .bind(&memory_type)
     .fetch_all(&state.pool)
     .await?;
 
@@ -487,6 +952,7 @@ pub async fn get_thread_handler(
         r#"
         SELECT id, thread_id, topic_id, date_bucket, role, content, summary, source_agent,
                model, turn_index, token_count, pinned, is_private, tags, metadata,
+               memory_type, source_connector_id, external_id, project_id, workspace_id,
                embedding_status, embedding_error, created_at, updated_at
         FROM memories
         WHERE thread_id = $1
@@ -637,6 +1103,7 @@ pub async fn handoff_prompt_handler(
         r#"
         SELECT id, thread_id, topic_id, date_bucket, role, content, summary, source_agent,
                model, turn_index, token_count, pinned, is_private, tags, metadata,
+               memory_type, source_connector_id, external_id, project_id, workspace_id,
                embedding_status, embedding_error, created_at, updated_at
         FROM memories
         WHERE thread_id = $1
@@ -743,6 +1210,7 @@ pub async fn patch_memory_handler(
         WHERE id = $1
         RETURNING id, thread_id, topic_id, date_bucket, role, content, summary, source_agent,
                   model, turn_index, token_count, pinned, is_private, tags, metadata,
+                  memory_type, source_connector_id, external_id, project_id, workspace_id,
                   embedding_status, embedding_error, created_at, updated_at
         "#,
     )
@@ -1119,4 +1587,61 @@ pub async fn setup_configs_handler(
         },
         "agents": agents
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn dummy_node(name: &str, node_type: &str) -> GraphNodeDto {
+        let now = Utc::now();
+        GraphNodeDto {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            canonical_name: name.to_lowercase(),
+            node_type: node_type.to_string(),
+            description: String::new(),
+            properties: json!({}),
+            embedding_status: "ready".to_string(),
+            mention_count: 1,
+            first_seen: now,
+            last_seen: now,
+        }
+    }
+
+    #[test]
+    fn test_balance_graph_nodes_prevents_code_crowding() {
+        let mems: Vec<GraphNodeDto> = (0..8).map(|i| dummy_node(&format!("m{i}"), "entity")).collect();
+        let codes: Vec<GraphNodeDto> = (0..12).map(|i| dummy_node(&format!("c{i}"), "code_symbol")).collect();
+
+        let balanced = balance_graph_nodes(mems, codes, 10);
+        assert_eq!(balanced.len(), 10);
+        let mem_count = balanced.iter().filter(|n| n.node_type == "entity").count();
+        let code_count = balanced.iter().filter(|n| n.node_type == "code_symbol").count();
+        assert_eq!(mem_count, 5);
+        assert_eq!(code_count, 5);
+    }
+
+    #[test]
+    fn test_balance_graph_nodes_backfills_when_one_side_smaller() {
+        let mems: Vec<GraphNodeDto> = (0..2).map(|i| dummy_node(&format!("m{i}"), "topic")).collect();
+        let codes: Vec<GraphNodeDto> = (0..12).map(|i| dummy_node(&format!("c{i}"), "code_file")).collect();
+
+        let balanced = balance_graph_nodes(mems, codes, 10);
+        assert_eq!(balanced.len(), 10);
+        let mem_count = balanced.iter().filter(|n| n.node_type == "topic").count();
+        let code_count = balanced.iter().filter(|n| n.node_type == "code_file").count();
+        assert_eq!(mem_count, 2);
+        assert_eq!(code_count, 8);
+    }
+
+    #[test]
+    fn test_truncate_code_preview_utf8_safe() {
+        let text = "fn main() { println!(\"héllo 世界\"); }";
+        let preview = truncate_code_preview(text, 24);
+        assert!(preview.ends_with("\n..."));
+        assert!(preview.starts_with("fn main()"));
+        assert_eq!(truncate_code_preview("short", 100), "short");
+    }
 }

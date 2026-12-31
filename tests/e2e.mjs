@@ -11,6 +11,8 @@
  *   ADMIN_PASSCODE     Optional Admin passcode (used for login & OAuth consent in secured mode)
  *   SKIP_DOCKER_PSQL   Set to "1" to skip `docker compose exec -T db psql` checks
  *   SKIP_STDIO         Set to "1" to skip `scripts/brain-mcp-stdio.mjs` test
+ *   SKIP_BROWSER       Set to "1" to skip Playwright browser E2E verification
+ *   ALLOW_FRESH_DB     Set to "1" to skip live spark-54b2 baseline floor checks
  *   BENCH_COUNT        Number of writes in throughput benchmark (default: 100)
  *   EMBEDDING_WAIT_MS  Max ms to wait for background ONNX embeddings (default: 120000)
  *
@@ -21,9 +23,11 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,6 +38,8 @@ const INITIAL_API_KEY = process.env.BRAIN_API_KEY || "";
 const ADMIN_PASSCODE = process.env.ADMIN_PASSCODE || "";
 const SKIP_DOCKER_PSQL = process.env.SKIP_DOCKER_PSQL === "1";
 const SKIP_STDIO = process.env.SKIP_STDIO === "1";
+const SKIP_BROWSER = process.env.SKIP_BROWSER === "1";
+const ALLOW_FRESH_DB = process.env.ALLOW_FRESH_DB === "1";
 const BENCH_COUNT = Math.max(10, Number.parseInt(process.env.BENCH_COUNT || "100", 10));
 const EMBEDDING_WAIT_MS = Math.max(10000, Number.parseInt(process.env.EMBEDDING_WAIT_MS || "120000", 10));
 const SECURED_ONLY = process.argv.includes("--secured-only");
@@ -46,12 +52,20 @@ const ctx = {
   bearerToken: INITIAL_API_KEY,
   mcpSessionId: null,
   rpcId: 1,
+  baselineStatusCounts: null,
+  baselineDbCounts: null,
   quantumThreadId: null,
   quantumTopicId: null,
   quantumMemoryIds: [],
   semanticMemoryId: null,
   privateMemoryId: null,
   throwawayMemoryId: null,
+  projectId: null,
+  wsSparkId: null,
+  wsMoabId: null,
+  workflowId: null,
+  scheduleId: null,
+  connectorIds: [],
 };
 
 const results = [];
@@ -338,7 +352,7 @@ async function suiteHealthAndStatus() {
     return `auth_mode=${ctx.authMode}, authenticated=${Boolean(json.authenticated || ctx.bearerToken)}`;
   });
 
-  await runTest("GET /api/status returns queue & entity counts", async () => {
+  await runTest("GET /api/status returns queue & entity counts (and records R5 baseline)", async () => {
     const { json } = await httpJson("/api/status", { expectedStatus: 200 });
     assert.ok(json.auth_mode, "missing auth_mode");
     assert.ok(json.embedding_provider, "missing embedding_provider");
@@ -346,6 +360,23 @@ async function suiteHealthAndStatus() {
     assert.ok(typeof json.queue.ready_memories === "number", "missing queue.ready_memories");
     assert.ok(typeof json.queue.failed_memories === "number", "missing queue.failed_memories");
     assert.ok(json.counts && typeof json.counts.memories === "number", `invalid counts: ${JSON.stringify(json.counts)}`);
+    ctx.baselineStatusCounts = { ...json.counts };
+
+    if (!SKIP_DOCKER_PSQL) {
+      const row = runDockerPsql(
+        "SELECT (SELECT count(*) FROM memories) || ',' || (SELECT count(*) FROM threads) || ',' || (SELECT count(*) FROM topics) || ',' || (SELECT count(*) FROM graph_nodes) || ',' || (SELECT count(*) FROM graph_edges);"
+      );
+      const parts = row.split(",").map((x) => Number.parseInt(x.trim(), 10));
+      if (parts.length === 5 && parts.every((n) => Number.isFinite(n))) {
+        ctx.baselineDbCounts = {
+          memories: parts[0],
+          threads: parts[1],
+          topics: parts[2],
+          graph_nodes: parts[3],
+          graph_edges: parts[4],
+        };
+      }
+    }
     return `provider=${json.embedding_provider} (${json.embedding_model || "default"}), memories=${json.counts.memories}`;
   });
 }
@@ -431,6 +462,22 @@ async function suitePostgresDiskann() {
       "idx_oauth_tokens_client",
       "idx_oauth_tokens_expires",
       "idx_activity_events_created_at",
+      // R1-R4 canonical indexes (SPEC.md §2.2)
+      "idx_memories_memory_type",
+      "idx_memories_external_id",
+      "idx_workspaces_project_id",
+      "idx_workspace_snapshots_ws",
+      "idx_workspace_files_ws_path",
+      "idx_workspace_files_project_id",
+      "idx_code_symbols_ws_name",
+      "idx_code_symbols_file_id",
+      "idx_workflows_project_ws",
+      "idx_task_runs_status_created",
+      "idx_task_runs_workspace",
+      "idx_task_run_nodes_run_id",
+      "idx_scheduled_tasks_due",
+      "idx_ingestion_connectors_type",
+      "idx_ingestion_runs_connector",
     ];
 
     const idxOut = runDockerPsql(
@@ -491,7 +538,7 @@ async function suiteMcpLifecycle() {
     return `protocol=${init.rpc.result.protocolVersion}, session=${ctx.mcpSessionId || "stateless"}`;
   });
 
-  await runTest("MCP tools/list exposes all 7 Brain tools with schemas", async () => {
+  await runTest("MCP tools/list exposes all 12 Brain tools with schemas", async () => {
     const res = await mcpRequest("tools/list", {}, { expectedStatus: 200 });
     const tools = res.rpc?.result?.tools || [];
     const names = tools.map((t) => t.name);
@@ -503,13 +550,18 @@ async function suiteMcpLifecycle() {
       "memory_graph_query",
       "memory_list_timeline",
       "memory_manage",
+      "workspace_list",
+      "workspace_sync_status",
+      "code_graph_query",
+      "code_get_file",
+      "code_get_symbol",
     ];
     for (const toolName of expectedTools) {
       assert.ok(names.includes(toolName), `Missing MCP tool '${toolName}'. Found: ${names.join(", ")}`);
       const def = tools.find((t) => t.name === toolName);
       assert.ok(def.inputSchema && def.inputSchema.type === "object", `Tool ${toolName} missing object inputSchema`);
     }
-    return `7/7 tools verified`;
+    return `${expectedTools.length}/${expectedTools.length} tools verified`;
   });
 
   await runTest("MCP prompts/list & prompts/get expose all 3 prompts", async () => {
@@ -1809,6 +1861,1416 @@ async function suiteFrontendServing() {
 }
 
 // ============================================================================
+// Group 11: R1 — Projects, Workspaces, Uncommitted Sync, Code Graph & MCP Tools
+// ============================================================================
+async function suiteR1ProjectsWorkspacesCodeGraph() {
+  log("\n=== 11. R1: Projects, Workspaces, Uncommitted Sync & Code Graph ===");
+
+  const sampleFiles = [
+    {
+      path: "src/auth.ts",
+      change_kind: "modified",
+      content: [
+        "export interface AuthPrincipal {",
+        "  subject: string;",
+        "  scopes: string[];",
+        "}",
+        "",
+        "export function verifyToken(rawToken: string): AuthPrincipal {",
+        "  const parts = rawToken.split('.');",
+        "  return { subject: parts[0] || 'anon', scopes: ['mcp', 'api'] };",
+        "}",
+        "",
+        "export class SessionManager {",
+        "  validate(token: string): boolean {",
+        "    const principal = verifyToken(token);",
+        "    return principal.scopes.includes('api');",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+    },
+    {
+      path: "src/routes.ts",
+      change_kind: "added",
+      content: [
+        "import { verifyToken, SessionManager } from './auth';",
+        "",
+        "export function handleAuthRequest(header: string): boolean {",
+        "  const mgr = new SessionManager();",
+        "  const principal = verifyToken(header);",
+        "  return Boolean(principal.subject) && mgr.validate(header);",
+        "}",
+        "",
+      ].join("\n"),
+    },
+    {
+      path: "scripts/indexer.py",
+      change_kind: "added",
+      content: [
+        "import hashlib",
+        "",
+        "def compute_digest(payload: str) -> str:",
+        "    return hashlib.sha256(payload.encode('utf-8')).hexdigest()",
+        "",
+        "class AstIndexer:",
+        "    def extract_symbols(self, source: str) -> list:",
+        "        return [line.strip() for line in source.splitlines() if line.startswith('def ')]",
+        "",
+      ].join("\n"),
+    },
+    {
+      path: "crates/core/lib.rs",
+      change_kind: "modified",
+      content: [
+        "use std::collections::HashMap;",
+        "",
+        "pub struct GraphIndex {",
+        "    pub adjacency: HashMap<String, Vec<String>>,",
+        "}",
+        "",
+        "impl GraphIndex {",
+        "    pub fn query_neighbors(&self, key: &str) -> Vec<String> {",
+        "        self.adjacency.get(key).cloned().unwrap_or_default()",
+        "    }",
+        "}",
+        "",
+        "pub fn compute_hash(input: &str) -> usize {",
+        "    input.len()",
+        "}",
+        "",
+      ].join("\n"),
+    },
+    {
+      path: "db/schema.sql",
+      change_kind: "added",
+      content: [
+        "CREATE TABLE IF NOT EXISTS audit_logs (",
+        "    id UUID PRIMARY KEY,",
+        "    actor TEXT NOT NULL,",
+        "    created_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+        ");",
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs (created_at DESC);",
+        "",
+      ].join("\n"),
+    },
+  ];
+
+  await runTest("Create Project + 2 Workspaces (spark-7df1 & MOAB)", async () => {
+    const slug = `e2e-code-proj-${RUN_ID}`;
+    const projRes = await httpJson("/api/projects", {
+      method: "POST",
+      body: {
+        name: `E2E Code Graph Project ${RUN_ID}`,
+        slug,
+        description: "Cross-machine uncommitted workspace sync verification",
+        default_branch: "main",
+      },
+      expectedStatus: [200, 201],
+    });
+    const project = projRes.json?.project || projRes.json;
+    assert.ok(project?.id, `POST /api/projects missing id: ${projRes.text}`);
+    ctx.projectId = project.id;
+
+    const sparkRes = await httpJson(`/api/projects/${ctx.projectId}/workspaces`, {
+      method: "POST",
+      body: {
+        name: "feature-code-graph",
+        machine_name: "spark-7df1",
+        branch: "feat/code-graph",
+        base_commit: "deadbeef",
+      },
+      expectedStatus: [200, 201],
+    });
+    const wsSpark = sparkRes.json?.workspace || sparkRes.json;
+    assert.ok(wsSpark?.id, `Failed to create spark-7df1 workspace: ${sparkRes.text}`);
+    ctx.wsSparkId = wsSpark.id;
+
+    const moabRes = await httpJson(`/api/projects/${ctx.projectId}/workspaces`, {
+      method: "POST",
+      body: {
+        name: "feature-code-graph",
+        machine_name: "MOAB",
+        branch: "feat/code-graph",
+        base_commit: "deadbeef",
+      },
+      expectedStatus: [200, 201],
+    });
+    const wsMoab = moabRes.json?.workspace || moabRes.json;
+    assert.ok(wsMoab?.id, `Failed to create MOAB workspace: ${moabRes.text}`);
+    assert.notEqual(wsSpark.id, wsMoab.id, "Distinct machines should receive distinct workspace IDs");
+    ctx.wsMoabId = wsMoab.id;
+
+    const listed = await httpJson(`/api/projects/${ctx.projectId}`, { expectedStatus: 200 });
+    assert.ok((listed.json?.workspaces || []).length >= 2, "GET /api/projects/:id missing workspaces");
+    return `project=${ctx.projectId.slice(0, 8)}, spark=${ctx.wsSparkId.slice(0, 8)}, moab=${ctx.wsMoabId.slice(0, 8)}`;
+  });
+
+  await runTest("Push uncommitted TS/Py/Rust/SQL files to spark-7df1, sync & pull exact files into MOAB", async () => {
+    assert.ok(ctx.wsSparkId && ctx.wsMoabId, "Requires workspaces");
+
+    const pushRes = await httpJson(`/api/workspaces/${ctx.wsSparkId}/push`, {
+      method: "POST",
+      body: {
+        machine_name: "spark-7df1",
+        branch: "feat/code-graph",
+        base_commit: "deadbeef",
+        message: `Uncommitted WIP push ${RUN_ID}`,
+        incremental: true,
+        files: sampleFiles,
+        deleted_paths: [],
+      },
+      expectedStatus: 200,
+    });
+
+    assert.equal(pushRes.json?.files_synced, sampleFiles.length, `Unexpected files_synced: ${pushRes.text}`);
+    assert.ok((pushRes.json?.symbols_indexed ?? 0) >= 8, `Expected >=8 symbols_indexed, got ${pushRes.text}`);
+    assert.ok((pushRes.json?.graph_nodes_upserted ?? 0) >= 10, `Expected >=10 graph_nodes_upserted, got ${pushRes.text}`);
+    assert.ok((pushRes.json?.graph_edges_upserted ?? 0) >= 8, `Expected >=8 graph_edges_upserted, got ${pushRes.text}`);
+    const snap1Id = pushRes.json?.snapshot?.id;
+    assert.ok(snap1Id, "Missing snapshot.id on push");
+
+    // Cross-machine pull preview from spark-7df1 into MOAB
+    const crossPull = await httpJson(
+      `/api/workspaces/${ctx.wsMoabId}/pull?source_workspace_id=${encodeURIComponent(ctx.wsSparkId)}`,
+      { expectedStatus: 200 }
+    );
+    assert.equal(crossPull.json?.files?.length, sampleFiles.length, `Cross-workspace pull file count mismatch: ${crossPull.text}`);
+    for (const expectedFile of sampleFiles) {
+      const got = crossPull.json.files.find((f) => f.path === expectedFile.path);
+      assert.ok(got, `Missing file ${expectedFile.path} in pull response`);
+      assert.equal(got.content, expectedFile.content, `Content mismatch for ${expectedFile.path}`);
+    }
+
+    // Materialize sync from spark-7df1 -> MOAB
+    const syncRes = await httpJson(`/api/workspaces/${ctx.wsMoabId}/sync-from/${ctx.wsSparkId}`, {
+      method: "POST",
+      expectedStatus: 200,
+    });
+    assert.equal(syncRes.json?.files_synced, sampleFiles.length, `sync-from files_synced mismatch: ${syncRes.text}`);
+    assert.ok((syncRes.json?.symbols_indexed ?? 0) >= 8, "sync-from did not index code symbols on target workspace");
+
+    // Diff pull check after a second incremental push
+    const push2 = await httpJson(`/api/workspaces/${ctx.wsSparkId}/push`, {
+      method: "POST",
+      body: {
+        machine_name: "spark-7df1",
+        message: `Incremental edit ${RUN_ID}`,
+        incremental: true,
+        files: [
+          {
+            path: "src/extra_delta.ts",
+            change_kind: "added",
+            content: "export function deltaHelper(): number { return 42; }\n",
+          },
+        ],
+        deleted_paths: [],
+      },
+      expectedStatus: 200,
+    });
+    assert.ok(push2.json?.snapshot?.id, "Missing snapshot2 id");
+
+    const diffPull = await httpJson(
+      `/api/workspaces/${ctx.wsSparkId}/pull?since_snapshot_id=${encodeURIComponent(snap1Id)}`,
+      { expectedStatus: 200 }
+    );
+    assert.ok(
+      (diffPull.json?.files || []).some((f) => f.path === "src/extra_delta.ts"),
+      `Diff pull missing newly added file: ${diffPull.text}`
+    );
+    assert.equal(
+      (diffPull.json?.deleted_paths || []).length,
+      0,
+      `Diff pull since_snapshot_id falsely reported unchanged files in deleted_paths: ${JSON.stringify(diffPull.json?.deleted_paths)}`
+    );
+
+    // Regression: multiline string literals / docstrings / template literals must not emit fake imports
+    const parserProbeFiles = [
+      {
+        path: "py/mod_str_probe.py",
+        change_kind: "added",
+        content: 'doc = """\nimport fake_py_doc_mod\n"""\nfrom real_py_mod import real_sym\ndef ok_py():\n    return 1\n',
+      },
+      {
+        path: "src/tpl_str_probe.ts",
+        change_kind: "added",
+        content: 'const doc = `\nimport { FakeTpl } from "./fake_tpl";\n`;\nimport { verifyToken } from "./auth";\nexport function tplFn() { return verifyToken("a"); }\n',
+      },
+      {
+        path: "src/mod_str_probe.go",
+        change_kind: "added",
+        content: 'package main\nvar s = `\nimport "fake/go/pkg"\n`\nfunc OkGo() {}\n',
+      },
+      {
+        path: "src/lib_str_probe.rs",
+        change_kind: "added",
+        content: 'pub fn ok_rs() {\n    let _s = "x;\nuse fake_rs::bogus;";\n}\n',
+      },
+    ];
+    await httpJson(`/api/workspaces/${ctx.wsSparkId}/push`, {
+      method: "POST",
+      body: {
+        machine_name: "spark-7df1",
+        message: `Multiline string parser regression ${RUN_ID}`,
+        incremental: true,
+        files: parserProbeFiles,
+      },
+      expectedStatus: 200,
+    });
+    for (const [filePath, forbidden, expected] of [
+      ["py/mod_str_probe.py", "fake_py_doc_mod", "real_py_mod"],
+      ["src/tpl_str_probe.ts", "./fake_tpl", "./auth"],
+      ["src/mod_str_probe.go", "fake/go/pkg", null],
+      ["src/lib_str_probe.rs", "fake_rs::bogus", null],
+    ]) {
+      const fRes = await httpJson(
+        `/api/code/file?workspace_id=${encodeURIComponent(ctx.wsSparkId)}&path=${encodeURIComponent(filePath)}`,
+        { expectedStatus: 200 }
+      );
+      const imports = fRes.json?.file?.ast_summary?.imports || [];
+      assert.ok(
+        !imports.includes(forbidden),
+        `code_parser emitted string-literal import '${forbidden}' in ${filePath}: ${JSON.stringify(imports)}`
+      );
+      if (expected) {
+        assert.ok(
+          imports.includes(expected),
+          `code_parser missed real import '${expected}' in ${filePath}: ${JSON.stringify(imports)}`
+        );
+      }
+    }
+
+    return `synced ${sampleFiles.length} files, ${pushRes.json.symbols_indexed} symbols, diff pull & string-literal import regression verified`;
+  });
+
+  await runTest("CLI scripts/brain-sync.mjs pushes uncommitted git WIP and pulls to isolated temp dir without commits", async () => {
+    const syncScript = path.join(REPO_ROOT, "scripts", "brain-sync.mjs");
+    assert.ok(fs.existsSync(syncScript), `Missing CLI script ${syncScript}`);
+
+    const tmpSpark = fs.mkdtempSync(path.join(os.tmpdir(), "brain-sync-spark-"));
+    const tmpMoab = fs.mkdtempSync(path.join(os.tmpdir(), "brain-sync-moab-"));
+
+    try {
+      // Set up git repo in tmpSpark with a committed baseline file, then add uncommitted files (NO git commit!)
+      execFileSync("git", ["init", "-q"], { cwd: tmpSpark });
+      execFileSync("git", ["config", "user.email", "e2e@brain.local"], { cwd: tmpSpark });
+      execFileSync("git", ["config", "user.name", "Brain E2E"], { cwd: tmpSpark });
+      fs.writeFileSync(path.join(tmpSpark, "README.md"), "# Committed Baseline\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: tmpSpark });
+      execFileSync("git", ["commit", "-q", "-m", "baseline"], { cwd: tmpSpark });
+
+      // Uncommitted TS + Python files + file to prune
+      fs.mkdirSync(path.join(tmpSpark, "src"), { recursive: true });
+      const uncommittedTs = `// Uncommitted CLI test ${RUN_ID}\nexport function cliSyncProbe(): string {\n  return "ok-${RUN_ID}";\n}\n`;
+      const uncommittedPy = `# Uncommitted py ${RUN_ID}\ndef cli_helper_fn(x: int) -> int:\n    return x + 1\n`;
+      const toDeleteTs = `export const ephemeralFlag = true;\n`;
+
+      fs.writeFileSync(path.join(tmpSpark, "src", "cli_probe.ts"), uncommittedTs, "utf8");
+      fs.writeFileSync(path.join(tmpSpark, "src", "cli_helper.py"), uncommittedPy, "utf8");
+      fs.writeFileSync(path.join(tmpSpark, "src", "to_delete.ts"), toDeleteTs, "utf8");
+
+      const cliEnv = {
+        ...process.env,
+        BRAIN_URL,
+        ...(ctx.bearerToken ? { BRAIN_API_KEY: ctx.bearerToken } : {}),
+      };
+
+      execFileSync(
+        process.execPath,
+        [syncScript, "push", "--workspace", ctx.wsSparkId, "--path", tmpSpark, "--message", `CLI push ${RUN_ID}`],
+        { cwd: REPO_ROOT, env: cliEnv, encoding: "utf8", timeout: 20000 }
+      );
+
+      // Pull from spark-7df1 into MOAB temp dir via --sync --from-workspace
+      execFileSync(
+        process.execPath,
+        [
+          syncScript,
+          "pull",
+          "--workspace",
+          ctx.wsMoabId,
+          "--from-workspace",
+          ctx.wsSparkId,
+          "--sync",
+          "--path",
+          tmpMoab,
+        ],
+        { cwd: REPO_ROOT, env: cliEnv, encoding: "utf8", timeout: 20000 }
+      );
+
+      assert.equal(
+        fs.readFileSync(path.join(tmpMoab, "src", "cli_probe.ts"), "utf8"),
+        uncommittedTs,
+        "Pulled uncommitted TS file content mismatch"
+      );
+      assert.equal(
+        fs.readFileSync(path.join(tmpMoab, "src", "cli_helper.py"), "utf8"),
+        uncommittedPy,
+        "Pulled uncommitted Python file content mismatch"
+      );
+
+      // Capture snapshot before deletion, then delete src/to_delete.ts via push and verify pruning
+      const preDelWs = await httpJson(`/api/workspaces/${ctx.wsSparkId}`, { expectedStatus: 200 });
+      const snapBeforeDelete = preDelWs.json?.workspace?.last_snapshot_id;
+
+      await httpJson(`/api/workspaces/${ctx.wsSparkId}/push`, {
+        method: "POST",
+        body: {
+          machine_name: "spark-7df1",
+          message: "Prune deleted file",
+          incremental: true,
+          files: [],
+          deleted_paths: ["src/to_delete.ts"],
+        },
+        expectedStatus: 200,
+      });
+
+      if (snapBeforeDelete) {
+        const delDiff = await httpJson(
+          `/api/workspaces/${ctx.wsSparkId}/pull?since_snapshot_id=${encodeURIComponent(snapBeforeDelete)}`,
+          { expectedStatus: 200 }
+        );
+        assert.ok(
+          (delDiff.json?.deleted_paths || []).includes("src/to_delete.ts"),
+          `deleted_paths missing 'src/to_delete.ts' after delete: ${JSON.stringify(delDiff.json?.deleted_paths)}`
+        );
+      }
+
+      const afterDeleteSearch = await httpJson(
+        `/api/code/search?workspace_id=${encodeURIComponent(ctx.wsSparkId)}&q=ephemeralFlag`,
+        { expectedStatus: 200 }
+      );
+      assert.equal(
+        (afterDeleteSearch.json?.symbols || []).filter((s) => s.file_path === "src/to_delete.ts").length,
+        0,
+        "Deleted file symbols were not pruned from code_symbols!"
+      );
+
+      const graphAfterDel = await httpJson(
+        `/api/graph?category=code&workspace_id=${encodeURIComponent(ctx.wsSparkId)}&limit=200`,
+        { expectedStatus: 200 }
+      );
+      const nodeNamesAfterDel = (graphAfterDel.json?.nodes || []).map((n) => n.name);
+      assert.ok(
+        !nodeNamesAfterDel.includes("src/to_delete.ts") && !nodeNamesAfterDel.includes("ephemeralFlag"),
+        `Deleted file/symbol graph nodes were not pruned from GET /api/graph: ${JSON.stringify(nodeNamesAfterDel)}`
+      );
+
+      return `CLI push -> MOAB pull exact match + stale node pruning verified`;
+    } finally {
+      fs.rmSync(tmpSpark, { recursive: true, force: true });
+      fs.rmSync(tmpMoab, { recursive: true, force: true });
+    }
+  });
+
+  await runTest("AST/symbol/dependency graph & MCP code_get_file/code_get_symbol/code_graph_query work with zero disk reads", async () => {
+    assert.ok(ctx.wsSparkId, "Requires spark-7df1 workspace");
+
+    // REST code search & file endpoints
+    const searchRes = await httpJson(
+      `/api/code/search?workspace_id=${encodeURIComponent(ctx.wsSparkId)}&q=verifyToken`,
+      { expectedStatus: 200 }
+    );
+    assert.ok(
+      (searchRes.json?.symbols || []).some((s) => s.symbol_name === "verifyToken" && s.file_path === "src/auth.ts"),
+      `GET /api/code/search missing verifyToken symbol: ${searchRes.text}`
+    );
+
+    const fileRes = await httpJson(
+      `/api/code/file?workspace_id=${encodeURIComponent(ctx.wsSparkId)}&path=${encodeURIComponent("src/auth.ts")}`,
+      { expectedStatus: 200 }
+    );
+    assert.ok(fileRes.json?.content?.includes("export function verifyToken"), "GET /api/code/file content mismatch");
+    assert.ok((fileRes.json?.symbols || []).length >= 3, "GET /api/code/file missing parsed symbols");
+
+    // Graph endpoint category filtering
+    const codeGraph = await httpJson(
+      `/api/graph?category=code&workspace_id=${encodeURIComponent(ctx.wsSparkId)}&limit=100`,
+      { expectedStatus: 200 }
+    );
+    const codeTypes = new Set((codeGraph.json?.nodes || []).map((n) => n.node_type));
+    assert.ok(codeTypes.has("code_file") && codeTypes.has("code_symbol"), `Expected code_file + code_symbol in code graph, got ${[...codeTypes].join(",")}`);
+    assert.ok((codeGraph.json?.edges || []).length >= 4, "Expected code dependency/defines edges in code graph");
+
+    // MCP code & workspace tools
+    const wsList = await mcpToolCall("workspace_list", { project_id: ctx.projectId });
+    assert.ok(JSON.stringify(wsList.parsed).includes("spark-7df1"), "workspace_list missing spark-7df1");
+
+    const wsStatus = await mcpToolCall("workspace_sync_status", { workspace_id: ctx.wsSparkId });
+    assert.ok(JSON.stringify(wsStatus.parsed).includes("src/auth.ts") || wsStatus.parsed?.snapshot_count >= 1 || wsStatus.parsed?.file_count >= 5, `workspace_sync_status unexpected: ${wsStatus.rawText}`);
+
+    const mcpFile = await mcpToolCall("code_get_file", {
+      workspace_id: ctx.wsSparkId,
+      file_path: "crates/core/lib.rs",
+    });
+    const mcpFileBlob = `${mcpFile.rawText}\n${JSON.stringify(mcpFile.parsed)}`;
+    assert.ok(mcpFileBlob.includes("pub struct GraphIndex"), "code_get_file missing Rust GraphIndex source");
+
+    const mcpSym = await mcpToolCall("code_get_symbol", {
+      workspace_id: ctx.wsSparkId,
+      symbol_name: "verifyToken",
+    });
+    const mcpSymBlob = `${mcpSym.rawText}\n${JSON.stringify(mcpSym.parsed)}`;
+    assert.ok(mcpSymBlob.includes("verifyToken") && mcpSymBlob.includes("src/auth.ts"), "code_get_symbol missing verifyToken details");
+
+    const mcpGraph = await mcpToolCall("code_graph_query", {
+      workspace_id: ctx.wsSparkId,
+      query: "GraphIndex",
+      hops: 2,
+    });
+    const mcpGraphBlob = `${mcpGraph.rawText}\n${JSON.stringify(mcpGraph.parsed)}`;
+    assert.ok(mcpGraphBlob.includes("GraphIndex"), "code_graph_query missing GraphIndex node/symbol");
+
+    return `REST + all 5 code/workspace MCP tools verified without local disk access`;
+  });
+}
+
+// ============================================================================
+// Group 12: R2 — Browser / Playwright Knowledge Graph Drill-Down & Force Controls
+// ============================================================================
+async function suiteR2BrowserGraphControls() {
+  log("\n=== 12. R2: Browser Knowledge Graph Drill-Down & Force Controls ===");
+  if (SKIP_BROWSER) {
+    skipTest("Playwright Knowledge Graph drill-down & force controls", "SKIP_BROWSER=1");
+    return;
+  }
+
+  const playwrightEntry =
+    "/home/shlbnd/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs";
+
+  let playwrightMod = null;
+  try {
+    if (fs.existsSync(playwrightEntry)) {
+      playwrightMod = await import(pathToFileURL(playwrightEntry).href);
+    } else {
+      playwrightMod = await import("playwright");
+    }
+  } catch (err) {
+    skipTest("Playwright Knowledge Graph drill-down & force controls", `Playwright unavailable: ${err.message}`);
+    return;
+  }
+
+  const chromium = playwrightMod.chromium || playwrightMod.default?.chromium;
+  assert.ok(chromium, "Playwright module missing chromium export");
+
+  await runTest("Chromium Knowledge Graph inspector, Focus Subgraph, Expand Neighbors, Force Sliders & R1/R4 views", async () => {
+    let browser;
+    try {
+      browser = await chromium.launch({ headless: true });
+    } catch {
+      const fallbackBin = fs.existsSync("/usr/bin/google-chrome")
+        ? "/usr/bin/google-chrome"
+        : "/snap/bin/chromium";
+      browser = await chromium.launch({ headless: true, executablePath: fallbackBin });
+    }
+
+    const consoleErrors = [];
+    const pageErrors = [];
+
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      if (ctx.bearerToken) {
+        await context.addInitScript((tok) => {
+          localStorage.setItem("brain_auth_token", tok);
+        }, ctx.bearerToken);
+      }
+
+      const page = await context.newPage();
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") {
+          consoleErrors.push(msg.text());
+        }
+      });
+
+      await page.goto(BRAIN_URL, { waitUntil: "networkidle", timeout: 30000 });
+
+      const canvas = page.locator("canvas[data-node-count]");
+      await canvas.waitFor({ state: "visible", timeout: 15000 });
+
+      await page.waitForFunction(
+        () => {
+          const el = document.querySelector("canvas[data-node-count]");
+          return el && Number(el.getAttribute("data-node-count") || "0") > 0;
+        },
+        null,
+        { timeout: 15000 }
+      );
+
+      // Allow initial layout + fitToScreen() to settle
+      await page.waitForTimeout(750);
+
+      // Probe canvas points in a concentric spiral/grid to hit a rendered graph node
+      const box = await canvas.boundingBox();
+      assert.ok(box && box.width > 100 && box.height > 100, "Graph canvas boundingBox invalid");
+
+      const inspector = page.locator('[data-testid="graph-node-inspector"]');
+      let inspectorOpened = await inspector.isVisible();
+
+      if (!inspectorOpened) {
+        const cx = box.x + box.width / 2;
+        const cy = box.y + box.height / 2;
+        const offsets = [[0, 0]];
+        for (let r = 24; r <= Math.min(box.width, box.height) * 0.38; r += 26) {
+          for (let a = 0; a < 12; a++) {
+            const rad = (a / 12) * Math.PI * 2;
+            offsets.push([Math.round(Math.cos(rad) * r), Math.round(Math.sin(rad) * r)]);
+          }
+        }
+        for (const [dx, dy] of offsets) {
+          await page.mouse.click(cx + dx, cy + dy);
+          await page.waitForTimeout(100);
+          if (await inspector.isVisible()) {
+            inspectorOpened = true;
+            break;
+          }
+        }
+      }
+      assert.ok(inspectorOpened, "Failed to open graph-node-inspector by clicking a node on the canvas");
+
+      // Expand Neighbors + Focus Subgraph drill-down
+      const expandBtn = page.locator('[data-testid="drill-expand-neighbors"]');
+      if (await expandBtn.isVisible()) {
+        await expandBtn.click();
+        await page.waitForTimeout(350);
+      }
+
+      const focusBtn = page.locator('[data-testid="drill-focus-subgraph"]');
+      await focusBtn.waitFor({ state: "visible", timeout: 5000 });
+      await focusBtn.click();
+      await page.waitForTimeout(500);
+
+      const focusedCount = Number((await canvas.getAttribute("data-node-count")) || "0");
+      assert.ok(focusedCount >= 1, `Focus Subgraph resulted in 0 nodes`);
+
+      // Return to full graph if Back to Full Graph button is present so Force Sliders act on multi-node graph
+      const backFullBtn = page.locator('button:has-text("Back to Full Graph"), button:has-text("Full Graph")').first();
+      if (await backFullBtn.isVisible().catch(() => false)) {
+        await backFullBtn.click();
+        await page.waitForTimeout(450);
+      }
+
+      // Open Forces panel & verify telemetry + layout spread changes
+      const forcesToggle = page.locator('[data-testid="toggle-force-controls"]');
+      await forcesToggle.click();
+      const forcesPanel = page.locator('[data-testid="force-controls-panel"]');
+      await forcesPanel.waitFor({ state: "visible", timeout: 5000 });
+
+      const activeForceNodeCount = Number((await canvas.getAttribute("data-node-count")) || "0");
+      const chargeBefore = await canvas.getAttribute("data-force-charge");
+      const spreadBefore = Number((await canvas.getAttribute("data-layout-spread")) || "0");
+
+      const setRangeSlider = async (testId, valueStr) => {
+        const slider = page.locator(`[data-testid="${testId}"]`);
+        await slider.waitFor({ state: "visible", timeout: 5000 });
+        await slider.fill(valueStr);
+      };
+
+      await setRangeSlider("force-slider-charge", "-720");
+      await setRangeSlider("force-slider-link-distance", "230");
+      await setRangeSlider("force-slider-collide", "30");
+
+      // Allow d3-force ticks to advance and update canvas telemetry
+      await page.waitForTimeout(650);
+
+      const chargeAfter = await canvas.getAttribute("data-force-charge");
+      const linkDistAfter = await canvas.getAttribute("data-force-link-distance");
+      const collideAfter = await canvas.getAttribute("data-force-collide");
+      const alphaAfter = Number((await canvas.getAttribute("data-sim-alpha")) || "0");
+      const spreadAfter = Number((await canvas.getAttribute("data-layout-spread")) || "0");
+
+      assert.equal(chargeAfter, "-720", `Expected data-force-charge=-720, got ${chargeAfter}`);
+      assert.notEqual(chargeAfter, chargeBefore, "Charge force control did not change from initial value");
+      assert.equal(linkDistAfter, "230", `Expected data-force-link-distance=230, got ${linkDistAfter}`);
+      assert.equal(collideAfter, "30", `Expected data-force-collide=30, got ${collideAfter}`);
+      assert.ok(alphaAfter > 0.005, `Expected active simulation alpha > 0.005 after slider change, got ${alphaAfter}`);
+      if (activeForceNodeCount > 1) {
+        assert.notEqual(
+          spreadAfter.toFixed(2),
+          spreadBefore.toFixed(2),
+          `Expected measurable layout spread change (${spreadBefore} -> ${spreadAfter})`
+        );
+      }
+
+      // Navigate to Projects & Connectors views without errors
+      const projectsNav = page.locator('button:has-text("Projects"), a:has-text("Projects")').first();
+      await projectsNav.waitFor({ state: "visible", timeout: 5000 });
+      await projectsNav.click();
+      await page.waitForTimeout(400);
+      const projectsText = await page.locator("body").innerText();
+      assert.ok(projectsText.toLowerCase().includes("workspace") || projectsText.toLowerCase().includes("project"), "Projects view did not render");
+
+      const connectorsNav = page.locator('button:has-text("Connectors"), a:has-text("Connectors")').first();
+      await connectorsNav.waitFor({ state: "visible", timeout: 5000 });
+      await connectorsNav.click();
+      await page.waitForTimeout(400);
+      const connectorsText = await page.locator("body").innerText();
+      assert.ok(connectorsText.toLowerCase().includes("connector") || connectorsText.toLowerCase().includes("ingest"), "Connectors view did not render");
+
+      assert.deepEqual(pageErrors, [], `Uncaught browser page errors: ${pageErrors.join(" | ")}`);
+      assert.deepEqual(consoleErrors, [], `Browser console errors: ${consoleErrors.join(" | ")}`);
+
+      return `focused=${focusedCount} nodes, spread ${spreadBefore.toFixed(1)}->${spreadAfter.toFixed(1)}, forces + Projects/Connectors views OK`;
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+// ============================================================================
+// Group 13: R3 — Workspace-Scoped Remote Agents, DAG Workflows & Scheduler
+// ============================================================================
+async function suiteR3AgentsWorkflowsScheduler() {
+  log("\n=== 13. R3: Remote Agents, Task-Graph Workflows & Scheduler ===");
+
+  async function pollRunDone(runId, timeoutMs = 20000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const detail = await httpJson(`/api/runs/${runId}`, { expectedStatus: 200 });
+      const st = detail.json?.run?.status;
+      if (st === "completed" || st === "failed" || st === "cancelled") {
+        return detail.json;
+      }
+      await sleep(300);
+    }
+    throw new Error(`Timed out waiting for task_run ${runId} to finish`);
+  }
+
+  await runTest("Workspace-scoped brain_graph_agent executes using graph context (graph_hits > 0, disk_reads === 0)", async () => {
+    assert.ok(ctx.wsSparkId, "Requires spark-7df1 workspace from R1");
+    const runRes = await httpJson("/api/agents/run", {
+      method: "POST",
+      body: {
+        title: `Graph-First Review ${RUN_ID}`,
+        project_id: ctx.projectId,
+        workspace_id: ctx.wsSparkId,
+        agent_type: "brain_graph_agent",
+        prompt: "Inspect AuthPrincipal, verifyToken, and GraphIndex from the workspace code graph.",
+        file_paths: ["src/auth.ts", "crates/core/lib.rs"],
+        allow_disk_fallback: false,
+      },
+      expectedStatus: [200, 201],
+    });
+    const runId = runRes.json?.id || runRes.json?.run?.id;
+    assert.ok(runId, `POST /api/agents/run missing id: ${runRes.text}`);
+
+    const detail = await pollRunDone(runId);
+    assert.equal(detail.run.status, "completed", `Agent run failed: ${JSON.stringify(detail.run)}`);
+    assert.ok(detail.run.graph_hits > 0, `Expected graph_hits > 0, got ${detail.run.graph_hits}`);
+    assert.equal(detail.run.disk_reads, 0, `Expected disk_reads === 0, got ${detail.run.disk_reads}`);
+    assert.ok((detail.run.result_summary || "").length > 0, "Agent run missing result_summary");
+    return `run=${runId.slice(0, 8)}, graph_hits=${detail.run.graph_hits}, disk_reads=${detail.run.disk_reads}`;
+  });
+
+  await runTest("Multi-step DAG workflow rejects cycles, runs parallel branches & propagates upstream outputs", async () => {
+    assert.ok(ctx.wsSparkId, "Requires spark-7df1 workspace from R1");
+
+    // Cycle detection check
+    await httpJson("/api/workflows", {
+      method: "POST",
+      body: {
+        name: `Cyclic Invalid Workflow ${RUN_ID}`,
+        project_id: ctx.projectId,
+        workspace_id: ctx.wsSparkId,
+        graph_spec: {
+          nodes: [
+            { key: "a", title: "A", node_type: "graph_query", depends_on: ["b"], config: {} },
+            { key: "b", title: "B", node_type: "graph_query", depends_on: ["a"], config: {} },
+          ],
+          edges: [
+            { from: "a", to: "b" },
+            { from: "b", to: "a" },
+          ],
+        },
+      },
+      expectedStatus: 400,
+    });
+
+    const wfRes = await httpJson("/api/workflows", {
+      method: "POST",
+      body: {
+        name: `Parallel Graph Audit DAG ${RUN_ID}`,
+        description: "Parallel graph_query branches -> agent_task -> store_memory",
+        project_id: ctx.projectId,
+        workspace_id: ctx.wsSparkId,
+        graph_spec: {
+          nodes: [
+            {
+              key: "query_ts",
+              title: "Query TS Symbols",
+              node_type: "graph_query",
+              depends_on: [],
+              config: { query: "verifyToken", hops: 2 },
+            },
+            {
+              key: "query_rust",
+              title: "Query Rust Symbols",
+              node_type: "graph_query",
+              depends_on: [],
+              config: { query: "GraphIndex", hops: 2 },
+            },
+            {
+              key: "agent_synth",
+              title: "Synthesize Graph Audit",
+              node_type: "agent_task",
+              depends_on: ["query_ts", "query_rust"],
+              config: {
+                agent_type: "brain_graph_agent",
+                prompt: "Synthesize cross-language findings from query_ts and query_rust",
+                file_paths: ["src/auth.ts", "crates/core/lib.rs"],
+                allow_disk_fallback: false,
+              },
+            },
+            {
+              key: "persist_audit",
+              title: "Persist Audit Memory",
+              node_type: "store_memory",
+              depends_on: ["agent_synth"],
+              config: { topic: `workflow-audit-${RUN_ID}` },
+            },
+          ],
+          edges: [
+            { from: "query_ts", to: "agent_synth" },
+            { from: "query_rust", to: "agent_synth" },
+            { from: "agent_synth", to: "persist_audit" },
+          ],
+        },
+      },
+      expectedStatus: [200, 201],
+    });
+    const wf = wfRes.json?.workflow || wfRes.json;
+    assert.ok(wf?.id, `POST /api/workflows missing id: ${wfRes.text}`);
+    ctx.workflowId = wf.id;
+
+    const runRes = await httpJson(`/api/workflows/${ctx.workflowId}/run`, {
+      method: "POST",
+      body: {
+        prompt: `Run full DAG audit ${RUN_ID}`,
+        project_id: ctx.projectId,
+        workspace_id: ctx.wsSparkId,
+      },
+      expectedStatus: [200, 201],
+    });
+    const runId = runRes.json?.id || runRes.json?.run?.id;
+    assert.ok(runId, `POST /api/workflows/:id/run missing id: ${runRes.text}`);
+
+    const detail = await pollRunDone(runId);
+    assert.equal(detail.run.status, "completed", `Workflow run failed: ${JSON.stringify(detail.run)}`);
+    assert.equal(detail.nodes.length, 4, `Expected 4 task_run_nodes, got ${detail.nodes.length}`);
+    for (const node of detail.nodes) {
+      assert.equal(node.status, "completed", `Node ${node.node_key} status=${node.status} error=${node.error}`);
+    }
+    const agentNode = detail.nodes.find((n) => n.node_key === "agent_synth");
+    assert.ok(agentNode && agentNode.graph_hits > 0 && agentNode.disk_reads === 0, `agent_synth metrics invalid: ${JSON.stringify(agentNode)}`);
+
+    const runsList = await httpJson(`/api/runs?workspace_id=${encodeURIComponent(ctx.wsSparkId)}`, { expectedStatus: 200 });
+    assert.ok((runsList.json?.runs || []).some((r) => r.id === runId), "GET /api/runs missing workflow run");
+
+    // Verify run cancellation endpoint on a fresh workflow run
+    const cancelTarget = await httpJson(`/api/workflows/${ctx.workflowId}/run`, {
+      method: "POST",
+      body: { prompt: `Cancel probe ${RUN_ID}`, project_id: ctx.projectId, workspace_id: ctx.wsSparkId },
+      expectedStatus: [200, 201],
+    });
+    const cancelRunId = cancelTarget.json?.id || cancelTarget.json?.run?.id;
+    assert.ok(cancelRunId, "Missing cancelTarget run id");
+    await httpJson(`/api/runs/${cancelRunId}/cancel`, { method: "POST", expectedStatus: 200 });
+    const afterCancel = await pollRunDone(cancelRunId);
+    assert.ok(
+      ["cancelled", "completed", "failed"].includes(afterCancel.run.status),
+      `Unexpected status after cancel: ${afterCancel.run.status}`
+    );
+
+    // Regression: transitive DAG skip propagation (A -> B -> C where A fails -> both B and C must be 'skipped')
+    const failWfRes = await httpJson("/api/workflows", {
+      method: "POST",
+      body: {
+        name: `Transitive Skip Propagation DAG ${RUN_ID}`,
+        project_id: ctx.projectId,
+        workspace_id: ctx.wsSparkId,
+        graph_spec: {
+          nodes: [
+            {
+              key: "step_a",
+              title: "Failing Root Step",
+              node_type: "shell_cmd",
+              depends_on: [],
+              config: { command: "exit 1" },
+            },
+            {
+              key: "step_b",
+              title: "Direct Dependent",
+              node_type: "graph_query",
+              depends_on: ["step_a"],
+              config: { query: "verifyToken" },
+            },
+            {
+              key: "step_c",
+              title: "Transitive Dependent",
+              node_type: "store_memory",
+              depends_on: ["step_b"],
+              config: { topic: `skip-probe-${RUN_ID}` },
+            },
+          ],
+          edges: [
+            { from: "step_a", to: "step_b" },
+            { from: "step_b", to: "step_c" },
+          ],
+        },
+      },
+      expectedStatus: [200, 201],
+    });
+    const failWf = failWfRes.json?.workflow || failWfRes.json;
+    assert.ok(failWf?.id, `Failed creating skip-propagation workflow: ${failWfRes.text}`);
+    const failRunRes = await httpJson(`/api/workflows/${failWf.id}/run`, {
+      method: "POST",
+      body: { project_id: ctx.projectId, workspace_id: ctx.wsSparkId },
+      expectedStatus: [200, 201],
+    });
+    const failRunId = failRunRes.json?.id || failRunRes.json?.run?.id;
+    assert.ok(failRunId, "Missing failRunId");
+    const failDetail = await pollRunDone(failRunId);
+    assert.equal(failDetail.run.status, "failed", `Expected overall run status=failed, got ${failDetail.run.status}`);
+    const statusByKey = Object.fromEntries((failDetail.nodes || []).map((n) => [n.node_key, n.status]));
+    assert.equal(statusByKey.step_a, "failed", `Expected step_a=failed: ${JSON.stringify(statusByKey)}`);
+    assert.equal(statusByKey.step_b, "skipped", `Expected step_b=skipped: ${JSON.stringify(statusByKey)}`);
+    assert.equal(statusByKey.step_c, "skipped", `Expected transitive step_c=skipped (not pending): ${JSON.stringify(statusByKey)}`);
+
+    return `4/4 DAG nodes completed, cancel OK, transitive skip A->B->C verified`;
+  });
+
+  await runTest("Scheduled task manual trigger + automatic interval scheduler execution (+ cleanup)", async () => {
+    assert.ok(ctx.workflowId && ctx.wsSparkId, "Requires workflow and workspace");
+
+    const schedRes = await httpJson("/api/schedules", {
+      method: "POST",
+      body: {
+        name: `E2E Interval Schedule ${RUN_ID}`,
+        description: "Automated task-graph trigger verification",
+        project_id: ctx.projectId,
+        workspace_id: ctx.wsSparkId,
+        workflow_id: ctx.workflowId,
+        schedule_kind: "interval",
+        interval_seconds: 5,
+        task_template: {
+          agent_type: "brain_graph_agent",
+          title: `Scheduled Graph Check ${RUN_ID}`,
+          prompt: "Verify scheduled graph check",
+        },
+        enabled: true,
+      },
+      expectedStatus: [200, 201],
+    });
+    const sched = schedRes.json?.schedule || schedRes.json;
+    assert.ok(sched?.id, `POST /api/schedules missing id: ${schedRes.text}`);
+    assert.ok(sched.next_run_at, `Expected next_run_at to be populated on create: ${schedRes.text}`);
+    ctx.scheduleId = sched.id;
+
+    try {
+      // 1. Manual trigger
+      const trigRes = await httpJson(`/api/schedules/${ctx.scheduleId}/trigger`, {
+        method: "POST",
+        expectedStatus: [200, 201],
+      });
+      const trigRunId = trigRes.json?.run?.id;
+      assert.ok(trigRunId, `Trigger response missing run.id: ${trigRes.text}`);
+      assert.ok((trigRes.json?.schedule?.run_count ?? 0) >= 1, "Schedule run_count did not increment on trigger");
+      await pollRunDone(trigRunId);
+
+      // 2. Wait up to 20s for automatic background scheduler loop (10s poll + 5s interval)
+      const deadline = Date.now() + 20000;
+      let autoFired = false;
+      let latestSched = null;
+      while (Date.now() < deadline) {
+        const listRes = await httpJson("/api/schedules", { expectedStatus: 200 });
+        const schedules = Array.isArray(listRes.json) ? listRes.json : listRes.json?.schedules || [];
+        latestSched = schedules.find((s) => s.id === ctx.scheduleId);
+        if (latestSched && latestSched.run_count >= 2 && latestSched.last_run_id !== trigRunId) {
+          autoFired = true;
+          break;
+        }
+        await sleep(1000);
+      }
+      assert.ok(
+        autoFired,
+        `Scheduler did not automatically fire within 20s. Latest schedule: ${JSON.stringify(latestSched)}`
+      );
+
+      // Verify auto-fired run completes
+      const autoDetail = await pollRunDone(latestSched.last_run_id);
+      assert.equal(autoDetail.run.status, "completed", `Auto-scheduled run failed: ${JSON.stringify(autoDetail.run)}`);
+
+      return `manual trigger + auto-scheduler fired (run_count=${latestSched.run_count})`;
+    } finally {
+      // Disable & delete test schedule so it does not keep firing every 5s
+      await httpJson(`/api/schedules/${ctx.scheduleId}`, {
+        method: "DELETE",
+        expectedStatus: [200, 204],
+      }).catch(() => {});
+    }
+  });
+}
+
+// ============================================================================
+// Group 14: R4 — Connectors, Secret Redaction, Typed Ingestion & Live MCP Sync
+// ============================================================================
+async function suiteR4ConnectorsAndIngestion() {
+  log("\n=== 14. R4: Email, Plaud & MCP Connectors, Secret Redaction & Typed Ingestion ===");
+
+  function resolveMockHostForBrain() {
+    if (process.env.MOCK_HOST_IP) return process.env.MOCK_HOST_IP;
+    if (!SKIP_DOCKER_PSQL) {
+      try {
+        const cid = execFileSync("docker", ["compose", "ps", "-q", "brain"], {
+          cwd: REPO_ROOT,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (cid) {
+          const gw = execFileSync(
+            "docker",
+            ["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}", cid],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+          ).trim();
+          if (gw) return gw;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    return "127.0.0.1";
+  }
+
+  await runTest("Connectors CRUD redacts secrets on POST/GET/PATCH (IMAP, Gmail, MBOX, Plaud, MCP)", async () => {
+    const rawImapSecret = `imap-super-secret-${RUN_ID}`;
+    const rawGmailRefresh = `gmail-refresh-secret-${RUN_ID}`;
+    const rawPlaudKey = `plaud-api-secret-${RUN_ID}`;
+    const rawMcpToken = `mcp-bearer-secret-${RUN_ID}`;
+
+    const defs = [
+      {
+        name: `E2E IMAP ${RUN_ID}`,
+        connector_type: "email_imap",
+        topic_slug: `email-e2e-${RUN_ID}`,
+        enabled: false,
+        config: { host: "imap.example.com", port: 993, tls: true, username: "alice@example.com", password: rawImapSecret },
+      },
+      {
+        name: `E2E Gmail ${RUN_ID}`,
+        connector_type: "email_gmail",
+        topic_slug: `email-e2e-${RUN_ID}`,
+        enabled: false,
+        config: { client_id: "cid-123", client_secret: `csec-${RUN_ID}`, refresh_token: rawGmailRefresh },
+      },
+      {
+        name: `E2E MBOX ${RUN_ID}`,
+        connector_type: "email_mbox",
+        topic_slug: `email-e2e-${RUN_ID}`,
+        enabled: false,
+        config: { label: "archive-mbox" },
+      },
+      {
+        name: `E2E Plaud ${RUN_ID}`,
+        connector_type: "plaud",
+        topic_slug: `plaud-e2e-${RUN_ID}`,
+        enabled: false,
+        config: { api_url: "https://api.plaud.example/v1/recordings", api_key: rawPlaudKey },
+      },
+      {
+        name: `E2E MCP ${RUN_ID}`,
+        connector_type: "mcp_source",
+        topic_slug: `mcp-e2e-${RUN_ID}`,
+        enabled: false,
+        config: { mcp_url: "http://127.0.0.1:9999/mcp", bearer_token: rawMcpToken },
+      },
+    ];
+
+    for (const def of defs) {
+      const res = await httpJson("/api/connectors", {
+        method: "POST",
+        body: def,
+        expectedStatus: [200, 201],
+      });
+      const conn = res.json?.connector || res.json;
+      assert.ok(conn?.id, `POST /api/connectors failed: ${res.text}`);
+      ctx.connectorIds.push(conn.id);
+      for (const secret of [rawImapSecret, rawGmailRefresh, rawPlaudKey, rawMcpToken, `csec-${RUN_ID}`]) {
+        assert.ok(!res.text.includes(secret), `Secret leaked in POST /api/connectors response!`);
+      }
+    }
+
+    const listRes = await httpJson("/api/connectors", { expectedStatus: 200 });
+    for (const secret of [rawImapSecret, rawGmailRefresh, rawPlaudKey, rawMcpToken, `csec-${RUN_ID}`]) {
+      assert.ok(!listRes.text.includes(secret), `Secret leaked in GET /api/connectors response!`);
+    }
+    const listArr = Array.isArray(listRes.json) ? listRes.json : listRes.json?.connectors || [];
+    const imapConn = listArr.find((c) => c.id === ctx.connectorIds[0]);
+    assert.equal(imapConn?.config?.password, "***", `Expected redacted password='***', got ${JSON.stringify(imapConn?.config)}`);
+
+    // PATCH preserving masked password
+    const patchRes = await httpJson(`/api/connectors/${ctx.connectorIds[0]}`, {
+      method: "PATCH",
+      body: {
+        name: `E2E IMAP Updated ${RUN_ID}`,
+        config: { host: "imap2.example.com", port: 993, password: "***" },
+      },
+      expectedStatus: 200,
+    });
+    assert.ok(!patchRes.text.includes(rawImapSecret), "Secret leaked in PATCH /api/connectors response!");
+    const patchedConn = patchRes.json?.connector || patchRes.json;
+    assert.equal(patchedConn?.config?.password, "***", "Masked secret did not remain redacted after PATCH");
+
+    return `5 connector types created, secrets redacted across POST/GET/PATCH`;
+  });
+
+  await runTest("Ingest MBOX, EML, Plaud & MCP fixtures + verify deduplication on re-ingest", async () => {
+    const mboxRaw = fs.readFileSync(path.join(__dirname, "fixtures", "sample-emails.mbox"), "utf8");
+    const emlRaw = fs.readFileSync(path.join(__dirname, "fixtures", "sample-email.eml"), "utf8");
+    const plaudJson = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "sample-plaud.json"), "utf8"));
+    const mcpJson = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "sample-mcp-items.json"), "utf8"));
+
+    // Make external_ids unique per RUN_ID only if needed? No — fixtures test real deduplication across re-ingest!
+    const mboxTopic = `email-mbox-${RUN_ID}`;
+    const mboxRes1 = await httpJson("/api/ingest/email", {
+      method: "POST",
+      body: { format: "mbox", content: mboxRaw, topic: mboxTopic },
+      expectedStatus: [200, 201],
+    });
+    assert.equal(mboxRes1.json?.items_processed, 3, `Expected 3 MBOX emails processed: ${mboxRes1.text}`);
+    assert.ok(
+      mboxRes1.json.memories_created + mboxRes1.json.memories_skipped === 3,
+      `Unexpected MBOX counts: ${mboxRes1.text}`
+    );
+
+    // Re-ingest exact same MBOX -> 0 created, 3 skipped!
+    const mboxRes2 = await httpJson("/api/ingest/email", {
+      method: "POST",
+      body: { format: "mbox", content: mboxRaw, topic: mboxTopic },
+      expectedStatus: [200, 201],
+    });
+    assert.equal(mboxRes2.json?.memories_created, 0, `Duplicate MBOX re-ingest created memories: ${mboxRes2.text}`);
+    assert.equal(mboxRes2.json?.memories_skipped, 3, `Duplicate MBOX re-ingest expected 3 skipped: ${mboxRes2.text}`);
+
+    // Single EML
+    const emlRes1 = await httpJson("/api/ingest/email", {
+      method: "POST",
+      body: { format: "eml", content: emlRaw, topic: `email-eml-${RUN_ID}` },
+      expectedStatus: [200, 201],
+    });
+    assert.equal(emlRes1.json?.items_processed, 1, `Expected 1 EML processed: ${emlRes1.text}`);
+
+    // Plaud fixture + duplicate check
+    const plaudRes1 = await httpJson("/api/ingest/plaud", {
+      method: "POST",
+      body: { recording: plaudJson, topic: `plaud-${RUN_ID}` },
+      expectedStatus: [200, 201],
+    });
+    assert.equal(plaudRes1.json?.items_processed, 1, `Expected 1 Plaud recording processed: ${plaudRes1.text}`);
+
+    const plaudRes2 = await httpJson("/api/ingest/plaud", {
+      method: "POST",
+      body: { recording: plaudJson, topic: `plaud-${RUN_ID}` },
+      expectedStatus: [200, 201],
+    });
+    assert.equal(plaudRes2.json?.memories_created, 0, `Duplicate Plaud re-ingest created memory: ${plaudRes2.text}`);
+    assert.equal(plaudRes2.json?.memories_skipped, 1, `Duplicate Plaud re-ingest expected 1 skipped: ${plaudRes2.text}`);
+
+    // MCP items fixture + duplicate check
+    const mcpRes1 = await httpJson("/api/ingest/mcp", {
+      method: "POST",
+      body: { source_name: mcpJson.source_name, items: mcpJson.items, topic: `mcp-${RUN_ID}` },
+      expectedStatus: [200, 201],
+    });
+    assert.equal(mcpRes1.json?.items_processed, 2, `Expected 2 MCP items processed: ${mcpRes1.text}`);
+
+    const mcpRes2 = await httpJson("/api/ingest/mcp", {
+      method: "POST",
+      body: { source_name: mcpJson.source_name, items: mcpJson.items, topic: `mcp-${RUN_ID}` },
+      expectedStatus: [200, 201],
+    });
+    assert.equal(mcpRes2.json?.memories_created, 0, `Duplicate MCP re-ingest created memory: ${mcpRes2.text}`);
+    assert.equal(mcpRes2.json?.memories_skipped, 2, `Duplicate MCP re-ingest expected 2 skipped: ${mcpRes2.text}`);
+
+    // Regression: 8 concurrent duplicate Plaud requests with the same recording_id must return 0 HTTP 500s and store 1 row
+    const burstRecId = `plaud-burst-${RUN_ID}`;
+    const burstPayload = {
+      ...plaudJson,
+      recording_id: burstRecId,
+      title: `Concurrent Burst Recording ${RUN_ID}`,
+      summary: `Concurrent deduplication probe ${burstRecId}`,
+    };
+    const burstResponses = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        httpJson("/api/ingest/plaud", {
+          method: "POST",
+          body: { recording: burstPayload, topic: `plaud-burst-${RUN_ID}` },
+          expectedStatus: [200, 201],
+        })
+      )
+    );
+    const totalCreated = burstResponses.reduce((acc, r) => acc + (r.json?.memories_created ?? 0), 0);
+    const totalSkipped = burstResponses.reduce((acc, r) => acc + (r.json?.memories_skipped ?? 0), 0);
+    assert.equal(totalCreated, 1, `Concurrent Plaud burst created=${totalCreated} (expected 1)`);
+    assert.equal(totalSkipped, 7, `Concurrent Plaud burst skipped=${totalSkipped} (expected 7)`);
+    if (!SKIP_DOCKER_PSQL) {
+      const dbCount = Number.parseInt(
+        runDockerPsql(`SELECT count(*) FROM memories WHERE memory_type = 'plaud' AND external_id = '${burstRecId}';`),
+        10
+      );
+      assert.equal(dbCount, 1, `Concurrent Plaud burst DB row count=${dbCount} (expected 1)`);
+    }
+
+    return `MBOX(3), EML(1), Plaud(1), MCP(2) + 8x concurrent Plaud dedup burst verified`;
+  });
+
+  await runTest("Live local mock HTTP MCP server sync via /api/ingest/mcp (fetch_live) & /api/connectors/:id/sync", async () => {
+    const liveItemId = `mock-live-mcp-${RUN_ID}`;
+    const expectedBearer = `mock-mcp-token-${RUN_ID}`;
+
+    const server = http.createServer((req, res) => {
+      if (req.url !== "/mcp" || req.method !== "POST") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (req.headers["authorization"] !== `Bearer ${expectedBearer}`) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      let rawBody = "";
+      req.on("data", (chunk) => {
+        rawBody += chunk.toString("utf8");
+      });
+      req.on("end", () => {
+        const rpc = JSON.parse(rawBody || "{}");
+        res.setHeader("Content-Type", "application/json");
+        res.setHeader("Mcp-Session-Id", `mock-sess-${RUN_ID}`);
+        if (rpc.method === "initialize") {
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: { resources: {}, tools: {} },
+                serverInfo: { name: "mock-external-mcp", version: "1.0.0" },
+              },
+            })
+          );
+          return;
+        }
+        if (rpc.method === "notifications/initialized") {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (rpc.method === "resources/list") {
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                resources: [
+                  {
+                    uri: `mcp://mock-external/${liveItemId}`,
+                    name: `Live MCP Note ${RUN_ID}`,
+                    mimeType: "text/plain",
+                  },
+                ],
+              },
+            })
+          );
+          return;
+        }
+        if (rpc.method === "resources/read") {
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                contents: [
+                  {
+                    uri: rpc.params?.uri || `mcp://mock-external/${liveItemId}`,
+                    mimeType: "text/plain",
+                    text: `Live Streamable HTTP MCP resource payload ${RUN_ID} confirming end-to-end connector sync.`,
+                  },
+                ],
+              },
+            })
+          );
+          return;
+        }
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {} }));
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, "0.0.0.0", resolve));
+    const addr = server.address();
+    const hostIp = resolveMockHostForBrain();
+    const mockUrl = `http://${hostIp}:${addr.port}/mcp`;
+
+    let liveConnId = null;
+    try {
+      const liveIngest = await httpJson("/api/ingest/mcp", {
+        method: "POST",
+        body: {
+          source_name: `mock-live-${RUN_ID}`,
+          mcp_url: mockUrl,
+          bearer_token: expectedBearer,
+          fetch_live: true,
+          topic: `mcp-live-${RUN_ID}`,
+        },
+        expectedStatus: [200, 201],
+      });
+      assert.ok((liveIngest.json?.items_processed ?? 0) >= 1, `Live MCP ingest processed 0 items: ${liveIngest.text}`);
+      assert.ok((liveIngest.json?.memories_created ?? 0) >= 1, `Live MCP ingest created 0 memories: ${liveIngest.text}`);
+
+      // Also test connector sync endpoint against same live server
+      const connRes = await httpJson("/api/connectors", {
+        method: "POST",
+        body: {
+          name: `Live Mock MCP Connector ${RUN_ID}`,
+          connector_type: "mcp_source",
+          topic_slug: `mcp-live-${RUN_ID}`,
+          enabled: true,
+          config: { mcp_url: mockUrl, bearer_token: expectedBearer },
+        },
+        expectedStatus: [200, 201],
+      });
+      liveConnId = connRes.json?.id || connRes.json?.connector?.id;
+      assert.ok(liveConnId, "Failed to create live mock MCP connector");
+      ctx.connectorIds.push(liveConnId);
+
+      const syncRun = await httpJson(`/api/connectors/${liveConnId}/sync`, {
+        method: "POST",
+        expectedStatus: [200, 201],
+      });
+      assert.equal(syncRun.json?.status, "completed", `Connector sync did not complete: ${syncRun.text}`);
+
+      const runsHistory = await httpJson(`/api/connectors/${liveConnId}/runs`, { expectedStatus: 200 });
+      assert.ok((runsHistory.json?.runs || []).length >= 1, "GET /api/connectors/:id/runs missing sync run");
+
+      return `live HTTP MCP fetch_live + connector sync verified via ${mockUrl}`;
+    } finally {
+      server.close();
+      // Clean up test connectors created during R4
+      for (const cid of ctx.connectorIds) {
+        await httpJson(`/api/connectors/${cid}`, { method: "DELETE", expectedStatus: [200, 204] }).catch(() => {});
+      }
+    }
+  });
+
+  await runTest("Typed memories (email, plaud, mcp) are retrievable via POST /api/search and MCP memory_recall", async () => {
+    const emailSearch = await httpJson("/api/search", {
+      method: "POST",
+      body: { query: "ML-KEM-768", mode: "keyword", memory_type: "email", limit: 10 },
+      expectedStatus: 200,
+    });
+    assert.ok((emailSearch.json?.results || []).length >= 1, "POST /api/search memory_type=email returned 0 results");
+    assert.ok(
+      emailSearch.json.results.every((r) => r.memory.memory_type === "email"),
+      "Search returned non-email memory for memory_type=email"
+    );
+
+    const plaudSearch = await httpJson("/api/search", {
+      method: "POST",
+      body: { query: "Maya Lin", mode: "keyword", memory_type: "plaud", limit: 10 },
+      expectedStatus: 200,
+    });
+    assert.ok((plaudSearch.json?.results || []).length >= 1, "POST /api/search memory_type=plaud returned 0 results");
+    assert.ok(
+      plaudSearch.json.results.every((r) => r.memory.memory_type === "plaud"),
+      "Search returned non-plaud memory for memory_type=plaud"
+    );
+
+    const mcpSearch = await httpJson("/api/search", {
+      method: "POST",
+      body: { query: "ENG-401", mode: "keyword", memory_type: "mcp", limit: 10 },
+      expectedStatus: 200,
+    });
+    assert.ok((mcpSearch.json?.results || []).length >= 1, "POST /api/search memory_type=mcp returned 0 results");
+    assert.ok(
+      mcpSearch.json.results.every((r) => r.memory.memory_type === "mcp"),
+      "Search returned non-mcp memory for memory_type=mcp"
+    );
+
+    const mcpRecallEmail = await mcpToolCall("memory_recall", {
+      query: "backpressure",
+      memory_type: "email",
+      limit: 5,
+    });
+    assert.ok(
+      `${mcpRecallEmail.rawText}\n${JSON.stringify(mcpRecallEmail.parsed)}`.toLowerCase().includes("backpressure"),
+      `MCP memory_recall(memory_type='email') failed: ${mcpRecallEmail.rawText}`
+    );
+
+    const mcpRecallPlaud = await mcpToolCall("memory_recall", {
+      query: "code_blobs",
+      memory_type: "plaud",
+      limit: 5,
+    });
+    assert.ok(
+      `${mcpRecallPlaud.rawText}\n${JSON.stringify(mcpRecallPlaud.parsed)}`.toLowerCase().includes("code_blobs"),
+      `MCP memory_recall(memory_type='plaud') failed: ${mcpRecallPlaud.rawText}`
+    );
+
+    return `typed search & MCP memory_recall verified for email, plaud, and mcp`;
+  });
+}
+
+// ============================================================================
+// Group 15: R5 — Live brain_pgdata Data Preservation Verification
+// ============================================================================
+async function suiteR5DataPreservation() {
+  log("\n=== 15. R5: brain_pgdata Data Preservation Verification ===");
+
+  await runTest("Pre-existing brain_pgdata memories, threads, topics & graph remain intact (>= baseline)", async () => {
+    const { json } = await httpJson("/api/status", { expectedStatus: 200 });
+    const c = json.counts;
+    assert.ok(c && typeof c.memories === "number", "Missing /api/status counts");
+
+    const nodesCount = c.nodes ?? c.graph_nodes;
+    const edgesCount = c.edges ?? c.graph_edges;
+    assert.equal(typeof nodesCount, "number", `Missing /api/status counts.nodes: ${JSON.stringify(c)}`);
+    assert.equal(typeof edgesCount, "number", `Missing /api/status counts.edges: ${JSON.stringify(c)}`);
+
+    if (ctx.baselineStatusCounts) {
+      assert.ok(
+        c.memories >= ctx.baselineStatusCounts.memories,
+        `memories decreased during run: ${c.memories} < ${ctx.baselineStatusCounts.memories}`
+      );
+      assert.ok(
+        c.threads >= ctx.baselineStatusCounts.threads,
+        `threads decreased during run: ${c.threads} < ${ctx.baselineStatusCounts.threads}`
+      );
+      assert.ok(
+        c.topics >= ctx.baselineStatusCounts.topics,
+        `topics decreased during run: ${c.topics} < ${ctx.baselineStatusCounts.topics}`
+      );
+      const baseNodes = ctx.baselineStatusCounts.nodes ?? ctx.baselineStatusCounts.graph_nodes;
+      const baseEdges = ctx.baselineStatusCounts.edges ?? ctx.baselineStatusCounts.graph_edges;
+      if (typeof baseNodes === "number") {
+        assert.ok(nodesCount >= baseNodes, `nodes decreased during run: ${nodesCount} < ${baseNodes}`);
+      }
+      if (typeof baseEdges === "number") {
+        assert.ok(edgesCount >= baseEdges, `edges decreased during run: ${edgesCount} < ${baseEdges}`);
+      }
+    }
+
+    if (!ALLOW_FRESH_DB) {
+      assert.ok(c.memories >= 67768, `memories=${c.memories} < pre-upgrade spark-54b2 baseline 67768`);
+      assert.ok(c.threads >= 2347, `threads=${c.threads} < pre-upgrade spark-54b2 baseline 2347`);
+      assert.ok(c.topics >= 171, `topics=${c.topics} < pre-upgrade spark-54b2 baseline 171`);
+      assert.ok(nodesCount >= 204, `nodes=${nodesCount} < pre-upgrade spark-54b2 baseline 204`);
+      assert.ok(edgesCount >= 460, `edges=${edgesCount} < pre-upgrade spark-54b2 baseline 460`);
+    }
+
+    return `memories=${c.memories}, threads=${c.threads}, topics=${c.topics}, nodes=${nodesCount}, edges=${edgesCount}`;
+  });
+}
+
+// ============================================================================
 // Main Runner
 // ============================================================================
 async function main() {
@@ -1831,6 +3293,11 @@ async function main() {
     await suiteWriteBenchmark();
     await suiteSecurityAndOAuth();
     await suiteFrontendServing();
+    await suiteR1ProjectsWorkspacesCodeGraph();
+    await suiteR2BrowserGraphControls();
+    await suiteR3AgentsWorkflowsScheduler();
+    await suiteR4ConnectorsAndIngestion();
+    await suiteR5DataPreservation();
   }
 
   const totalSec = ((performance.now() - startAll) / 1000).toFixed(2);

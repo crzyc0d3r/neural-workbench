@@ -1,9 +1,10 @@
 use chrono::{NaiveDate, Utc};
 use pgvector::Vector;
+use rand::Rng;
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::{
@@ -500,6 +501,15 @@ pub async fn upsert_graph_items(
     Ok((nodes_upserted, edges_upserted))
 }
 
+fn is_pg_deadlock(err: &AppError) -> bool {
+    match err {
+        AppError::Database(sqlx::Error::Database(db_err)) => {
+            db_err.code().as_deref() == Some("40P01")
+        }
+        _ => false,
+    }
+}
+
 pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<StoreTurnResult> {
     let start = Instant::now();
     let date_bucket = parse_date_or_today(input.date.as_deref());
@@ -509,6 +519,17 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
         input.source_agent.trim().to_lowercase()
     };
     let model = input.model.clone().unwrap_or_default();
+    let memory_type = input
+        .memory_type
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "conversation".to_string());
+    let external_id = input
+        .external_id
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut messages: Vec<(String, String)> = Vec::new();
     if let Some(ref u) = input.user_message {
@@ -535,9 +556,119 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
         ));
     }
 
+    const MAX_DEADLOCK_RETRIES: u32 = 4;
+    let mut attempt: u32 = 0;
+    loop {
+        match store_turn_tx_once(
+            state,
+            &input,
+            start,
+            date_bucket,
+            &source_agent,
+            &model,
+            &memory_type,
+            external_id.as_deref(),
+            &messages,
+        )
+        .await
+        {
+            Ok((result, topic_opt)) => {
+                if result.skipped {
+                    return Ok(result);
+                }
+
+                state.worker_notify.notify_one();
+
+                if let Some(topic) = topic_opt {
+                    record_and_broadcast(
+                        &state.pool,
+                        &state.ws,
+                        "memory_stored",
+                        &source_agent,
+                        &format!(
+                            "{} stored {} turn(s) in topic '{}'",
+                            source_agent,
+                            result.memory_ids.len(),
+                            topic.name
+                        ),
+                        json!({
+                            "thread_id": result.thread_id,
+                            "topic_id": topic.id,
+                            "topic_slug": topic.slug,
+                            "memory_ids": result.memory_ids,
+                            "memory_type": memory_type,
+                            "graph_nodes_upserted": result.graph_nodes_upserted,
+                            "graph_edges_upserted": result.graph_edges_upserted,
+                            "latency_ms": result.latency_ms
+                        }),
+                    )
+                    .await;
+                }
+
+                return Ok(result);
+            }
+            Err(err) if is_pg_deadlock(&err) && attempt < MAX_DEADLOCK_RETRIES => {
+                attempt += 1;
+                let jitter_ms: u64 = rand::thread_rng().gen_range(0..=20);
+                let delay_ms = 25 * (attempt as u64) + jitter_ms;
+                tracing::warn!(
+                    attempt,
+                    delay_ms,
+                    memory_type = %memory_type,
+                    "Postgres deadlock (40P01) during store_turn; retrying transaction"
+                );
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_turn_tx_once(
+    state: &AppState,
+    input: &StoreTurnInput,
+    start: Instant,
+    date_bucket: NaiveDate,
+    source_agent: &str,
+    model: &str,
+    memory_type: &str,
+    external_id: Option<&str>,
+    messages: &[(String, String)],
+) -> AppResult<(StoreTurnResult, Option<Topic>)> {
     let mut tx = state.pool.begin().await?;
 
     let topic = upsert_topic_tx(&mut tx, &input.topic).await?;
+
+    if let Some(eid) = external_id {
+        #[derive(sqlx::FromRow)]
+        struct ExistingExtRow {
+            id: Uuid,
+            thread_id: Uuid,
+        }
+        if let Some(existing) = sqlx::query_as::<_, ExistingExtRow>(
+            "SELECT id, thread_id FROM memories WHERE memory_type = $1 AND external_id = $2 LIMIT 1",
+        )
+        .bind(memory_type)
+        .bind(eid)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            tx.rollback().await?;
+            return Ok((
+                StoreTurnResult {
+                    thread_id: existing.thread_id,
+                    topic_id: topic.id,
+                    memory_ids: vec![existing.id],
+                    graph_nodes_upserted: 0,
+                    graph_edges_upserted: 0,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    skipped: true,
+                },
+                None,
+            ));
+        }
+    }
 
     // Resolve or create thread (race-safe for explicit thread_id, matching is_private on auto-reuse)
     let thread_id: Uuid = if let Some(tid) = input.thread_id {
@@ -547,8 +678,8 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
             .unwrap_or_else(|| format!("{} — {}", topic.name, date_bucket));
         let _ = sqlx::query(
             r#"
-            INSERT INTO threads (id, topic_id, title, date_bucket, active_agents, last_agent, is_private)
-            VALUES ($1, $2, $3, $4, ARRAY[$5]::text[], $5, $6)
+            INSERT INTO threads (id, topic_id, title, date_bucket, active_agents, last_agent, is_private, project_id, workspace_id)
+            VALUES ($1, $2, $3, $4, ARRAY[$5]::text[], $5, $6, $7, $8)
             ON CONFLICT (id) DO NOTHING
             "#,
         )
@@ -556,8 +687,10 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
         .bind(topic.id)
         .bind(&title)
         .bind(date_bucket)
-        .bind(&source_agent)
+        .bind(source_agent)
         .bind(input.is_private)
+        .bind(input.project_id)
+        .bind(input.workspace_id)
         .execute(&mut *tx)
         .await?;
         tid
@@ -581,16 +714,18 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
         } else {
             sqlx::query_scalar(
                 r#"
-                INSERT INTO threads (topic_id, title, date_bucket, active_agents, last_agent, is_private)
-                VALUES ($1, $2, $3, ARRAY[$4]::text[], $4, $5)
+                INSERT INTO threads (topic_id, title, date_bucket, active_agents, last_agent, is_private, project_id, workspace_id)
+                VALUES ($1, $2, $3, ARRAY[$4]::text[], $4, $5, $6, $7)
                 RETURNING id
                 "#,
             )
             .bind(topic.id)
             .bind(title.trim())
             .bind(date_bucket)
-            .bind(&source_agent)
+            .bind(source_agent)
             .bind(input.is_private)
+            .bind(input.project_id)
+            .bind(input.workspace_id)
             .fetch_one(&mut *tx)
             .await?
         }
@@ -614,16 +749,18 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
             let title = format!("{} — {}", topic.name, date_bucket);
             sqlx::query_scalar(
                 r#"
-                INSERT INTO threads (topic_id, title, date_bucket, active_agents, last_agent, is_private)
-                VALUES ($1, $2, $3, ARRAY[$4]::text[], $4, $5)
+                INSERT INTO threads (topic_id, title, date_bucket, active_agents, last_agent, is_private, project_id, workspace_id)
+                VALUES ($1, $2, $3, ARRAY[$4]::text[], $4, $5, $6, $7)
                 RETURNING id
                 "#,
             )
             .bind(topic.id)
             .bind(&title)
             .bind(date_bucket)
-            .bind(&source_agent)
+            .bind(source_agent)
             .bind(input.is_private)
+            .bind(input.project_id)
+            .bind(input.workspace_id)
             .fetch_one(&mut *tx)
             .await?
         }
@@ -654,14 +791,24 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
             String::new()
         };
         let tokens = estimate_tokens(content);
-        let mem_id: Uuid = sqlx::query_scalar(
+        let turn_external_id = external_id.map(|eid| {
+            if idx == 0 {
+                eid.to_string()
+            } else {
+                format!("{eid}:turn:{idx}")
+            }
+        });
+
+        let inserted_id: Option<Uuid> = sqlx::query_scalar(
             r#"
             INSERT INTO memories (
                 thread_id, topic_id, date_bucket, role, content, summary,
                 source_agent, model, turn_index, token_count, pinned, is_private,
-                tags, metadata, embedding_status
+                tags, metadata, memory_type, source_connector_id, external_id,
+                project_id, workspace_id, embedding_status
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'pending')
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'pending')
+            ON CONFLICT (memory_type, external_id) WHERE external_id IS NOT NULL DO NOTHING
             RETURNING id
             "#,
         )
@@ -671,22 +818,59 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
         .bind(role)
         .bind(content)
         .bind(&mem_summary)
-        .bind(&source_agent)
-        .bind(&model)
+        .bind(source_agent)
+        .bind(model)
         .bind(next_turn)
         .bind(tokens)
         .bind(input.pinned)
         .bind(input.is_private)
         .bind(&input.tags)
         .bind(&meta)
-        .fetch_one(&mut *tx)
+        .bind(memory_type)
+        .bind(input.source_connector_id)
+        .bind(&turn_external_id)
+        .bind(input.project_id)
+        .bind(input.workspace_id)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        memory_ids.push(mem_id);
-        next_turn += 1;
+        if let Some(mem_id) = inserted_id {
+            memory_ids.push(mem_id);
+            next_turn += 1;
+        } else if idx == 0 {
+            tx.rollback().await?;
+            return Ok((
+                StoreTurnResult {
+                    thread_id,
+                    topic_id: topic.id,
+                    memory_ids: vec![],
+                    graph_nodes_upserted: 0,
+                    graph_edges_upserted: 0,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    skipped: true,
+                },
+                None,
+            ));
+        }
     }
 
-    let handoff = input.handoff.unwrap_or_default();
+    if memory_ids.is_empty() {
+        tx.rollback().await?;
+        return Ok((
+            StoreTurnResult {
+                thread_id,
+                topic_id: topic.id,
+                memory_ids: vec![],
+                graph_nodes_upserted: 0,
+                graph_edges_upserted: 0,
+                latency_ms: start.elapsed().as_millis() as u64,
+                skipped: true,
+            },
+            None,
+        ));
+    }
+
+    let handoff = input.handoff.clone().unwrap_or_default();
     let new_goal = handoff.current_goal.filter(|s| !s.trim().is_empty());
     let new_summary = handoff
         .summary
@@ -715,17 +899,21 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
             key_decisions = COALESCE($5, key_decisions),
             open_next_steps = COALESCE($6, open_next_steps),
             title = COALESCE($7, title),
+            project_id = COALESCE($8, project_id),
+            workspace_id = COALESCE($9, workspace_id),
             updated_at = now()
         WHERE id = $1
         "#,
     )
     .bind(thread_id)
-    .bind(&source_agent)
+    .bind(source_agent)
     .bind(&new_goal)
     .bind(&new_summary)
     .bind(&new_decisions)
     .bind(&new_next_steps)
     .bind(&input.thread_title)
+    .bind(input.project_id)
+    .bind(input.workspace_id)
     .execute(&mut *tx)
     .await?;
 
@@ -736,47 +924,25 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
         &input.entities,
         &input.relations,
         Some((&topic.slug, &topic.name)),
-        Some(&source_agent),
+        Some(source_agent),
     )
     .await?;
 
     tx.commit().await?;
 
-    state.worker_notify.notify_one();
-
     let latency_ms = start.elapsed().as_millis() as u64;
-
-    record_and_broadcast(
-        &state.pool,
-        &state.ws,
-        "memory_stored",
-        &source_agent,
-        &format!(
-            "{} stored {} turn(s) in topic '{}'",
-            source_agent,
-            memory_ids.len(),
-            topic.name
-        ),
-        json!({
-            "thread_id": thread_id,
-            "topic_id": topic.id,
-            "topic_slug": topic.slug,
-            "memory_ids": memory_ids,
-            "graph_nodes_upserted": graph_nodes_upserted,
-            "graph_edges_upserted": graph_edges_upserted,
-            "latency_ms": latency_ms
-        }),
-    )
-    .await;
-
-    Ok(StoreTurnResult {
-        thread_id,
-        topic_id: topic.id,
-        memory_ids,
-        graph_nodes_upserted,
-        graph_edges_upserted,
-        latency_ms,
-    })
+    Ok((
+        StoreTurnResult {
+            thread_id,
+            topic_id: topic.id,
+            memory_ids,
+            graph_nodes_upserted,
+            graph_edges_upserted,
+            latency_ms,
+            skipped: false,
+        },
+        Some(topic),
+    ))
 }
 
 #[derive(sqlx::FromRow)]
@@ -817,6 +983,11 @@ struct EnrichedMemoryRow {
     is_private: bool,
     tags: Vec<String>,
     metadata: Value,
+    memory_type: String,
+    source_connector_id: Option<Uuid>,
+    external_id: Option<String>,
+    project_id: Option<Uuid>,
+    workspace_id: Option<Uuid>,
     embedding_status: String,
     embedding_error: Option<String>,
     created_at: chrono::DateTime<Utc>,
@@ -837,6 +1008,11 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
     let date_to = parse_date_opt(req.date_to.as_deref());
     let agent_filter = req
         .agent
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let memory_type_filter = req
+        .memory_type
         .as_deref()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
@@ -910,6 +1086,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
                   AND ($5::date IS NULL OR m.date_bucket >= $5)
                   AND ($6::date IS NULL OR m.date_bucket <= $6)
                   AND (NOT $7::bool OR m.pinned)
+                  AND ($9::text IS NULL OR m.memory_type = $9)
                 ORDER BY m.embedding <=> $1 ASC
                 LIMIT $8
                 "#,
@@ -922,6 +1099,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
             .bind(date_to)
             .bind(req.pinned_only)
             .bind(candidate_limit)
+            .bind(&memory_type_filter)
             .fetch_all(&mut *rtx)
             .await?;
 
@@ -951,6 +1129,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
               AND ($5::date IS NULL OR m.date_bucket >= $5)
               AND ($6::date IS NULL OR m.date_bucket <= $6)
               AND (NOT $7::bool OR m.pinned)
+              AND ($10::text IS NULL OR m.memory_type = $10)
             ORDER BY score DESC, m.created_at DESC
             LIMIT $8
             "#,
@@ -964,6 +1143,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
         .bind(req.pinned_only)
         .bind(candidate_limit)
         .bind(&escaped)
+        .bind(&memory_type_filter)
         .fetch_all(&state.pool)
         .await?;
 
@@ -981,6 +1161,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
                   AND ($5::date IS NULL OR m.date_bucket >= $5)
                   AND ($6::date IS NULL OR m.date_bucket <= $6)
                   AND (NOT $7::bool OR m.pinned)
+                  AND ($10::text IS NULL OR m.memory_type = $10)
                 ORDER BY m.created_at DESC
                 LIMIT $8
                 "#,
@@ -994,6 +1175,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
             .bind(req.pinned_only)
             .bind(limit)
             .bind(&existing_ids)
+            .bind(&memory_type_filter)
             .fetch_all(&state.pool)
             .await?;
 
@@ -1114,6 +1296,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
                   AND ($5::date IS NULL OR m.date_bucket >= $5)
                   AND ($6::date IS NULL OR m.date_bucket <= $6)
                   AND (NOT $7::bool OR m.pinned)
+                  AND ($9::text IS NULL OR m.memory_type = $9)
                 GROUP BY m.id
                 ORDER BY score DESC
                 LIMIT $8
@@ -1127,6 +1310,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
             .bind(date_to)
             .bind(req.pinned_only)
             .bind(candidate_limit)
+            .bind(&memory_type_filter)
             .fetch_all(&state.pool)
             .await?;
 
@@ -1146,7 +1330,9 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
             r#"
             SELECT m.id, m.thread_id, m.topic_id, m.date_bucket, m.role, m.content, m.summary,
                    m.source_agent, m.model, m.turn_index, m.token_count, m.pinned, m.is_private,
-                   m.tags, m.metadata, m.embedding_status, m.embedding_error, m.created_at, m.updated_at,
+                   m.tags, m.metadata, m.memory_type, m.source_connector_id, m.external_id,
+                   m.project_id, m.workspace_id, m.embedding_status, m.embedding_error,
+                   m.created_at, m.updated_at,
                    COALESCE(th.title, 'Untitled') AS thread_title,
                    COALESCE(t.name, 'General') AS topic_name,
                    COALESCE(t.slug, 'general') AS topic_slug,
@@ -1160,6 +1346,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
               AND ($4::date IS NULL OR m.date_bucket >= $4)
               AND ($5::date IS NULL OR m.date_bucket <= $5)
               AND (NOT $6::bool OR m.pinned)
+              AND ($8::text IS NULL OR m.memory_type = $8)
             ORDER BY m.created_at DESC
             LIMIT $7
             "#,
@@ -1171,6 +1358,7 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
         .bind(date_to)
         .bind(req.pinned_only)
         .bind(limit)
+        .bind(&memory_type_filter)
         .fetch_all(&state.pool)
         .await?;
 
@@ -1211,7 +1399,9 @@ pub async fn hybrid_search(state: &AppState, req: SearchRequest) -> AppResult<Se
         r#"
         SELECT m.id, m.thread_id, m.topic_id, m.date_bucket, m.role, m.content, m.summary,
                m.source_agent, m.model, m.turn_index, m.token_count, m.pinned, m.is_private,
-               m.tags, m.metadata, m.embedding_status, m.embedding_error, m.created_at, m.updated_at,
+               m.tags, m.metadata, m.memory_type, m.source_connector_id, m.external_id,
+               m.project_id, m.workspace_id, m.embedding_status, m.embedding_error,
+               m.created_at, m.updated_at,
                COALESCE(th.title, 'Untitled') AS thread_title,
                COALESCE(t.name, 'General') AS topic_name,
                COALESCE(t.slug, 'general') AS topic_slug,
@@ -1300,6 +1490,11 @@ fn to_search_hit(
             is_private: r.is_private,
             tags: r.tags,
             metadata: r.metadata,
+            memory_type: r.memory_type,
+            source_connector_id: r.source_connector_id,
+            external_id: r.external_id,
+            project_id: r.project_id,
+            workspace_id: r.workspace_id,
             embedding_status: r.embedding_status,
             embedding_error: r.embedding_error,
             created_at: r.created_at,
@@ -1369,6 +1564,7 @@ pub async fn resume_handoff(state: &AppState, input: ResumeInput) -> AppResult<R
                 pinned_only: false,
                 include_private: input.include_private,
                 limit: Some(5),
+                memory_type: None,
             },
         )
         .await?;
@@ -1441,6 +1637,7 @@ pub async fn resume_handoff(state: &AppState, input: ResumeInput) -> AppResult<R
         r#"
         SELECT id, thread_id, topic_id, date_bucket, role, content, summary, source_agent,
                model, turn_index, token_count, pinned, is_private, tags, metadata,
+               memory_type, source_connector_id, external_id, project_id, workspace_id,
                embedding_status, embedding_error, created_at, updated_at
         FROM memories
         WHERE thread_id = $1 AND ($2::bool OR NOT is_private)
@@ -1735,7 +1932,8 @@ pub async fn graph_query(state: &AppState, input: GraphQueryInput) -> AppResult<
         r#"
         SELECT DISTINCT m.id, m.thread_id, m.topic_id, m.date_bucket, m.role, m.content, m.summary,
                m.source_agent, m.model, m.turn_index, m.token_count, m.pinned, m.is_private,
-               m.tags, m.metadata, m.embedding_status, m.embedding_error, m.created_at, m.updated_at
+               m.tags, m.metadata, m.memory_type, m.source_connector_id, m.external_id,
+               m.project_id, m.workspace_id, m.embedding_status, m.embedding_error, m.created_at, m.updated_at
         FROM memory_entities me
         JOIN memories m ON m.id = me.memory_id
         WHERE me.node_id = ANY($1) AND NOT m.is_private

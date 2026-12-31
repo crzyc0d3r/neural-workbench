@@ -1,0 +1,47 @@
+{
+  "source_name": "linear-engineering-mcp",
+  "items": [
+    {
+      "external_id": "mcp-linear-eng-401",
+      "uri": "mcp://linear-engineering-mcp/issues/ENG-401",
+      "title": "ENG-401: Implement multi-language AST symbol edge resolution",
+      "content": "Resolved cross-file TypeScript import edges and Rust module calls inside code_parser.rs so call-graph traversal spans workspace boundaries cleanly.",
+      "summary": "Cross-file AST import and call edge resolution for TypeScript and Rust",
+      "mime_type": "text/markdown",
+      "tags": ["ast", "code-graph", "rust", "typescript"],
+      "metadata": {
+        "issue_key": "ENG-401",
+        "priority": "high",
+        "assignee": "systems-team"
+      },
+      "entities": [
+        {
+          "name": "ENG-401 AST Resolver",
+          "node_type": "mcp_source",
+          "description": "Cross-file AST dependency resolver tracked in Linear MCP"
+        }
+      ]
+    },
+    {
+      "external_id": "mcp-linear-eng-402",
+      "uri": "mcp://linear-engineering-mcp/issues/ENG-402",
+      "title": "ENG-402: Harden IMAP RFC 3501 literal framing and secret redaction",
+      "content": "Verified IMAP literal {N} byte-exact framing on multi-megabyte attachments and enforced *** secret redaction across GET, POST, and PATCH /api/connectors responses.",
+      "summary": "IMAP literal framing and connector secret redaction hardening",
+      "mime_type": "text/markdown",
+      "tags": ["imap", "security", "connectors"],
+      "metadata": {
+        "issue_key": "ENG-402",
+        "priority": "urgent",
+        "assignee": "security-team"
+      },
+      "entities": [
+        {
+          "name": "IMAP Connector Hardening",
+          "node_type": "mcp_source",
+          "description": "RFC 3501 literal framing and credential redaction audit item"
+        }
+      ]
+    }
+  ]
+}

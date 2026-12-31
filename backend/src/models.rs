@@ -84,10 +84,24 @@ pub struct Memory {
     pub is_private: bool,
     pub tags: Vec<String>,
     pub metadata: Value,
+    #[serde(default = "default_memory_type")]
+    pub memory_type: String,
+    #[serde(default)]
+    pub source_connector_id: Option<Uuid>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
     pub embedding_status: String,
     pub embedding_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+pub fn default_memory_type() -> String {
+    "conversation".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -200,6 +214,16 @@ pub struct StoreTurnInput {
     #[serde(default)]
     pub relations: Vec<RelationInput>,
     pub metadata: Option<Value>,
+    #[serde(default)]
+    pub memory_type: Option<String>,
+    #[serde(default)]
+    pub source_connector_id: Option<Uuid>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
 }
 
 fn default_agent() -> String {
@@ -218,6 +242,8 @@ pub struct StoreTurnResult {
     pub graph_nodes_upserted: usize,
     pub graph_edges_upserted: usize,
     pub latency_ms: u64,
+    #[serde(default)]
+    pub skipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +260,8 @@ pub struct SearchRequest {
     #[serde(default)]
     pub include_private: bool,
     pub limit: Option<i64>,
+    #[serde(default)]
+    pub memory_type: Option<String>,
 }
 
 fn default_search_mode() -> String {
@@ -297,4 +325,566 @@ pub struct GraphQueryResponse {
     pub nodes: Vec<GraphNodeDto>,
     pub edges: Vec<GraphEdgeDto>,
     pub evidence_memories: Vec<Memory>,
+}
+
+// =============================================================================
+// R1: Projects, Workspaces, Uncommitted Code Sync & Code Graph DTOs
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Project {
+    pub id: Uuid,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub repo_url: String,
+    pub default_branch: String,
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ProjectWithStats {
+    pub id: Uuid,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub repo_url: String,
+    pub default_branch: String,
+    pub metadata: Value,
+    pub workspace_count: i64,
+    pub file_count: i64,
+    pub symbol_count: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateProjectRequest {
+    pub name: String,
+    pub slug: Option<String>,
+    pub description: Option<String>,
+    pub repo_url: Option<String>,
+    pub default_branch: Option<String>,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProjectRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub repo_url: Option<String>,
+    pub default_branch: Option<String>,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Workspace {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub name: String,
+    pub machine_name: String,
+    pub local_path: String,
+    pub branch: String,
+    pub base_commit: String,
+    pub last_snapshot_id: Option<Uuid>,
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct WorkspaceWithProject {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub project_name: String,
+    pub project_slug: String,
+    pub name: String,
+    pub machine_name: String,
+    pub local_path: String,
+    pub branch: String,
+    pub base_commit: String,
+    pub last_snapshot_id: Option<Uuid>,
+    pub file_count: i64,
+    pub symbol_count: i64,
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    pub name: String,
+    pub machine_name: String,
+    pub local_path: Option<String>,
+    pub branch: Option<String>,
+    pub base_commit: Option<String>,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct WorkspaceSnapshot {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub parent_snapshot_id: Option<Uuid>,
+    pub machine_name: String,
+    pub branch: String,
+    pub base_commit: String,
+    pub message: String,
+    pub file_count: i32,
+    pub changed_count: i32,
+    pub manifest: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct WorkspaceFileSummary {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub snapshot_id: Option<Uuid>,
+    pub file_path: String,
+    pub blob_hash: String,
+    pub language: String,
+    pub change_kind: String,
+    pub is_deleted: bool,
+    pub line_count: i32,
+    pub ast_summary: Value,
+    pub graph_node_id: Option<Uuid>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CodeSymbolDto {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub project_id: Uuid,
+    pub file_id: Uuid,
+    pub file_path: String,
+    pub symbol_name: String,
+    pub qualified_name: String,
+    pub symbol_kind: String,
+    pub language: String,
+    pub signature: String,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub exported: bool,
+    pub parent_symbol: Option<String>,
+    pub graph_node_id: Option<Uuid>,
+    pub metadata: Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushFileItem {
+    pub path: String,
+    pub content: String,
+    #[serde(default = "default_utf8")]
+    pub encoding: String,
+    #[serde(default = "default_modified")]
+    pub change_kind: String,
+}
+
+fn default_utf8() -> String {
+    "utf8".to_string()
+}
+
+fn default_modified() -> String {
+    "modified".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushWorkspaceRequest {
+    pub machine_name: Option<String>,
+    pub branch: Option<String>,
+    pub base_commit: Option<String>,
+    pub message: Option<String>,
+    pub parent_snapshot_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    pub incremental: bool,
+    #[serde(default)]
+    pub files: Vec<PushFileItem>,
+    #[serde(default)]
+    pub deleted_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushWorkspaceResponse {
+    pub snapshot: WorkspaceSnapshot,
+    pub files_synced: usize,
+    pub files_deleted: usize,
+    pub symbols_indexed: usize,
+    pub graph_nodes_upserted: usize,
+    pub graph_edges_upserted: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullWorkspaceQuery {
+    pub source_workspace_id: Option<Uuid>,
+    pub snapshot_id: Option<Uuid>,
+    pub since_snapshot_id: Option<Uuid>,
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub include_deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullFileItem {
+    pub path: String,
+    pub content: String,
+    pub blob_hash: String,
+    pub language: String,
+    pub change_kind: String,
+    pub is_deleted: bool,
+    pub line_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullWorkspaceResponse {
+    pub workspace: Workspace,
+    pub source_workspace_id: Uuid,
+    pub snapshot: Option<WorkspaceSnapshot>,
+    pub files: Vec<PullFileItem>,
+    pub deleted_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncWorkspaceResponse {
+    pub snapshot: WorkspaceSnapshot,
+    pub files_synced: usize,
+    pub files_deleted: usize,
+    pub symbols_indexed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeFileQuery {
+    pub workspace_id: Uuid,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeSearchQuery {
+    pub q: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub language: Option<String>,
+    pub symbol_kind: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeFileResponse {
+    pub file: WorkspaceFileSummary,
+    pub content: String,
+    pub symbols: Vec<CodeSymbolDto>,
+    pub outgoing_dependencies: Vec<GraphEdgeDto>,
+    pub incoming_dependencies: Vec<GraphEdgeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeSearchResponse {
+    pub files: Vec<WorkspaceFileSummary>,
+    pub symbols: Vec<CodeSymbolDto>,
+}
+
+// =============================================================================
+// R2: Knowledge Graph Drill-Down & Filter DTOs
+// =============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GraphFilterQuery {
+    pub agent: Option<String>,
+    pub topic: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub node_type: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub category: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub root_id: Option<Uuid>,
+    pub hops: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeFilePreview {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub file_path: String,
+    pub language: String,
+    pub line_count: i32,
+    pub content_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub struct GraphNodeDetailResponse {
+    pub node: GraphNodeDto,
+    pub neighbors: Vec<GraphNodeDto>,
+    pub edges: Vec<GraphEdgeDto>,
+    pub evidence_memories: Vec<Memory>,
+    pub code_file: Option<CodeFilePreview>,
+    pub code_symbols: Vec<CodeSymbolDto>,
+}
+
+// =============================================================================
+// R3: Workflows, Task Runs & Scheduled Tasks DTOs
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Workflow {
+    pub id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub name: String,
+    pub description: String,
+    pub graph_spec: Value,
+    pub is_active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWorkflowRequest {
+    pub name: String,
+    pub description: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub graph_spec: Value,
+    pub is_active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RunWorkflowRequest {
+    pub prompt: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub input: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunAgentRequest {
+    pub title: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub agent_type: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub file_paths: Vec<String>,
+    #[serde(default)]
+    pub allow_disk_fallback: bool,
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TaskRun {
+    pub id: Uuid,
+    pub run_kind: String,
+    pub workflow_id: Option<Uuid>,
+    pub schedule_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub agent_type: String,
+    pub title: String,
+    pub prompt: String,
+    pub status: String,
+    pub context_source: String,
+    pub graph_hits: i32,
+    pub disk_reads: i32,
+    pub result_summary: String,
+    pub logs: String,
+    pub output: Value,
+    pub error: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TaskRunNode {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub node_key: String,
+    pub node_type: String,
+    pub title: String,
+    pub depends_on: Vec<String>,
+    pub status: String,
+    pub config: Value,
+    pub input_data: Value,
+    pub output_data: Value,
+    pub logs: String,
+    pub graph_hits: i32,
+    pub disk_reads: i32,
+    pub error: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ScheduledTask {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub workflow_id: Option<Uuid>,
+    pub schedule_kind: String,
+    pub cron_expr: Option<String>,
+    pub interval_seconds: Option<i32>,
+    pub run_at: Option<DateTime<Utc>>,
+    pub task_template: Value,
+    pub enabled: bool,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub last_run_id: Option<Uuid>,
+    pub run_count: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateScheduleRequest {
+    pub name: String,
+    pub description: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub workflow_id: Option<Uuid>,
+    #[serde(default = "default_schedule_kind")]
+    pub schedule_kind: String,
+    pub cron_expr: Option<String>,
+    pub interval_seconds: Option<i32>,
+    pub run_at: Option<DateTime<Utc>>,
+    pub task_template: Option<Value>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_schedule_kind() -> String {
+    "interval".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateScheduleRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+    pub workflow_id: Option<Uuid>,
+    pub schedule_kind: Option<String>,
+    pub cron_expr: Option<String>,
+    pub interval_seconds: Option<i32>,
+    pub run_at: Option<DateTime<Utc>>,
+    pub task_template: Option<Value>,
+    pub enabled: Option<bool>,
+}
+
+// =============================================================================
+// R4: Ingestion Connectors & Typed Memory Ingestion DTOs
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct IngestionConnector {
+    pub id: Uuid,
+    pub name: String,
+    pub connector_type: String,
+    pub topic_slug: String,
+    pub config: Value,
+    pub enabled: bool,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_status: String,
+    pub last_error: Option<String>,
+    pub items_ingested: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateConnectorRequest {
+    pub name: String,
+    pub connector_type: String,
+    pub topic_slug: Option<String>,
+    #[serde(default = "default_json_obj")]
+    pub config: Value,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_json_obj() -> Value {
+    serde_json::json!({})
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateConnectorRequest {
+    pub name: Option<String>,
+    pub topic_slug: Option<String>,
+    pub config: Option<Value>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct IngestionRun {
+    pub id: Uuid,
+    pub connector_id: Option<Uuid>,
+    pub connector_type: String,
+    pub status: String,
+    pub items_processed: i32,
+    pub memories_created: i32,
+    pub memories_skipped: i32,
+    pub nodes_created: i32,
+    pub edges_created: i32,
+    pub error: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestEmailRequest {
+    pub format: Option<String>,
+    pub content: Option<String>,
+    pub messages: Option<Vec<Value>>,
+    pub topic: Option<String>,
+    pub connector_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestPlaudRequest {
+    pub recordings: Option<Vec<Value>>,
+    pub recording: Option<Value>,
+    pub topic: Option<String>,
+    pub connector_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestMcpRequest {
+    pub source_name: Option<String>,
+    pub mcp_url: Option<String>,
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub fetch_live: bool,
+    pub items: Option<Vec<Value>>,
+    pub topic: Option<String>,
+    pub connector_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub workspace_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestResponse {
+    pub items_processed: usize,
+    pub memories_created: usize,
+    pub memories_skipped: usize,
+    pub nodes_created: usize,
+    pub edges_created: usize,
+    pub memory_ids: Vec<Uuid>,
 }

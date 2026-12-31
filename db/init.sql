@@ -231,3 +231,240 @@ CREATE INDEX IF NOT EXISTS idx_oauth_tokens_expires
     ON oauth_tokens (expires_at);
 CREATE INDEX IF NOT EXISTS idx_activity_events_created_at
     ON activity_events (created_at DESC);
+
+-- =============================================================================
+-- R1-R5 Additive Tables, Columns & Indexes
+-- =============================================================================
+
+-- 12. Projects
+CREATE TABLE IF NOT EXISTS projects (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    repo_url TEXT NOT NULL DEFAULT '',
+    default_branch TEXT NOT NULL DEFAULT 'main',
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 13. Workspaces (machine-scoped checkouts / uncommitted state per project)
+CREATE TABLE IF NOT EXISTS workspaces (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    machine_name TEXT NOT NULL,
+    local_path TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    base_commit TEXT NOT NULL DEFAULT '',
+    last_snapshot_id UUID,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(project_id, name, machine_name)
+);
+
+-- 14. Content-Addressed Code Blobs (deduplicated file contents by SHA-256)
+CREATE TABLE IF NOT EXISTS code_blobs (
+    hash TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    byte_size INT NOT NULL,
+    is_binary BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 15. Workspace Snapshots (uncommitted sync checkpoints across machines)
+CREATE TABLE IF NOT EXISTS workspace_snapshots (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    parent_snapshot_id UUID REFERENCES workspace_snapshots(id) ON DELETE SET NULL,
+    machine_name TEXT NOT NULL,
+    branch TEXT NOT NULL DEFAULT '',
+    base_commit TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    file_count INT NOT NULL DEFAULT 0,
+    changed_count INT NOT NULL DEFAULT 0,
+    manifest JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 16. Workspace Files (latest materialized uncommitted state per workspace)
+CREATE TABLE IF NOT EXISTS workspace_files (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    snapshot_id UUID REFERENCES workspace_snapshots(id) ON DELETE SET NULL,
+    file_path TEXT NOT NULL,
+    blob_hash TEXT NOT NULL REFERENCES code_blobs(hash),
+    language TEXT NOT NULL DEFAULT 'text',
+    change_kind TEXT NOT NULL DEFAULT 'modified',
+    is_deleted BOOLEAN NOT NULL DEFAULT false,
+    line_count INT NOT NULL DEFAULT 0,
+    ast_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    graph_node_id UUID REFERENCES graph_nodes(id) ON DELETE SET NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(workspace_id, file_path)
+);
+
+-- 17. Parsed Code Symbols (multi-language AST symbols linked into graph_nodes)
+CREATE TABLE IF NOT EXISTS code_symbols (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    file_id UUID NOT NULL REFERENCES workspace_files(id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    symbol_name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    symbol_kind TEXT NOT NULL,
+    language TEXT NOT NULL,
+    signature TEXT NOT NULL DEFAULT '',
+    start_line INT NOT NULL DEFAULT 1,
+    end_line INT NOT NULL DEFAULT 1,
+    exported BOOLEAN NOT NULL DEFAULT false,
+    parent_symbol TEXT,
+    graph_node_id UUID REFERENCES graph_nodes(id) ON DELETE SET NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(workspace_id, file_path, qualified_name, symbol_kind, start_line)
+);
+
+-- 18. Task-Graph Workflows (DAG definitions)
+CREATE TABLE IF NOT EXISTS workflows (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+    workspace_id UUID REFERENCES workspaces(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    graph_spec JSONB NOT NULL DEFAULT '{"nodes":[],"edges":[]}'::jsonb,
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 19. Ingestion Connectors (Email IMAP/Gmail/MBOX, Plaud, External MCP)
+CREATE TABLE IF NOT EXISTS ingestion_connectors (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,
+    connector_type TEXT NOT NULL,
+    topic_slug TEXT NOT NULL DEFAULT 'imported-sources',
+    config JSONB NOT NULL DEFAULT '{}'::jsonb,
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    last_sync_at TIMESTAMPTZ,
+    last_status TEXT NOT NULL DEFAULT 'idle',
+    last_error TEXT,
+    items_ingested INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 20. Ingestion Run History
+CREATE TABLE IF NOT EXISTS ingestion_runs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    connector_id UUID REFERENCES ingestion_connectors(id) ON DELETE CASCADE,
+    connector_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    items_processed INT NOT NULL DEFAULT 0,
+    memories_created INT NOT NULL DEFAULT 0,
+    memories_skipped INT NOT NULL DEFAULT 0,
+    nodes_created INT NOT NULL DEFAULT 0,
+    edges_created INT NOT NULL DEFAULT 0,
+    error TEXT,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ
+);
+
+-- 21. Agent & Workflow Task Runs
+CREATE TABLE IF NOT EXISTS task_runs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    run_kind TEXT NOT NULL DEFAULT 'agent',
+    workflow_id UUID REFERENCES workflows(id) ON DELETE SET NULL,
+    schedule_id UUID,
+    project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+    workspace_id UUID REFERENCES workspaces(id) ON DELETE SET NULL,
+    agent_type TEXT NOT NULL DEFAULT 'brain-agent',
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    context_source TEXT NOT NULL DEFAULT 'graph_first',
+    graph_hits INT NOT NULL DEFAULT 0,
+    disk_reads INT NOT NULL DEFAULT 0,
+    result_summary TEXT NOT NULL DEFAULT '',
+    logs TEXT NOT NULL DEFAULT '',
+    output JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error TEXT,
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 22. Per-Node Execution State in a Task-Graph Run
+CREATE TABLE IF NOT EXISTS task_run_nodes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    run_id UUID NOT NULL REFERENCES task_runs(id) ON DELETE CASCADE,
+    node_key TEXT NOT NULL,
+    node_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    depends_on TEXT[] NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    config JSONB NOT NULL DEFAULT '{}'::jsonb,
+    input_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    output_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    logs TEXT NOT NULL DEFAULT '',
+    graph_hits INT NOT NULL DEFAULT 0,
+    disk_reads INT NOT NULL DEFAULT 0,
+    error TEXT,
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    UNIQUE(run_id, node_key)
+);
+
+-- 23. Scheduled Task Triggers
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+    workspace_id UUID REFERENCES workspaces(id) ON DELETE SET NULL,
+    workflow_id UUID REFERENCES workflows(id) ON DELETE SET NULL,
+    schedule_kind TEXT NOT NULL DEFAULT 'interval',
+    cron_expr TEXT,
+    interval_seconds INT,
+    run_at TIMESTAMPTZ,
+    task_template JSONB NOT NULL DEFAULT '{}'::jsonb,
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    last_run_at TIMESTAMPTZ,
+    next_run_at TIMESTAMPTZ,
+    last_run_id UUID REFERENCES task_runs(id) ON DELETE SET NULL,
+    run_count INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Additive columns on existing tables (zero data loss)
+ALTER TABLE threads ADD COLUMN IF NOT EXISTS project_id UUID REFERENCES projects(id) ON DELETE SET NULL;
+ALTER TABLE threads ADD COLUMN IF NOT EXISTS workspace_id UUID REFERENCES workspaces(id) ON DELETE SET NULL;
+
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS memory_type TEXT NOT NULL DEFAULT 'conversation';
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_connector_id UUID REFERENCES ingestion_connectors(id) ON DELETE SET NULL;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS external_id TEXT;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS project_id UUID REFERENCES projects(id) ON DELETE SET NULL;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS workspace_id UUID REFERENCES workspaces(id) ON DELETE SET NULL;
+
+-- Canonical R1-R4 indexes
+CREATE INDEX IF NOT EXISTS idx_memories_memory_type ON memories (memory_type, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_external_id ON memories (memory_type, external_id) WHERE external_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_workspaces_project_id ON workspaces (project_id);
+CREATE INDEX IF NOT EXISTS idx_workspace_snapshots_ws ON workspace_snapshots (workspace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workspace_files_ws_path ON workspace_files (workspace_id, file_path);
+CREATE INDEX IF NOT EXISTS idx_workspace_files_project_id ON workspace_files (project_id);
+CREATE INDEX IF NOT EXISTS idx_code_symbols_ws_name ON code_symbols (workspace_id, symbol_name);
+CREATE INDEX IF NOT EXISTS idx_code_symbols_file_id ON code_symbols (file_id);
+CREATE INDEX IF NOT EXISTS idx_workflows_project_ws ON workflows (project_id, workspace_id);
+CREATE INDEX IF NOT EXISTS idx_task_runs_status_created ON task_runs (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_runs_workspace ON task_runs (workspace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_run_nodes_run_id ON task_run_nodes (run_id);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due ON scheduled_tasks (next_run_at ASC) WHERE enabled = true;
+CREATE INDEX IF NOT EXISTS idx_ingestion_connectors_type ON ingestion_connectors (connector_type);
+CREATE INDEX IF NOT EXISTS idx_ingestion_runs_connector ON ingestion_runs (connector_id, started_at DESC);

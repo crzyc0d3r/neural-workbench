@@ -96,6 +96,16 @@ pub struct SnapshotMemory {
     pub tags: Vec<String>,
     #[serde(default = "default_obj")]
     pub metadata: Value,
+    #[serde(default = "default_memory_type")]
+    pub memory_type: String,
+    #[serde(default)]
+    pub source_connector_id: Option<Uuid>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
     #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "Utc::now")]
@@ -224,6 +234,130 @@ pub async fn import_handler(
                 &agent,
             )
             .await?
+        }
+        "mbox" | "eml" => {
+            let (content, messages) = match req.data {
+                Value::String(s) => (Some(s), None),
+                Value::Array(arr) => (None, Some(arr)),
+                Value::Object(mut obj) => {
+                    let c = obj.remove("content").and_then(|v| v.as_str().map(String::from));
+                    let m = obj.remove("messages").and_then(|v| v.as_array().cloned());
+                    if c.is_some() || m.is_some() {
+                        (c, m)
+                    } else {
+                        (None, Some(vec![Value::Object(obj)]))
+                    }
+                }
+                other => (Some(other.to_string()), None),
+            };
+            let res = crate::connectors::ingest_email_payload(
+                &state,
+                IngestEmailRequest {
+                    format: Some(format.clone()),
+                    content,
+                    messages,
+                    topic: req.default_topic.clone(),
+                    connector_id: None,
+                    project_id: None,
+                    workspace_id: None,
+                },
+            )
+            .await?;
+            (
+                res.memories_created,
+                res.memories_created,
+                res.nodes_created,
+                res.edges_created,
+            )
+        }
+        "plaud" => {
+            let parsed_val = match req.data {
+                Value::String(s) => serde_json::from_str::<Value>(&s)
+                    .map_err(|e| AppError::BadRequest(format!("Invalid Plaud JSON: {e}")))?,
+                other => other,
+            };
+            let (recordings, recording) = match parsed_val {
+                Value::Array(arr) => (Some(arr), None),
+                Value::Object(mut obj) => {
+                    if let Some(arr) = obj.remove("recordings").and_then(|v| v.as_array().cloned()) {
+                        (Some(arr), None)
+                    } else if let Some(rec) = obj.remove("recording") {
+                        (None, Some(rec))
+                    } else {
+                        (None, Some(Value::Object(obj)))
+                    }
+                }
+                _ => {
+                    return Err(AppError::BadRequest(
+                        "Expected Plaud JSON object or array of recordings".into(),
+                    ));
+                }
+            };
+            let res = crate::connectors::ingest_plaud_payload(
+                &state,
+                IngestPlaudRequest {
+                    recordings,
+                    recording,
+                    topic: req.default_topic.clone(),
+                    connector_id: None,
+                    project_id: None,
+                    workspace_id: None,
+                },
+            )
+            .await?;
+            (
+                res.memories_created,
+                res.memories_created,
+                res.nodes_created,
+                res.edges_created,
+            )
+        }
+        "mcp_source" => {
+            let parsed_val = match req.data {
+                Value::String(s) => serde_json::from_str::<Value>(&s)
+                    .map_err(|e| AppError::BadRequest(format!("Invalid MCP source JSON: {e}")))?,
+                other => other,
+            };
+            let (source_name, items) = match parsed_val {
+                Value::Array(arr) => (req.source_agent.clone(), Some(arr)),
+                Value::Object(mut obj) => {
+                    let src = obj
+                        .remove("source_name")
+                        .and_then(|v| v.as_str().map(String::from))
+                        .or_else(|| req.source_agent.clone());
+                    if let Some(arr) = obj.remove("items").and_then(|v| v.as_array().cloned()) {
+                        (src, Some(arr))
+                    } else {
+                        (src, Some(vec![Value::Object(obj)]))
+                    }
+                }
+                _ => {
+                    return Err(AppError::BadRequest(
+                        "Expected MCP source JSON object or array of items".into(),
+                    ));
+                }
+            };
+            let res = crate::connectors::ingest_mcp_payload(
+                &state,
+                IngestMcpRequest {
+                    source_name,
+                    mcp_url: None,
+                    bearer_token: None,
+                    fetch_live: false,
+                    items,
+                    topic: req.default_topic.clone(),
+                    connector_id: None,
+                    project_id: None,
+                    workspace_id: None,
+                },
+            )
+            .await?;
+            (
+                res.memories_created,
+                res.memories_created,
+                res.nodes_created,
+                res.edges_created,
+            )
         }
         other => {
             return Err(AppError::BadRequest(format!(
@@ -448,14 +582,20 @@ async fn restore_snapshot(
             estimate_tokens(&m.content)
         };
         let norm_agent = m.source_agent.trim().to_lowercase();
+        let mem_type = if m.memory_type.trim().is_empty() {
+            "conversation".to_string()
+        } else {
+            m.memory_type.trim().to_lowercase()
+        };
         sqlx::query(
             r#"
             INSERT INTO memories (
                 id, thread_id, topic_id, date_bucket, role, content, summary,
                 source_agent, model, turn_index, token_count, pinned, is_private,
-                tags, metadata, embedding_status, created_at, updated_at
+                tags, metadata, memory_type, source_connector_id, external_id,
+                project_id, workspace_id, embedding_status, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, $17)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, 'pending', $21, $22)
             ON CONFLICT (id) DO UPDATE SET
                 content = EXCLUDED.content,
                 summary = EXCLUDED.summary,
@@ -463,6 +603,11 @@ async fn restore_snapshot(
                 is_private = EXCLUDED.is_private,
                 tags = EXCLUDED.tags,
                 metadata = EXCLUDED.metadata,
+                memory_type = EXCLUDED.memory_type,
+                source_connector_id = COALESCE(EXCLUDED.source_connector_id, memories.source_connector_id),
+                external_id = COALESCE(EXCLUDED.external_id, memories.external_id),
+                project_id = COALESCE(EXCLUDED.project_id, memories.project_id),
+                workspace_id = COALESCE(EXCLUDED.workspace_id, memories.workspace_id),
                 embedding = CASE
                     WHEN memories.content IS DISTINCT FROM EXCLUDED.content
                       OR memories.summary IS DISTINCT FROM EXCLUDED.summary
@@ -499,6 +644,11 @@ async fn restore_snapshot(
         .bind(m.is_private)
         .bind(&m.tags)
         .bind(&m.metadata)
+        .bind(&mem_type)
+        .bind(m.source_connector_id)
+        .bind(&m.external_id)
+        .bind(m.project_id)
+        .bind(m.workspace_id)
         .bind(m.created_at)
         .bind(m.updated_at)
         .execute(&mut *tx)
@@ -1182,7 +1332,9 @@ pub async fn export_handler(
         r#"
         SELECT m.id, m.thread_id, m.topic_id, m.date_bucket, m.role, m.content, m.summary,
                m.source_agent, m.model, m.turn_index, m.token_count, m.pinned, m.is_private,
-               m.tags, m.metadata, m.embedding_status, m.embedding_error, m.created_at, m.updated_at
+               m.tags, m.metadata, m.memory_type, m.source_connector_id, m.external_id,
+               m.project_id, m.workspace_id, m.embedding_status, m.embedding_error,
+               m.created_at, m.updated_at
         FROM memories m
         JOIN threads th ON th.id = m.thread_id
         WHERE ($1::bool OR (NOT m.is_private AND NOT th.is_private))
@@ -1319,6 +1471,11 @@ pub async fn export_handler(
                 is_private: m.is_private,
                 tags: m.tags,
                 metadata: m.metadata,
+                memory_type: m.memory_type,
+                source_connector_id: m.source_connector_id,
+                external_id: m.external_id,
+                project_id: m.project_id,
+                workspace_id: m.workspace_id,
                 created_at: m.created_at,
                 updated_at: m.updated_at,
             })
@@ -1366,5 +1523,26 @@ mod tests {
         let s = unix_to_datetime(1735603200.0);
         let ms = unix_to_datetime(1735603200000.0);
         assert_eq!(s.timestamp(), ms.timestamp());
+    }
+
+    #[test]
+    fn test_snapshot_memory_backwards_compatible_defaults() {
+        let raw = json!({
+            "format": "brain_json",
+            "version": "1.0",
+            "memories": [{
+                "id": "33333333-3333-4333-8333-333333333301",
+                "thread_id": "22222222-2222-4222-8222-222222222201",
+                "topic_id": "11111111-1111-4111-8111-111111111101",
+                "date_bucket": "2026-12-28",
+                "role": "turn",
+                "content": "hello",
+                "source_agent": "grok"
+            }]
+        });
+        let snap = parse_and_validate_snapshot(raw).expect("valid snapshot");
+        assert_eq!(snap.memories.len(), 1);
+        assert_eq!(snap.memories[0].memory_type, "conversation");
+        assert!(snap.memories[0].external_id.is_none());
     }
 }

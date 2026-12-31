@@ -6,7 +6,7 @@ The web interface is a React 19 + TypeScript + Tailwind CSS v4 application serve
 
 ## 1. Knowledge Graph
 
-Canvas 2D `d3-force` visualization of topics, entities, projects, decisions, people, concepts, tools, services, and AI agents. Supports zoom, pan, node dragging, search highlighting, agent/topic/date/type filters, and a slide-over Inspector drawer showing connected neighbors and clickable evidence memories.
+Canvas 2D `d3-force` visualization of topics, entities, projects, workspaces, code files, AST symbols, decisions, people, concepts, tools, services, and AI agents. Supports category filtering (`all`, `memory`, `code`), project/workspace scoping, Node Inspector **subgraph drill-down** (`Focus Subgraph`, hop depth selector, `Expand Neighbors`, breadcrumb trail, inline code symbol previews), and live **physics force sliders** (`chargeStrength`, `linkDistance`, `linkStrength`, `centerStrength`, `collisionPadding`, and `Reset Forces`).
 
 ![Knowledge Graph view](screens/knowledge-graph.png)
 
@@ -32,17 +32,25 @@ Instant search across `Hybrid RRF`, `Vector DiskANN`, `Keyword FTS`, and `Graph`
 
 ![Hybrid Search view](screens/hybrid-search.png)
 
-## 5. Analytics & Live Stream
+## 5. Projects, Agents & Schedules
 
-KPI counters, a 60-day daily memory activity chart, turns and estimated token breakdown by agent, top topics, `pgvectorscale` / ONNX embedding queue health, and a real-time `/ws` activity stream.
+Create projects with nested machine workspaces (`spark-54b2`, `spark-7df1`, `MOAB`, etc.), browse uncommitted synced file trees and parsed AST symbols directly from the Brain store, launch workspace-scoped remote agent tasks and `taskgraph`-style multi-step DAG workflows (tracking `graph_hits` vs `disk_reads`), and configure recurring `cron`, `interval`, or `once` scheduled task triggers.
+
+## 6. Connectors & Typed Memories
+
+Configure and trigger ingestion connectors for **Email** (IMAP TLS, Gmail OAuth2/REST, direct `.mbox`/`.eml` upload), **Plaud** voice recordings (transcripts, summaries, action items), and **external Streamable HTTP MCP servers**. Imported records are stored with distinct `memory_type` tags and deduplicated by `(memory_type, external_id)` with automatic credential redaction (`***`).
+
+## 7. Analytics & Live Stream
+
+KPI counters, a 60-day daily memory activity chart, turns and estimated token breakdown by agent, top topics, `pgvectorscale` / CUDA / ONNX embedding queue health, and a real-time `/ws` activity stream.
 
 ![Analytics and Live Stream view](screens/analytics.png)
 
-## 6. Import, Export & Backup
+## 8. Import, Export & Backup
 
 Drag-and-drop and paste importer supporting ChatGPT (`conversations.json`), Claude JSON, Grok JSON, Markdown transcripts, and Brain JSON snapshots (`POST /api/import` up to 100 MiB by default). One-click JSON and Markdown exports default to excluding private memories, with an explicit **Include private memories** toggle when full backup is desired.
 
-## 7. Agent Setup Hub
+## 9. Agent Setup Hub
 
 Toggle between Local and Remote HTTPS URLs, issue or revoke scoped Bearer API keys (with one-time secret display substituted automatically into every preview snippet), and copy ready-to-run configs, CLI installer commands, skills, rules, and Custom Instructions for all 9 agents.
 

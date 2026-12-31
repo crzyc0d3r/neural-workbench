@@ -25,8 +25,13 @@ If the user says **`"off the record"`** or **`"don't store this"`**, the agent s
 | `memory_store_turn` | Fast non-blocking write persisting turns, rolling handoff state, and graph links | `source_agent` (required), `topic` (required), `user_message`, `assistant_message`, `thread_id`, `thread_title`, `date`, `model`, `summary`, `tags`, `pinned`, `is_private`, `handoff`, `entities`, `relations` |
 | `memory_update_handoff` | Update rolling handoff state without appending a new turn | `thread_id` (required), `title`, `summary`, `current_goal`, `key_decisions`, `open_next_steps` |
 | `memory_graph_query` | Multi-hop (`1..=3`) recursive CTE traversal returning nodes, edges, and evidence | `entity` or `node_id` or `topic` or `agent`, `depth` (default `2`), `limit` |
-| `memory_list_timeline` | Chronological listing of dates, topics, and threads with agent provenance | `date_from`, `date_to`, `topic`, `agent`, `include_private`, `limit` |
+| `memory_list_timeline` | Chronological listing of dates, topics, and threads with agent provenance | `date_from`, `date_to`, `topic`, `agent`, `memory_type`, `include_private`, `limit` |
 | `memory_manage` | Curate stored memories and threads | `action` (`pin\|unpin\|set_private\|delete_memory\|delete_thread\|merge_threads\|update_memory`), target IDs, fields |
+| `workspace_list` | List projects and nested machine workspaces stored in Brain | `project_id`, `project_slug` |
+| `workspace_sync_status` | Inspect latest snapshot manifest, file hashes, and uncommitted state of a workspace | `workspace_id` or (`project`, `workspace`) |
+| `code_graph_query` | Query the multi-language AST/symbol and file dependency graph without reading local disk | `project`, `workspace`, `symbol`, `path`, `kind`, `hops`, `limit` |
+| `code_get_file` | Retrieve indexed file content and parsed symbols directly from Brain's content-addressed store | `workspace_id` or (`project`, `workspace`), `path`, `start_line`, `end_line` |
+| `code_get_symbol` | Retrieve definition location, signature, snippet, and callers/imports of a code symbol from the graph | `symbol` (required), `project`, `workspace`, `kind`, `limit` |
 
 ## MCP prompts and resources
 

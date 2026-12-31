@@ -24,6 +24,9 @@ candle-transformers = "0.9"
 hf-hub = { version = "0.4", default-features = false, features = ["ureq", "rustls-tls"] }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

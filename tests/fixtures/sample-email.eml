@@ -1,0 +1,21 @@
+Return-Path: <elena@orbital-systems.example>
+From: Elena Rostova <elena@orbital-systems.example>
+To: Architecture Team <arch@orbital-systems.example>
+Subject: Telemetry Ring-Buffer Backpressure Incident Review
+Date: Tue, 29 Dec 2026 14:30:00 +0000
+Message-ID: <e2e-eml-single-001@brain-test.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+Team,
+
+During yesterday's 40k msg/s telemetry burst, the lock-free ring buffer hit 92% watermark before the adaptive batch flusher drained it in 18 ms.
+
+Root cause & remediation:
+- Increase WAL segment pre-allocation from 64 MB to 256 MB.
+- Emit Prometheus histogram metric `ring_buffer_stall_seconds` whenever consumer lag exceeds 10 ms.
+- Add regression test covering backpressure recovery under DiskANN indexing load.
+
+Regards,
+Elena Rostova

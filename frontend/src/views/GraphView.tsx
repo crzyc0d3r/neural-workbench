@@ -5,6 +5,10 @@ import {
   forceLink,
   forceManyBody,
   forceSimulation,
+  type ForceCenter,
+  type ForceCollide,
+  type ForceLink,
+  type ForceManyBody,
   type Simulation,
   type SimulationLinkDatum,
   type SimulationNodeDatum,
@@ -23,6 +27,13 @@ import {
   SlidersHorizontal,
   Loader2,
   Layers,
+  Focus,
+  GitBranchPlus,
+  ChevronRight,
+  RotateCcw,
+  Sliders,
+  Code2,
+  FileCode2,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { loadSampleCrossAgentMemory } from '../lib/sampleData';
@@ -38,6 +49,7 @@ import type {
   GraphNodeDetailResponse,
   GraphNodeDto,
   TopicDto,
+  WorkspaceDto,
 } from '../types/api';
 import { AgentBadge, NodeTypeBadge } from '../components/AgentBadge';
 
@@ -59,12 +71,53 @@ interface SimLink extends SimulationLinkDatum<SimNode> {
   weight: number;
 }
 
+interface ForceParams {
+  chargeStrength: number;
+  linkDistance: number;
+  linkStrength: number;
+  centerStrength: number;
+  collisionPadding: number;
+}
+
+const DEFAULT_FORCE_PARAMS: ForceParams = {
+  chargeStrength: -260,
+  linkDistance: 95,
+  linkStrength: 0.45,
+  centerStrength: 0.08,
+  collisionPadding: 12,
+};
+
+interface DrillStep {
+  id: string;
+  name: string;
+  hops: number;
+}
+
+type GraphCategory = 'all' | 'memory' | 'code';
+
 interface GraphViewProps {
   refreshSignal: number;
   onOpenThread: (threadId: string) => void;
   onNavigateImport: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', message: string) => void;
   onDataMutated: () => void;
+}
+
+function computeLayoutSpread(nodes: SimNode[]): number {
+  if (nodes.length === 0) return 0;
+  let sx = 0;
+  let sy = 0;
+  for (const n of nodes) {
+    sx += n.x;
+    sy += n.y;
+  }
+  const cx = sx / nodes.length;
+  const cy = sy / nodes.length;
+  let totalDist = 0;
+  for (const n of nodes) {
+    totalDist += Math.hypot(n.x - cx, n.y - cy);
+  }
+  return totalDist / nodes.length;
 }
 
 export function GraphView({
@@ -77,17 +130,35 @@ export function GraphView({
   const [rawNodes, setRawNodes] = useState<GraphNodeDto[]>([]);
   const [rawEdges, setRawEdges] = useState<GraphEdgeDto[]>([]);
   const [topics, setTopics] = useState<TopicDto[]>([]);
+  const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
 
-  // Filters
+  // Filters & Category
+  const [category, setCategory] = useState<GraphCategory>('all');
   const [query, setQuery] = useState('');
   const [agentFilter, setAgentFilter] = useState('');
   const [topicFilter, setTopicFilter] = useState('');
+  const [workspaceFilter, setWorkspaceFilter] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [enabledTypes, setEnabledTypes] = useState<Set<string>>(() => new Set(ALL_NODE_TYPES));
   const [showFilters, setShowFilters] = useState(false);
+
+  // Subgraph Drill-Down
+  const [drillTrail, setDrillTrail] = useState<DrillStep[]>([]);
+  const [drillHops, setDrillHops] = useState<number>(1);
+  const [expandingNeighbors, setExpandingNeighbors] = useState(false);
+
+  const activeDrillStep = drillTrail.length > 0 ? drillTrail[drillTrail.length - 1] : null;
+  const rootNodeId = activeDrillStep?.id ?? null;
+  const activeHops = activeDrillStep?.hops ?? drillHops;
+
+  // Force Simulation Controls
+  const [showForceControls, setShowForceControls] = useState(false);
+  const [forceParams, setForceParams] = useState<ForceParams>(DEFAULT_FORCE_PARAMS);
+  const forceParamsRef = useRef<ForceParams>(DEFAULT_FORCE_PARAMS);
+  forceParamsRef.current = forceParams;
 
   // Selection & Inspector
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -108,32 +179,74 @@ export function GraphView({
   const hoveredIdRef = useRef<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const searchQueryRef = useRef('');
+  const fetchGraphReqIdRef = useRef(0);
+  const inspectorReqIdRef = useRef(0);
 
   selectedIdRef.current = selectedNodeId;
   searchQueryRef.current = query.trim().toLowerCase();
 
+  const syncCanvasTelemetry = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const fp = forceParamsRef.current;
+    const nodes = simNodesRef.current;
+    const links = simLinksRef.current;
+    const alpha = simRef.current?.alpha() ?? 0;
+    const spread = computeLayoutSpread(nodes);
+
+    canvas.setAttribute('data-node-count', String(nodes.length));
+    canvas.setAttribute('data-edge-count', String(links.length));
+    canvas.setAttribute('data-force-charge', String(fp.chargeStrength));
+    canvas.setAttribute('data-force-link-distance', String(fp.linkDistance));
+    canvas.setAttribute('data-force-center', String(fp.centerStrength));
+    canvas.setAttribute('data-force-collide', String(fp.collisionPadding));
+    canvas.setAttribute('data-sim-alpha', alpha.toFixed(3));
+    canvas.setAttribute('data-layout-spread', spread.toFixed(2));
+  }, []);
+
   const fetchGraph = useCallback(async () => {
+    const reqId = ++fetchGraphReqIdRef.current;
     setLoading(true);
     try {
-      const [graphRes, topicList] = await Promise.all([
+      const [graphRes, topicList, workspaceList] = await Promise.all([
         api.getGraph({
+          category,
           agent: agentFilter || undefined,
           topic: topicFilter || undefined,
+          workspace_id: workspaceFilter || undefined,
           from: fromDate || undefined,
           to: toDate || undefined,
+          root_id: rootNodeId || undefined,
+          hops: rootNodeId ? activeHops : undefined,
           limit: 250,
         }),
         api.listTopics().catch(() => [] as TopicDto[]),
+        api.listWorkspaces().catch(() => [] as WorkspaceDto[]),
       ]);
+      if (reqId !== fetchGraphReqIdRef.current) return;
       setRawNodes(graphRes.nodes);
       setRawEdges(graphRes.edges);
       setTopics(topicList);
+      setWorkspaces(workspaceList);
     } catch (err) {
+      if (reqId !== fetchGraphReqIdRef.current) return;
       onNotify('error', err instanceof Error ? err.message : 'Failed to load knowledge graph');
     } finally {
-      setLoading(false);
+      if (reqId === fetchGraphReqIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [agentFilter, topicFilter, fromDate, toDate, onNotify]);
+  }, [
+    category,
+    agentFilter,
+    topicFilter,
+    workspaceFilter,
+    fromDate,
+    toDate,
+    rootNodeId,
+    activeHops,
+    onNotify,
+  ]);
 
   useEffect(() => {
     void fetchGraph();
@@ -155,12 +268,15 @@ export function GraphView({
   // Fetch inspector details when a node is selected
   const openInspector = useCallback(
     async (nodeId: string) => {
+      const reqId = ++inspectorReqIdRef.current;
       setSelectedNodeId(nodeId);
       setInspectorLoading(true);
       try {
         const detail = await api.getGraphNode(nodeId);
+        if (reqId !== inspectorReqIdRef.current) return;
         setInspector(detail);
       } catch {
+        if (reqId !== inspectorReqIdRef.current) return;
         const fallbackNode = rawNodes.find((n) => n.id === nodeId);
         if (fallbackNode) {
           const edges = rawEdges.filter((e) => e.source_id === nodeId || e.target_id === nodeId);
@@ -168,10 +284,19 @@ export function GraphView({
             edges.map((e) => (e.source_id === nodeId ? e.target_id : e.source_id)),
           );
           const neighbors = rawNodes.filter((n) => neighborIds.has(n.id));
-          setInspector({ node: fallbackNode, neighbors, edges, evidence_memories: [] });
+          setInspector({
+            node: fallbackNode,
+            neighbors,
+            edges,
+            evidence_memories: [],
+            code_file: null,
+            code_symbols: [],
+          });
         }
       } finally {
-        setInspectorLoading(false);
+        if (reqId === inspectorReqIdRef.current) {
+          setInspectorLoading(false);
+        }
       }
     },
     [rawNodes, rawEdges],
@@ -240,6 +365,133 @@ export function GraphView({
     };
   }, []);
 
+  // Apply live force parameters directly to the running simulation without recreating it
+  const applyForceParamsToSim = useCallback(
+    (next: ForceParams) => {
+      forceParamsRef.current = next;
+      const sim = simRef.current;
+      if (sim) {
+        const charge = sim.force('charge') as ForceManyBody<SimNode> | undefined;
+        if (charge) {
+          charge.strength(next.chargeStrength);
+        }
+
+        const link = sim.force('link') as ForceLink<SimNode, SimLink> | undefined;
+        if (link) {
+          link
+            .distance((l) => next.linkDistance + Math.max(0, 20 - (l.weight || 1) * 4))
+            .strength(next.linkStrength);
+        }
+
+        const center = sim.force('center') as ForceCenter<SimNode> | undefined;
+        if (center) {
+          center.strength(next.centerStrength);
+        }
+
+        const collide = sim.force('collide') as ForceCollide<SimNode> | undefined;
+        if (collide) {
+          collide.radius((d) => d.radius + next.collisionPadding);
+        }
+
+        sim.alpha(0.65).restart();
+      }
+      syncCanvasTelemetry();
+    },
+    [syncCanvasTelemetry],
+  );
+
+  const updateForceParam = <K extends keyof ForceParams>(key: K, value: ForceParams[K]) => {
+    const next: ForceParams = { ...forceParamsRef.current, [key]: value };
+    setForceParams(next);
+    applyForceParamsToSim(next);
+  };
+
+  const resetForceParams = () => {
+    setForceParams(DEFAULT_FORCE_PARAMS);
+    applyForceParamsToSim(DEFAULT_FORCE_PARAMS);
+  };
+
+  // Subgraph Drill-Down Actions
+  const handleFocusSubgraph = (nodeId: string, nodeName: string, hops = drillHops) => {
+    setDrillTrail((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.id === nodeId) {
+        return [...prev.slice(0, -1), { id: nodeId, name: nodeName, hops }];
+      }
+      const existingIdx = prev.findIndex((s) => s.id === nodeId);
+      if (existingIdx >= 0) {
+        return [...prev.slice(0, existingIdx), { id: nodeId, name: nodeName, hops }];
+      }
+      return [...prev, { id: nodeId, name: nodeName, hops }];
+    });
+    void openInspector(nodeId);
+  };
+
+  const handleBackToFullGraph = () => {
+    setDrillTrail([]);
+  };
+
+  const handleExpandNeighbors = async (nodeId: string) => {
+    setExpandingNeighbors(true);
+    try {
+      const res = await api.getGraph({
+        root_id: nodeId,
+        hops: 1,
+        limit: 250,
+      });
+      let addedNodes = 0;
+      let addedEdges = 0;
+
+      setRawNodes((prev) => {
+        const seen = new Set(prev.map((n) => n.id));
+        const next = [...prev];
+        for (const n of res.nodes) {
+          if (!seen.has(n.id)) {
+            seen.add(n.id);
+            next.push(n);
+            addedNodes += 1;
+          }
+        }
+        return next;
+      });
+
+      setRawEdges((prev) => {
+        const seen = new Set(prev.map((e) => e.id));
+        const next = [...prev];
+        for (const e of res.edges) {
+          if (!seen.has(e.id)) {
+            seen.add(e.id);
+            next.push(e);
+            addedEdges += 1;
+          }
+        }
+        return next;
+      });
+
+      if (addedNodes === 0 && addedEdges === 0) {
+        onNotify('info', 'All 1-hop neighbors are already visible in the graph.');
+      } else {
+        onNotify('success', `Expanded graph with ${addedNodes} node(s) and ${addedEdges} edge(s).`);
+      }
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to expand neighbors');
+    } finally {
+      setExpandingNeighbors(false);
+    }
+  };
+
+  const handleResetAllFilters = () => {
+    setCategory('all');
+    setAgentFilter('');
+    setTopicFilter('');
+    setWorkspaceFilter('');
+    setFromDate('');
+    setToDate('');
+    setQuery('');
+    setDrillTrail([]);
+    setEnabledTypes(new Set(ALL_NODE_TYPES));
+  };
+
   // Build & run d3-force simulation + Canvas 2D render loop
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -288,23 +540,25 @@ export function GraphView({
 
     simRef.current?.stop();
 
+    const fp = forceParamsRef.current;
     const simulation = forceSimulation<SimNode, SimLink>(simNodes)
       .force(
         'link',
         forceLink<SimNode, SimLink>(simLinks)
           .id((d) => d.id)
-          .distance((l) => 95 + Math.max(0, 20 - (l.weight || 1) * 4))
-          .strength(0.45),
+          .distance((l) => fp.linkDistance + Math.max(0, 20 - (l.weight || 1) * 4))
+          .strength(fp.linkStrength),
       )
-      .force('charge', forceManyBody<SimNode>().strength(-260).distanceMax(460))
-      .force('center', forceCenter(0, 0).strength(0.08))
+      .force('charge', forceManyBody<SimNode>().strength(fp.chargeStrength).distanceMax(460))
+      .force('center', forceCenter(0, 0).strength(fp.centerStrength))
       .force(
         'collide',
-        forceCollide<SimNode>().radius((d) => d.radius + 12).iterations(2),
+        forceCollide<SimNode>().radius((d) => d.radius + fp.collisionPadding).iterations(2),
       )
       .alphaDecay(0.025);
 
     simRef.current = simulation;
+    syncCanvasTelemetry();
 
     // Auto-fit once layout settles briefly
     const fitTimer = window.setTimeout(() => {
@@ -319,6 +573,7 @@ export function GraphView({
 
     const render = () => {
       animId = window.requestAnimationFrame(render);
+      syncCanvasTelemetry();
       if (!ctx || !container) return;
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -466,7 +721,7 @@ export function GraphView({
       window.cancelAnimationFrame(animId);
       simulation.stop();
     };
-  }, [visibleNodes, visibleEdges, fitToScreen]);
+  }, [visibleNodes, visibleEdges, fitToScreen, syncCanvasTelemetry]);
 
   // Coordinate helper: screen -> graph world space
   const screenToWorld = (clientX: number, clientY: number) => {
@@ -620,7 +875,28 @@ export function GraphView({
     }
   };
 
-  const isEmpty = !loading && rawNodes.length === 0;
+  const hasActiveFilters =
+    category !== 'all' ||
+    Boolean(agentFilter) ||
+    Boolean(topicFilter) ||
+    Boolean(workspaceFilter) ||
+    Boolean(fromDate) ||
+    Boolean(toDate) ||
+    Boolean(rootNodeId) ||
+    enabledTypes.size < ALL_NODE_TYPES.length;
+
+  const isTrulyEmptyUnfiltered =
+    !loading &&
+    rawNodes.length === 0 &&
+    category === 'all' &&
+    !agentFilter &&
+    !topicFilter &&
+    !workspaceFilter &&
+    !fromDate &&
+    !toDate &&
+    !rootNodeId;
+
+  const isFilteredEmpty = !loading && !isTrulyEmptyUnfiltered && visibleNodes.length === 0;
 
   return (
     <div className="flex flex-col h-full w-full overflow-hidden">
@@ -636,9 +912,57 @@ export function GraphView({
                 {visibleNodes.length} nodes · {visibleEdges.length} relations · Canvas 2D physics
               </p>
             </div>
+
+            {/* Category Segmented Control */}
+            <div
+              className="inline-flex items-center rounded-lg bg-[#090d16] border border-slate-800 p-0.5"
+              role="group"
+              aria-label="Graph Category"
+            >
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'memory', label: 'Memories' },
+                  { id: 'code', label: 'Code' },
+                ] as const
+              ).map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  data-testid={`graph-category-${cat.id}`}
+                  onClick={() => setCategory(cat.id)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                    category === cat.id
+                      ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/35'
+                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Optional Workspace Quick Filter */}
+            {workspaces.length > 0 && (
+              <select
+                value={workspaceFilter}
+                onChange={(e) => setWorkspaceFilter(e.target.value)}
+                data-testid="graph-workspace-filter"
+                className="rounded-lg bg-[#090d16] border border-slate-800 px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-500/60 max-w-[170px]"
+                title="Filter by Workspace"
+              >
+                <option value="">All Workspaces</option>
+                {workspaces.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.project_name ? `${w.project_name} / ` : ''}
+                    {w.name} ({w.machine_name})
+                  </option>
+                ))}
+              </select>
+            )}
+
             {/* Search/Highlight */}
             <div className="relative">
               <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -647,15 +971,29 @@ export function GraphView({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Highlight node..."
-                className="w-44 sm:w-52 rounded-lg bg-[#090d16] border border-slate-800 focus:border-cyan-500/60 focus:outline-none pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                className="w-40 sm:w-48 rounded-lg bg-[#090d16] border border-slate-800 focus:border-cyan-500/60 focus:outline-none pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
               />
             </div>
 
             <button
               type="button"
+              data-testid="toggle-force-controls"
+              onClick={() => setShowForceControls((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                showForceControls
+                  ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200'
+                  : 'bg-[#111827] border-slate-800 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Sliders className="h-3.5 w-3.5" />
+              <span>Forces</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowFilters((v) => !v)}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
-                showFilters || agentFilter || topicFilter || fromDate || toDate
+                showFilters || agentFilter || topicFilter || fromDate || toDate || workspaceFilter
                   ? 'bg-cyan-500/15 border-cyan-400/35 text-cyan-200'
                   : 'bg-[#111827] border-slate-800 text-slate-300 hover:bg-slate-800'
               }`}
@@ -747,21 +1085,64 @@ export function GraphView({
               />
             </div>
 
-            {(agentFilter || topicFilter || fromDate || toDate || query) && (
+            {hasActiveFilters && (
               <button
                 type="button"
-                onClick={() => {
-                  setAgentFilter('');
-                  setTopicFilter('');
-                  setFromDate('');
-                  setToDate('');
-                  setQuery('');
-                }}
+                onClick={handleResetAllFilters}
                 className="text-xs text-cyan-300 hover:text-cyan-200 px-2 py-1 cursor-pointer"
               >
-                Reset filters
+                Reset Filters
               </button>
             )}
+          </div>
+        )}
+
+        {/* Drill-Down Breadcrumb Bar */}
+        {drillTrail.length > 0 && (
+          <div
+            data-testid="drill-breadcrumb-bar"
+            className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70"
+          >
+            <div className="flex flex-wrap items-center gap-1 text-xs">
+              <button
+                type="button"
+                onClick={handleBackToFullGraph}
+                className="px-2 py-0.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-cyan-300 font-medium cursor-pointer"
+              >
+                Full Graph
+              </button>
+              {drillTrail.map((step, idx) => {
+                const isLast = idx === drillTrail.length - 1;
+                return (
+                  <span key={`${step.id}-${idx}`} className="inline-flex items-center gap-1">
+                    <ChevronRight className="h-3.5 w-3.5 text-slate-600" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrillTrail((prev) => prev.slice(0, idx + 1));
+                        void openInspector(step.id);
+                      }}
+                      className={`px-2 py-0.5 rounded-md text-xs transition-colors cursor-pointer ${
+                        isLast
+                          ? 'bg-cyan-500/20 border border-cyan-400/35 text-cyan-200 font-semibold'
+                          : 'bg-slate-800/50 hover:bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {step.name}
+                      <span className="ml-1 text-[10px] text-slate-400">({step.hops}h)</span>
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={handleBackToFullGraph}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-200 cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Back to Full Graph</span>
+            </button>
           </div>
         )}
 
@@ -795,7 +1176,7 @@ export function GraphView({
 
       {/* Main Canvas + Inspector */}
       <div className="relative flex-1 overflow-hidden neural-grid" ref={containerRef}>
-        {isEmpty ? (
+        {isTrulyEmptyUnfiltered ? (
           <div className="absolute inset-0 flex items-center justify-center p-6">
             <div className="max-w-lg w-full rounded-2xl bg-[#111827]/90 backdrop-blur-md border border-slate-800 p-8 text-center shadow-2xl">
               <div className="mx-auto h-12 w-12 rounded-2xl bg-gradient-to-br from-cyan-500/20 to-indigo-500/20 border border-cyan-400/30 flex items-center justify-center mb-4">
@@ -834,6 +1215,29 @@ export function GraphView({
               </div>
             </div>
           </div>
+        ) : isFilteredEmpty ? (
+          <div className="absolute inset-0 flex items-center justify-center p-6">
+            <div className="max-w-md w-full rounded-2xl bg-[#111827]/95 backdrop-blur-md border border-slate-800 p-6 text-center shadow-2xl space-y-3">
+              <h2 className="text-sm font-semibold text-slate-100">
+                No graph nodes match active filters
+              </h2>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                {category === 'code'
+                  ? 'No code files or AST symbols matched the current workspace/filter selection.'
+                  : 'Try relaxing the category, agent, topic, workspace, or node type filters.'}
+              </p>
+              <div className="pt-2 flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleResetAllFilters}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs px-4 py-2 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Reset Filters</span>
+                </button>
+              </div>
+            </div>
+          </div>
         ) : (
           <>
             <canvas
@@ -846,8 +1250,138 @@ export function GraphView({
                 hoveredIdRef.current = null;
                 setHoveredNode(null);
               }}
+              data-node-count={visibleNodes.length}
+              data-edge-count={visibleEdges.length}
+              data-force-charge={forceParams.chargeStrength}
+              data-force-link-distance={forceParams.linkDistance}
+              data-force-center={forceParams.centerStrength}
+              data-force-collide={forceParams.collisionPadding}
+              data-sim-alpha={(simRef.current?.alpha() ?? 0).toFixed(3)}
+              data-layout-spread={computeLayoutSpread(simNodesRef.current).toFixed(2)}
               className="block w-full h-full cursor-grab active:cursor-grabbing touch-none"
             />
+
+            {/* Floating Force Controls Panel */}
+            {showForceControls && (
+              <div
+                data-testid="force-controls-panel"
+                className="absolute top-3 left-3 z-20 w-72 rounded-2xl bg-[#0e1422]/95 backdrop-blur-xl border border-slate-700/80 p-4 shadow-2xl space-y-3.5"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Sliders className="h-3.5 w-3.5 text-indigo-300" />
+                    <h3 className="text-xs font-semibold text-slate-100">Force Simulation</h3>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={resetForceParams}
+                      className="text-[11px] font-medium text-cyan-300 hover:text-cyan-200 px-1.5 py-0.5 rounded hover:bg-slate-800 cursor-pointer"
+                    >
+                      Reset Forces
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowForceControls(false)}
+                      className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-3 text-[11px]">
+                  <label className="block space-y-1">
+                    <div className="flex items-center justify-between text-slate-300">
+                      <span>Charge Repulsion</span>
+                      <span className="font-mono text-cyan-300">{forceParams.chargeStrength}</span>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="force-slider-charge"
+                      min={-800}
+                      max={-20}
+                      step={10}
+                      value={forceParams.chargeStrength}
+                      onChange={(e) => updateForceParam('chargeStrength', Number(e.target.value))}
+                      className="w-full accent-cyan-400 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <div className="flex items-center justify-between text-slate-300">
+                      <span>Link Distance</span>
+                      <span className="font-mono text-cyan-300">{forceParams.linkDistance}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="force-slider-link-distance"
+                      min={30}
+                      max={260}
+                      step={5}
+                      value={forceParams.linkDistance}
+                      onChange={(e) => updateForceParam('linkDistance', Number(e.target.value))}
+                      className="w-full accent-cyan-400 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <div className="flex items-center justify-between text-slate-300">
+                      <span>Link Strength</span>
+                      <span className="font-mono text-cyan-300">
+                        {forceParams.linkStrength.toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="force-slider-link-strength"
+                      min={0.05}
+                      max={1.0}
+                      step={0.05}
+                      value={forceParams.linkStrength}
+                      onChange={(e) => updateForceParam('linkStrength', Number(e.target.value))}
+                      className="w-full accent-cyan-400 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <div className="flex items-center justify-between text-slate-300">
+                      <span>Center Gravity</span>
+                      <span className="font-mono text-cyan-300">
+                        {forceParams.centerStrength.toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="force-slider-center"
+                      min={0.0}
+                      max={0.4}
+                      step={0.02}
+                      value={forceParams.centerStrength}
+                      onChange={(e) => updateForceParam('centerStrength', Number(e.target.value))}
+                      className="w-full accent-cyan-400 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <div className="flex items-center justify-between text-slate-300">
+                      <span>Collision Padding</span>
+                      <span className="font-mono text-cyan-300">{forceParams.collisionPadding}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="force-slider-collide"
+                      min={0}
+                      max={36}
+                      step={1}
+                      value={forceParams.collisionPadding}
+                      onChange={(e) => updateForceParam('collisionPadding', Number(e.target.value))}
+                      className="w-full accent-cyan-400 cursor-pointer"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
 
             {/* Hover Tooltip */}
             {hoveredNode && (
@@ -879,7 +1413,9 @@ export function GraphView({
 
             {/* Loading Pill */}
             {loading && (
-              <div className="absolute top-3 left-3 z-10 inline-flex items-center gap-2 rounded-lg bg-[#111827]/90 border border-slate-800 px-3 py-1.5 text-xs text-slate-300">
+              <div
+                className={`absolute ${showForceControls ? 'bottom-3 left-3' : 'top-3 left-3'} z-10 inline-flex items-center gap-2 rounded-lg bg-[#111827]/90 border border-slate-800 px-3 py-1.5 text-xs text-slate-300`}
+              >
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
                 <span>Syncing graph...</span>
               </div>
@@ -889,7 +1425,10 @@ export function GraphView({
 
         {/* Slide-Over Node Inspector Drawer */}
         {selectedNodeId && (
-          <aside className="absolute top-0 right-0 bottom-0 z-30 w-full max-w-sm bg-[#0e1422]/96 backdrop-blur-xl border-l border-slate-800 shadow-2xl flex flex-col overflow-hidden">
+          <aside
+            data-testid="graph-node-inspector"
+            className="absolute top-0 right-0 bottom-0 z-30 w-full max-w-sm bg-[#0e1422]/96 backdrop-blur-xl border-l border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+          >
             <div className="flex items-start justify-between gap-3 px-4 py-3.5 border-b border-slate-800/80">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -924,6 +1463,53 @@ export function GraphView({
                 </div>
               ) : inspector ? (
                 <>
+                  {/* Subgraph Drill-Down Controls */}
+                  <div className="rounded-xl bg-[#111827] border border-slate-800/80 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Subgraph Drill-Down
+                      </span>
+                      <select
+                        aria-label="Subgraph hops"
+                        data-testid="drill-hops-select"
+                        value={drillHops}
+                        onChange={(e) => setDrillHops(Number(e.target.value))}
+                        className="rounded-md bg-[#090d16] border border-slate-700 px-2 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-cyan-500/60"
+                      >
+                        <option value={1}>1 hop</option>
+                        <option value={2}>2 hops</option>
+                        <option value={3}>3 hops</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        data-testid="drill-focus-subgraph"
+                        onClick={() =>
+                          handleFocusSubgraph(inspector.node.id, inspector.node.name, drillHops)
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/35 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-200 transition-colors cursor-pointer"
+                      >
+                        <Focus className="h-3.5 w-3.5" />
+                        <span>Focus Subgraph</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="drill-expand-neighbors"
+                        disabled={expandingNeighbors}
+                        onClick={() => void handleExpandNeighbors(inspector.node.id)}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-60 border border-slate-700 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors cursor-pointer"
+                      >
+                        {expandingNeighbors ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+                        ) : (
+                          <GitBranchPlus className="h-3.5 w-3.5 text-cyan-300" />
+                        )}
+                        <span>Expand Neighbors</span>
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Description */}
                   {inspector.node.description && (
                     <div>
@@ -933,6 +1519,58 @@ export function GraphView({
                       <p className="text-xs text-slate-300 leading-relaxed bg-[#111827] border border-slate-800/80 rounded-xl p-3">
                         {inspector.node.description}
                       </p>
+                    </div>
+                  )}
+
+                  {/* Code File & AST Symbols Inspector Block */}
+                  {(inspector.code_file ||
+                    (inspector.code_symbols && inspector.code_symbols.length > 0)) && (
+                    <div data-testid="inspector-code-context" className="space-y-2.5">
+                      <h4 className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                        <Code2 className="h-3.5 w-3.5 text-cyan-400" />
+                        <span>Code Context</span>
+                      </h4>
+
+                      {inspector.code_file && (
+                        <div className="rounded-xl bg-[#090d16] border border-slate-800 overflow-hidden">
+                          <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800/80 bg-[#111827]">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <FileCode2 className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+                              <span className="font-mono text-[11px] text-slate-200 truncate">
+                                {inspector.code_file.file_path}
+                              </span>
+                            </div>
+                            <span className="text-[10px] text-slate-400 shrink-0">
+                              {inspector.code_file.language} · {inspector.code_file.line_count}L
+                            </span>
+                          </div>
+                          <pre className="p-3 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-48 leading-relaxed">
+                            {inspector.code_file.content_preview}
+                          </pre>
+                        </div>
+                      )}
+
+                      {inspector.code_symbols && inspector.code_symbols.length > 0 && (
+                        <div className="rounded-xl bg-[#111827] border border-slate-800/80 divide-y divide-slate-800/60 max-h-52 overflow-y-auto">
+                          {inspector.code_symbols.map((sym) => (
+                            <div key={sym.id} className="px-3 py-2 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-mono font-semibold text-lime-300 truncate">
+                                  {sym.qualified_name}
+                                </span>
+                                <span className="text-[10px] text-slate-400 shrink-0">
+                                  {sym.symbol_kind} · L{sym.start_line}-{sym.end_line}
+                                </span>
+                              </div>
+                              {sym.signature && (
+                                <div className="text-[10px] font-mono text-slate-400 truncate">
+                                  {sym.signature}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -980,7 +1618,11 @@ export function GraphView({
                               type="button"
                               onClick={() => {
                                 focusNode(nb.id);
-                                void openInspector(nb.id);
+                                if (drillTrail.length > 0) {
+                                  handleFocusSubgraph(nb.id, nb.name, drillHops);
+                                } else {
+                                  void openInspector(nb.id);
+                                }
                               }}
                               className="w-full flex items-center justify-between gap-2 rounded-xl bg-[#111827] hover:bg-slate-800/80 border border-slate-800/80 px-3 py-2 text-left transition-colors cursor-pointer"
                             >

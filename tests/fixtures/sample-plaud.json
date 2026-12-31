@@ -1,0 +1,50 @@
+{
+  "recording_id": "plaud-rec-20261229-arch-sync",
+  "title": "Distributed Code Graph & Uncommitted Workspace Sync Architecture Review",
+  "recorded_at": "2026-12-29T18:15:00Z",
+  "duration_seconds": 1245,
+  "speakers": [
+    {
+      "id": "spk_1",
+      "name": "Maya Lin",
+      "role": "Staff Systems Architect"
+    },
+    {
+      "id": "spk_2",
+      "name": "Devon Patel",
+      "role": "Principal Infrastructure Engineer"
+    }
+  ],
+  "summary": "Reviewed cross-machine uncommitted workspace synchronization between spark-7df1 and MOAB, confirming content-addressed SHA-256 blobs and graph-first AST symbol retrieval reduce redundant disk reads by over 80%.",
+  "highlights": [
+    "Content-addressed code_blobs deduplicate identical uncommitted files across spark-54b2, spark-7df1, and MOAB.",
+    "Agents querying code_get_file and code_get_symbol avoid local disk I/O when workspaces are already indexed.",
+    "Task-graph scheduler uses FOR UPDATE SKIP LOCKED so concurrent workers never double-dispatch due jobs."
+  ],
+  "action_items": [
+    "Enable incremental snapshot diffs in brain-sync.mjs for large monorepos",
+    "Add Playwright verification for interactive Knowledge Graph force sliders",
+    "Verify zero data loss on brain_pgdata volume during rolling container rebuild"
+  ],
+  "tags": ["architecture", "code-graph", "workspace-sync", "taskgraph"],
+  "transcript": [
+    {
+      "speaker": "Maya Lin",
+      "start_sec": 0,
+      "end_sec": 42,
+      "text": "Let's finalize the uncommitted code sync flow between spark-7df1 and MOAB before our live spark-54b2 deployment."
+    },
+    {
+      "speaker": "Devon Patel",
+      "start_sec": 43,
+      "end_sec": 98,
+      "text": "Each pushed file is hashed with SHA-256 into code_blobs and parsed into code_symbols plus graph_nodes, so brain_graph_agent reads directly from Postgres with zero disk reads."
+    },
+    {
+      "speaker": "Maya Lin",
+      "start_sec": 99,
+      "end_sec": 154,
+      "text": "Great. Make sure we also expose charge repulsion, link distance, and collision padding controls on the Knowledge Graph canvas."
+    }
+  ]
+}

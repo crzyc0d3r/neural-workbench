@@ -1,6 +1,8 @@
 mod api;
 mod auth;
+mod code_parser;
 mod config;
+mod connectors;
 mod core;
 mod db;
 mod embeddings;
@@ -9,7 +11,9 @@ mod import_export;
 mod mcp;
 mod models;
 mod oauth;
+mod taskgraph;
 mod worker;
+mod workspaces;
 mod ws;
 
 use axum::{
@@ -19,17 +23,18 @@ use axum::{
     Router,
 };
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify, RwLock};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use uuid::Uuid;
 
 use crate::{
     auth::WsTicketStore,
@@ -46,6 +51,7 @@ pub struct AppState {
     pub worker_notify: Arc<Notify>,
     pub ws: WsHub,
     pub ws_tickets: WsTicketStore,
+    pub task_cancels: Arc<RwLock<HashMap<Uuid, watch::Sender<bool>>>>,
 }
 
 fn build_cors_layer(config: &Config) -> CorsLayer {
@@ -128,11 +134,13 @@ async fn main() -> anyhow::Result<()> {
         worker_notify: Arc::new(Notify::new()),
         ws: WsHub::new(256),
         ws_tickets: WsTicketStore::default(),
+        task_cancels: Arc::new(RwLock::new(HashMap::new())),
         config: config.clone(),
     });
 
     state.embeddings.probe_startup_device().await;
     worker::spawn_background_worker(state.clone());
+    taskgraph::spawn_scheduler(state.clone());
 
     let cors = build_cors_layer(&config);
     let import_limit_bytes = config.import_max_body_mb.saturating_mul(1024 * 1024);
@@ -149,6 +157,13 @@ async fn main() -> anyhow::Result<()> {
     let import_routes = Router::new()
         .route("/api/import", post(import_export::import_handler))
         .route("/api/restore", post(import_export::restore_handler))
+        .route(
+            "/api/workspaces/{id}/push",
+            post(workspaces::push_workspace_handler),
+        )
+        .route("/api/ingest/email", post(connectors::ingest_email_handler))
+        .route("/api/ingest/plaud", post(connectors::ingest_plaud_handler))
+        .route("/api/ingest/mcp", post(connectors::ingest_mcp_handler))
         .layer(DefaultBodyLimit::max(import_limit_bytes));
 
     let mut app = Router::new()
@@ -216,7 +231,91 @@ async fn main() -> anyhow::Result<()> {
         // Search & Analytics
         .route("/api/search", post(api::search_handler))
         .route("/api/analytics", get(api::analytics_handler))
-        // Export + Large-Body Import/Restore
+        // R1: Projects, Workspaces, Uncommitted Code Sync & Code Graph
+        .route(
+            "/api/projects",
+            get(workspaces::list_projects_handler).post(workspaces::create_project_handler),
+        )
+        .route(
+            "/api/projects/{id}",
+            get(workspaces::get_project_handler)
+                .patch(workspaces::patch_project_handler)
+                .delete(workspaces::delete_project_handler),
+        )
+        .route(
+            "/api/projects/{id}/workspaces",
+            post(workspaces::create_workspace_handler),
+        )
+        .route("/api/workspaces", get(workspaces::list_workspaces_handler))
+        .route(
+            "/api/workspaces/{id}",
+            get(workspaces::get_workspace_handler).delete(workspaces::delete_workspace_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/pull",
+            get(workspaces::pull_workspace_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/sync-from/{source_id}",
+            post(workspaces::sync_workspace_from_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/snapshots",
+            get(workspaces::list_workspace_snapshots_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/files",
+            get(workspaces::list_workspace_files_handler),
+        )
+        .route("/api/code/file", get(workspaces::get_code_file_handler))
+        .route("/api/code/search", get(workspaces::search_code_handler))
+        // R3: Workflows, Remote Agents & Scheduled Tasks
+        .route(
+            "/api/workflows",
+            get(taskgraph::list_workflows_handler).post(taskgraph::create_workflow_handler),
+        )
+        .route(
+            "/api/workflows/{id}",
+            get(taskgraph::get_workflow_handler).delete(taskgraph::delete_workflow_handler),
+        )
+        .route(
+            "/api/workflows/{id}/run",
+            post(taskgraph::run_workflow_handler),
+        )
+        .route("/api/agents/run", post(taskgraph::run_agent_handler))
+        .route("/api/runs", get(taskgraph::list_runs_handler))
+        .route("/api/runs/{id}", get(taskgraph::get_run_handler))
+        .route("/api/runs/{id}/cancel", post(taskgraph::cancel_run_handler))
+        .route(
+            "/api/schedules",
+            get(taskgraph::list_schedules_handler).post(taskgraph::create_schedule_handler),
+        )
+        .route(
+            "/api/schedules/{id}",
+            patch(taskgraph::patch_schedule_handler).delete(taskgraph::delete_schedule_handler),
+        )
+        .route(
+            "/api/schedules/{id}/trigger",
+            post(taskgraph::trigger_schedule_handler),
+        )
+        // R4: Ingestion Connectors & Typed Memory Ingestion
+        .route(
+            "/api/connectors",
+            get(connectors::list_connectors_handler).post(connectors::create_connector_handler),
+        )
+        .route(
+            "/api/connectors/{id}",
+            patch(connectors::patch_connector_handler).delete(connectors::delete_connector_handler),
+        )
+        .route(
+            "/api/connectors/{id}/sync",
+            post(connectors::sync_connector_handler),
+        )
+        .route(
+            "/api/connectors/{id}/runs",
+            get(connectors::list_connector_runs_handler),
+        )
+        // Export + Large-Body Import/Restore/Push/Ingest
         .route("/api/export", get(import_export::export_handler))
         .merge(import_routes)
         // Setup Hub configs
