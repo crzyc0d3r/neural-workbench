@@ -24,6 +24,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
@@ -478,6 +479,10 @@ async function suitePostgresDiskann() {
       "idx_scheduled_tasks_due",
       "idx_ingestion_connectors_type",
       "idx_ingestion_runs_connector",
+      // R6 canonical indexes (Workflow Builder)
+      "idx_workflows_category",
+      "idx_workflow_model_providers_kind",
+      "idx_workflow_templates_category",
     ];
 
     const idxOut = runDockerPsql(
@@ -1315,21 +1320,62 @@ async function suiteRestAndImportExport() {
       expectedStatus: 400,
     });
 
-    const beforeStatus = (await httpJson("/api/status", { expectedStatus: 200 })).json.counts;
+    // Idempotent restore of live-exported E2E run subset (verifies zero duplicates across
+    // topics/threads/memories/graph_nodes/graph_edges/memory_entities without churning 67k+ live rows
+    // or racing concurrent user Brain MCP turns on the host)
+    const runThreadIds = new Set(
+      (jsonExp.json.threads || [])
+        .filter((th) => th.id === ctx.quantumThreadId || String(th.title || "").includes(RUN_ID))
+        .map((th) => th.id)
+    );
+    const subsetThreads = (jsonExp.json.threads || []).filter((th) => runThreadIds.has(th.id));
+    const subsetMemories = (jsonExp.json.memories || []).filter((m) => runThreadIds.has(m.thread_id));
+    const runTopicIds = new Set(
+      [...subsetThreads.map((th) => th.topic_id), ...subsetMemories.map((m) => m.topic_id)].filter(Boolean)
+    );
+    const subsetTopics = (jsonExp.json.topics || []).filter((tp) => runTopicIds.has(tp.id));
+    const subsetMemIds = new Set(subsetMemories.map((m) => m.id));
+    const subsetMemEntities = (jsonExp.json.memory_entities || []).filter((me) => subsetMemIds.has(me.memory_id));
+    const subsetNodeIds = new Set(subsetMemEntities.map((me) => me.node_id));
+    const subsetNodes = (jsonExp.json.graph_nodes || []).filter((n) => subsetNodeIds.has(n.id));
+    const subsetEdges = (jsonExp.json.graph_edges || []).filter(
+      (e) => subsetNodeIds.has(e.source_id) && subsetNodeIds.has(e.target_id)
+    );
+    assert.ok(
+      subsetThreads.length >= 2 && subsetMemories.length >= 3,
+      `Expected live export subset for run ${RUN_ID} to include >=2 threads & >=3 memories`
+    );
 
-    // Idempotent restore of live export
+    const preRestoreCounts = new Map();
+    for (const th of subsetThreads) {
+      const detail = await httpJson(`/api/threads/${th.id}`, { expectedStatus: 200 });
+      preRestoreCounts.set(th.id, (detail.json?.memories || []).length);
+    }
+
     await httpJson("/api/restore", {
       method: "POST",
-      body: jsonExp.json,
+      body: {
+        format: jsonExp.json.format || "brain_json",
+        version: jsonExp.json.version || "1.0",
+        topics: subsetTopics,
+        threads: subsetThreads,
+        memories: subsetMemories,
+        graph_nodes: subsetNodes,
+        graph_edges: subsetEdges,
+        memory_entities: subsetMemEntities,
+      },
       expectedStatus: 200,
     });
 
-    const afterIdempotent = (await httpJson("/api/status", { expectedStatus: 200 })).json.counts;
-    assert.equal(
-      afterIdempotent.memories,
-      beforeStatus.memories,
-      `Idempotent restore duplicated memories: before=${beforeStatus.memories}, after=${afterIdempotent.memories}`
-    );
+    for (const [tid, beforeLen] of preRestoreCounts.entries()) {
+      const detail = await httpJson(`/api/threads/${tid}`, { expectedStatus: 200 });
+      const afterLen = (detail.json?.memories || []).length;
+      assert.equal(
+        afterLen,
+        beforeLen,
+        `Idempotent restore duplicated memories on thread ${tid}: before=${beforeLen}, after=${afterLen}`
+      );
+    }
 
     // Restore static fixture brain-backup-sample.json
     const backupFixture = JSON.parse(
@@ -2353,7 +2399,7 @@ async function suiteR2BrowserGraphControls() {
   const chromium = playwrightMod.chromium || playwrightMod.default?.chromium;
   assert.ok(chromium, "Playwright module missing chromium export");
 
-  await runTest("Chromium Knowledge Graph inspector, Focus Subgraph, Expand Neighbors, Force Sliders & R1/R4 views", async () => {
+  await runTest("Chromium Dual-Theme Studio (Daylight->Graphite), Dashboard, Visual Workflows, M365 Wizard, Workspaces, Conversations & Graph Forces", async () => {
     let browser;
     try {
       browser = await chromium.launch({ headless: true });
@@ -2364,11 +2410,24 @@ async function suiteR2BrowserGraphControls() {
       browser = await chromium.launch({ headless: true, executablePath: fallbackBin });
     }
 
+    const defaultShotDir = "/home/shlbnd/.gemini/antigravity/brain/9c712a7b-7781-4935-b569-f03a42699885";
+    const screenshotDir =
+      process.env.BRAIN_SCREENSHOT_DIR || (fs.existsSync(defaultShotDir) ? defaultShotDir : null);
+
+    async function saveShot(page, filename) {
+      if (!screenshotDir) return;
+      await page.screenshot({ path: path.join(screenshotDir, filename), fullPage: false });
+    }
+
     const consoleErrors = [];
     const pageErrors = [];
+    const failedHttpRequests = [];
 
     try {
-      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        deviceScaleFactor: 2,
+      });
       if (ctx.bearerToken) {
         await context.addInitScript((tok) => {
           localStorage.setItem("brain_auth_token", tok);
@@ -2382,9 +2441,139 @@ async function suiteR2BrowserGraphControls() {
           consoleErrors.push(msg.text());
         }
       });
+      page.on("response", (res) => {
+        const url = res.url();
+        if (url.startsWith(BRAIN_URL) && res.status() >= 400) {
+          failedHttpRequests.push(`${res.status()} ${res.request().method()} ${url}`);
+        }
+      });
+
+      const clickSidebarItem = async (...labels) => {
+        for (const label of labels) {
+          const loc = page
+            .locator(`aside button:has-text("${label}"), nav button:has-text("${label}"), button:has-text("${label}")`)
+            .first();
+          if (await loc.isVisible().catch(() => false)) {
+            await loc.click();
+            await page.waitForTimeout(550);
+            return label;
+          }
+        }
+        throw new Error(`Sidebar navigation button not found for any of: ${labels.join(", ")}`);
+      };
 
       await page.goto(BRAIN_URL, { waitUntil: "networkidle", timeout: 30000 });
+      await page.waitForTimeout(650);
 
+      // 1. Assert default Crisp Daylight (data-theme="light") on boot
+      const initialTheme = await page.evaluate(() => document.documentElement.getAttribute("data-theme"));
+      assert.equal(
+        initialTheme,
+        "light",
+        `Expected default Crisp Daylight theme (data-theme="light") on boot, got "${initialTheme}"`
+      );
+
+      // 2. Dashboard View (default landing or click Dashboard)
+      await clickSidebarItem("Dashboard");
+      await page.waitForTimeout(450);
+      const dashText = (await page.locator("body").innerText()).toLowerCase();
+      assert.ok(
+        dashText.includes("memor") && (dashText.includes("goal") || dashText.includes("continue") || dashText.includes("decision") || dashText.includes("dashboard")),
+        "Executive Dashboard view did not render expected sections"
+      );
+      await saveShot(page, "v3-01-dashboard-light.png");
+
+      // 3. Workflows & Agents (Visual Step Builder + Starter Templates, no raw JSON forced)
+      await clickSidebarItem("Workflows & Agents", "Workflows");
+      await page.waitForTimeout(500);
+      const wfText = (await page.locator("body").innerText()).toLowerCase();
+      assert.ok(
+        wfText.includes("workflow") && (wfText.includes("template") || wfText.includes("step") || wfText.includes("schedule")),
+        "Visual Workflows Studio did not render expected sections"
+      );
+      // Verify no visible raw JSON textarea with `"graph_spec"` or `"depends_on"` is forced on default view
+      const visibleRawJsonArea = await page.evaluate(() => {
+        const areas = Array.from(document.querySelectorAll("textarea"));
+        return areas.some((ta) => {
+          const style = window.getComputedStyle(ta);
+          const visible = style.display !== "none" && style.visibility !== "hidden" && ta.offsetHeight > 0;
+          const val = `${ta.value} ${ta.placeholder}`;
+          return visible && (val.includes('"depends_on"') || val.includes('"node_type"'));
+        });
+      });
+      assert.equal(visibleRawJsonArea, false, "WorkflowsView still exposes a raw JSON DAG textarea by default!");
+      await saveShot(page, "v3-02-workflows-light.png");
+
+      // 4. Email & Connectors (Zero-Azure-ID M365 modal + 2-field Gmail modal)
+      await clickSidebarItem("Email & Connectors", "Connectors");
+      await page.waitForTimeout(500);
+      const connText = (await page.locator("body").innerText()).toLowerCase();
+      assert.ok(
+        connText.includes("microsoft 365") && connText.includes("gmail"),
+        "ConnectorsView missing Microsoft 365 or Google Gmail cards"
+      );
+
+      // 4a. Open Connect Microsoft 365 modal & assert ZERO Azure Client ID / Tenant ID fields visible by default
+      const m365Btn = page
+        .locator('[data-testid="featured-card-m365"] button:has-text("Connect Microsoft 365"), button:has-text("Connect Microsoft 365")')
+        .first();
+      await m365Btn.click();
+      const m365Modal = page.locator('[data-testid="m365-wizard-modal"]');
+      await m365Modal.waitFor({ state: "visible", timeout: 5000 });
+      await page.waitForTimeout(350);
+
+      const m365SignInVisible = await page.locator('[data-testid="m365-start-device-btn"]').isVisible();
+      const m365ClientIdVisible = await page.locator('[data-testid="m365-client-id-input"]').isVisible();
+      const m365TenantIdVisible = await page.locator('[data-testid="m365-tenant-id-input"]').isVisible();
+      assert.equal(m365SignInVisible, true, "Connect Microsoft 365 modal missing primary 'Sign in with Microsoft 365' button");
+      assert.equal(m365ClientIdVisible, false, "Connect Microsoft 365 modal should NOT expose Azure Client ID field by default");
+      assert.equal(m365TenantIdVisible, false, "Connect Microsoft 365 modal should NOT expose Entra Tenant ID field by default");
+      await saveShot(page, "g4-03-m365-zero-id-modal.png");
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(250);
+
+      // 4b. Open Connect Gmail modal & assert 2-field Gmail Address + App Password (zero raw token textboxes)
+      const gmailBtn = page
+        .locator('[data-testid="featured-card-gmail"] button:has-text("Connect Gmail"), button:has-text("Connect Gmail")')
+        .first();
+      await gmailBtn.click();
+      const gmailModal = page.locator('[data-testid="gmail-wizard-modal"]');
+      await gmailModal.waitFor({ state: "visible", timeout: 5000 });
+      await page.waitForTimeout(350);
+
+      const gmailModalText = (await gmailModal.innerText()).toLowerCase();
+      assert.ok(
+        gmailModalText.includes("gmail address") && gmailModalText.includes("app password"),
+        "Connect Gmail modal missing 2-field Gmail Address + Google App Password form"
+      );
+      assert.ok(
+        !gmailModalText.includes("refresh token") && !gmailModalText.includes("access token"),
+        "Connect Gmail modal still exposes raw OAuth token fields!"
+      );
+      await saveShot(page, "g4-04-gmail-simple-modal.png");
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(250);
+
+      // 5. Workspaces & Code
+      await clickSidebarItem("Workspaces & Code", "Projects");
+      await page.waitForTimeout(500);
+      const projectsText = (await page.locator("body").innerText()).toLowerCase();
+      assert.ok(
+        projectsText.includes("workspace") || projectsText.includes("project"),
+        "Workspaces & Code view did not render"
+      );
+
+      // 6. Conversations (Threads & Handoff)
+      await clickSidebarItem("Conversations", "Threads");
+      await page.waitForTimeout(550);
+      const threadsText = (await page.locator("body").innerText()).toLowerCase();
+      assert.ok(
+        threadsText.includes("handoff") || threadsText.includes("conversation") || threadsText.includes("thread"),
+        "Conversations view did not render"
+      );
+
+      // 7. Full-Bleed Knowledge Graph (Floating Search/Filters, Auto-Labeled Hubs, Hide Isolated ON, Bottom-Right Dock)
+      await clickSidebarItem("Knowledge Graph");
       const canvas = page.locator("canvas[data-node-count]");
       await canvas.waitFor({ state: "visible", timeout: 15000 });
 
@@ -2398,12 +2587,32 @@ async function suiteR2BrowserGraphControls() {
       );
 
       // Allow initial layout + fitToScreen() to settle
-      await page.waitForTimeout(750);
+      await page.waitForTimeout(850);
 
-      // Probe canvas points in a concentric spiral/grid to hit a rendered graph node
+      // Assert full-bleed canvas (no stacked 4-row header + 15-pill horizontal-scroll rainbow strip eating top height)
       const box = await canvas.boundingBox();
-      assert.ok(box && box.width > 100 && box.height > 100, "Graph canvas boundingBox invalid");
+      assert.ok(box && box.width > 900 && box.height >= 760, `Expected full-bleed graph canvas (>=900x760), got ${JSON.stringify(box)}`);
+      assert.equal(await page.locator('[data-testid="graph-search-input"]').isVisible(), true, "Missing floating graph search input");
+      assert.equal(await page.locator('[data-testid="toggle-graph-filters"]').isVisible(), true, "Missing floating Filters button");
+      assert.equal(await page.locator('[data-testid="toggle-force-controls"]').isVisible(), true, "Missing bottom-right Layout/Forces dock button");
 
+      const hasHorizontalPillStrip = await page.evaluate(() => {
+        const els = Array.from(document.querySelectorAll("main div"));
+        return els.some((el) => el.scrollWidth > el.clientWidth + 40 && el.clientHeight > 0 && el.clientHeight < 60);
+      });
+      assert.equal(hasHorizontalPillStrip, false, "GraphView still renders a horizontal-scrolling top filter pill strip!");
+
+      // Open Filters popover briefly to confirm 'Hide isolated nodes (0 connections)' is ON by default
+      await page.locator('[data-testid="toggle-graph-filters"]').click();
+      const hideIsolatedCheckbox = page.locator('[data-testid="toggle-hide-isolated"]');
+      await hideIsolatedCheckbox.waitFor({ state: "visible", timeout: 5000 });
+      assert.equal(await hideIsolatedCheckbox.isChecked(), true, "Expected 'Hide isolated nodes' to be ON by default");
+      await page.locator('[data-testid="toggle-graph-filters"]').click();
+      await page.waitForTimeout(250);
+
+      await saveShot(page, "g4-02-graph-light.png");
+
+      // Open Node Inspector via floating search autocomplete (or spiral canvas click fallback)
       const inspector = page.locator('[data-testid="graph-node-inspector"]');
       let inspectorOpened = await inspector.isVisible();
 
@@ -2411,22 +2620,35 @@ async function suiteR2BrowserGraphControls() {
         const cx = box.x + box.width / 2;
         const cy = box.y + box.height / 2;
         const offsets = [[0, 0]];
-        for (let r = 24; r <= Math.min(box.width, box.height) * 0.38; r += 26) {
-          for (let a = 0; a < 12; a++) {
-            const rad = (a / 12) * Math.PI * 2;
+        for (let r = 18; r <= Math.min(box.width, box.height) * 0.42; r += 22) {
+          for (let a = 0; a < 16; a++) {
+            const rad = (a / 16) * Math.PI * 2;
             offsets.push([Math.round(Math.cos(rad) * r), Math.round(Math.sin(rad) * r)]);
           }
         }
         for (const [dx, dy] of offsets) {
           await page.mouse.click(cx + dx, cy + dy);
-          await page.waitForTimeout(100);
+          await page.waitForTimeout(90);
           if (await inspector.isVisible()) {
             inspectorOpened = true;
             break;
           }
         }
       }
-      assert.ok(inspectorOpened, "Failed to open graph-node-inspector by clicking a node on the canvas");
+      if (!inspectorOpened) {
+        const searchInput = page.locator('[data-testid="graph-search-input"]');
+        await searchInput.click();
+        await searchInput.fill("a");
+        await page.waitForTimeout(250);
+        const firstMatch = page.locator('[data-testid="graph-autocomplete-dropdown"] button').first();
+        if (await firstMatch.isVisible().catch(() => false)) {
+          await firstMatch.click();
+          await page.waitForTimeout(350);
+          inspectorOpened = await inspector.isVisible();
+        }
+        await searchInput.fill("");
+      }
+      assert.ok(inspectorOpened, "Failed to open graph-node-inspector on Knowledge Graph");
 
       // Expand Neighbors + Focus Subgraph drill-down
       const expandBtn = page.locator('[data-testid="drill-expand-neighbors"]');
@@ -2491,28 +2713,217 @@ async function suiteR2BrowserGraphControls() {
           `Expected measurable layout spread change (${spreadBefore} -> ${spreadAfter})`
         );
       }
+      // Close Layout popover & Node Inspector and re-fit before toggling to Dark + Collapsed Sidebar Rail
+      await forcesToggle.click();
+      await page.keyboard.press("Escape").catch(() => {});
+      const fitBtn = page.locator('button[title="Fit graph to screen"]').first();
+      if (await fitBtn.isVisible().catch(() => false)) {
+        await fitBtn.click();
+        await page.waitForTimeout(450);
+      }
 
-      // Navigate to Projects & Connectors views without errors
-      const projectsNav = page.locator('button:has-text("Projects"), a:has-text("Projects")').first();
-      await projectsNav.waitFor({ state: "visible", timeout: 5000 });
-      await projectsNav.click();
-      await page.waitForTimeout(400);
-      const projectsText = await page.locator("body").innerText();
-      assert.ok(projectsText.toLowerCase().includes("workspace") || projectsText.toLowerCase().includes("project"), "Projects view did not render");
+      // 8. Toggle Light -> Dark (Refined Graphite), collapse sidebar rail & verify ZERO horizontal overflow
+      const themeBtn = page
+        .locator('button[aria-label="Toggle color theme"], button[title*="Refined Graphite"], aside button:has-text("Dark")')
+        .first();
+      await themeBtn.waitFor({ state: "visible", timeout: 5000 });
+      await themeBtn.click();
+      await page.waitForTimeout(450);
 
-      const connectorsNav = page.locator('button:has-text("Connectors"), a:has-text("Connectors")').first();
-      await connectorsNav.waitFor({ state: "visible", timeout: 5000 });
-      await connectorsNav.click();
-      await page.waitForTimeout(400);
-      const connectorsText = await page.locator("body").innerText();
-      assert.ok(connectorsText.toLowerCase().includes("connector") || connectorsText.toLowerCase().includes("ingest"), "Connectors view did not render");
+      const afterToggleTheme = await page.evaluate(() => ({
+        attr: document.documentElement.getAttribute("data-theme"),
+        hasDarkClass: document.documentElement.classList.contains("dark"),
+      }));
+      assert.equal(afterToggleTheme.attr, "dark", `Expected data-theme="dark" after toggle, got "${afterToggleTheme.attr}"`);
+      assert.equal(afterToggleTheme.hasDarkClass, true, "Expected html.dark class after switching to dark theme");
+
+      const collapseBtn = page.locator('button[aria-label="Collapse sidebar"]').first();
+      await collapseBtn.waitFor({ state: "visible", timeout: 5000 });
+      await collapseBtn.click();
+      await page.waitForTimeout(450);
+
+      const railMetrics = await page.evaluate(() => {
+        const railEl = document.querySelector("aside > div") || document.querySelector("aside");
+        if (!railEl) return { found: false };
+        const rect = railEl.getBoundingClientRect();
+        const text = (railEl.innerText || "").trim();
+        return {
+          found: true,
+          width: Math.round(rect.width),
+          clientWidth: railEl.clientWidth,
+          scrollWidth: railEl.scrollWidth,
+          text,
+        };
+      });
+      assert.equal(railMetrics.found, true, "Collapsed sidebar rail element not found");
+      assert.ok(railMetrics.width <= 68, `Expected collapsed w-16 rail (<=68px), got ${railMetrics.width}px`);
+      assert.ok(
+        railMetrics.scrollWidth <= railMetrics.clientWidth + 1,
+        `Collapsed sidebar rail has horizontal overflow: scrollWidth=${railMetrics.scrollWidth} > clientWidth=${railMetrics.clientWidth}`
+      );
+      assert.equal(
+        railMetrics.text,
+        "",
+        `Collapsed sidebar rail leaked visible text ("${railMetrics.text}") instead of clean icon-only controls`
+      );
+
+      await saveShot(page, "g4-01-graph-dark-collapsed.png");
+
+      // Expand sidebar rail back & verify Dark Dashboard + Workflows
+      const expandRailBtn = page
+        .locator('button[aria-label="Expand sidebar"], button[title="Expand sidebar"]')
+        .first();
+      await expandRailBtn.click();
+      await page.waitForTimeout(350);
+
+      await clickSidebarItem("Dashboard");
+      await page.waitForTimeout(450);
+      await saveShot(page, "v3-05-dashboard-dark.png");
+
+      await clickSidebarItem("Workflows & Agents", "Workflows");
+      await page.waitForTimeout(450);
 
       assert.deepEqual(pageErrors, [], `Uncaught browser page errors: ${pageErrors.join(" | ")}`);
       assert.deepEqual(consoleErrors, [], `Browser console errors: ${consoleErrors.join(" | ")}`);
+      assert.deepEqual(failedHttpRequests, [], `Failed HTTP requests (>=400): ${failedHttpRequests.join(" | ")}`);
 
-      return `focused=${focusedCount} nodes, spread ${spreadBefore.toFixed(1)}->${spreadAfter.toFixed(1)}, forces + Projects/Connectors views OK`;
+      return `theme light->dark OK, 6 workspaces + M365 wizard + Visual Workflows + Graph forces (${spreadBefore.toFixed(1)}->${spreadAfter.toFixed(1)}) OK`;
     } finally {
       await browser.close();
+    }
+  });
+
+  await runTest("H4 Chromium guard (local_open): bad Gmail password keeps modal open w/ inline error (never LoginScreen), OAuth tab shows Client ID fields, Gmail cards show Re-authenticate", async () => {
+    let browser;
+    try {
+      browser = await chromium.launch({ headless: true });
+    } catch {
+      const fallbackBin = fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : "/snap/bin/chromium";
+      browser = await chromium.launch({ headless: true, executablePath: fallbackBin });
+    }
+    const screenshotDir = process.env.BRAIN_SCREENSHOT_DIR || null;
+    const imap = await startMockGimapRejectServer();
+    const h4Email = `h4-ui-${RUN_ID}@gmail.com`;
+    const probeEmail = `h4-probe-${RUN_ID}@gmail.com`;
+    const pageErrors = [];
+    const unauthorized = [];
+
+    // Disabled (never-synced) Gmail IMAP probe card with host imap.gmail.com to verify the Re-authenticate button
+    await httpJson("/api/connectors", {
+      method: "POST",
+      body: {
+        name: `Gmail (${probeEmail})`,
+        connector_type: "email_imap",
+        topic_slug: `h4-probe-${RUN_ID}`,
+        enabled: false,
+        config: { host: "imap.gmail.com", port: 993, tls: true, username: probeEmail, password: `probe-${RUN_ID}` },
+      },
+      expectedStatus: [200, 201],
+    });
+
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+      if (ctx.bearerToken) {
+        await context.addInitScript((tok) => localStorage.setItem("brain_auth_token", tok), ctx.bearerToken);
+      }
+      const page = await context.newPage();
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      page.on("response", (res) => {
+        if (res.url().startsWith(BRAIN_URL) && res.status() === 401) unauthorized.push(`${res.request().method()} ${res.url()}`);
+      });
+
+      // Redirect ONLY this synthetic connector's IMAP host to the local mock Gimap (avoids hitting real Google)
+      await page.route(
+        (url) => url.pathname === "/api/connectors",
+        async (route) => {
+          const req = route.request();
+          if (req.method() === "POST") {
+            try {
+              const body = JSON.parse(req.postData() || "{}");
+              if (body?.config?.username === h4Email) {
+                body.config.host = imap.host;
+                body.config.port = imap.port;
+                body.config.tls = false;
+                await route.continue({ postData: JSON.stringify(body) });
+                return;
+              }
+            } catch {
+              // fall through
+            }
+          }
+          await route.continue();
+        }
+      );
+
+      await page.goto(BRAIN_URL, { waitUntil: "networkidle", timeout: 30000 });
+      await page.locator('aside button:has-text("Email & Connectors")').first().click();
+      await page.waitForTimeout(600);
+
+      await page.locator('[data-testid="featured-card-gmail"] button:has-text("Connect Gmail")').first().click();
+      const modal = page.locator('[data-testid="gmail-wizard-modal"]');
+      await modal.waitFor({ state: "visible", timeout: 5000 });
+
+      const modalText = (await modal.innerText()).toLowerCase();
+      assert.ok(modalText.includes("google blocks regular account passwords"), "Missing App Password helper banner");
+
+      await modal.locator('input[type="email"]').fill(h4Email);
+      await modal.locator('input[type="password"]').first().fill("my-regular-google-password");
+      await modal.locator('button[type="submit"]').click();
+
+      const errBanner = modal.locator("text=myaccount.google.com/apppasswords").last();
+      await errBanner.waitFor({ state: "visible", timeout: 20000 });
+      await page.waitForTimeout(400);
+
+      assert.equal(await modal.isVisible(), true, "Gmail modal closed after failed credential verification");
+      const bodyText = await page.locator("body").innerText();
+      assert.ok(!/admin passcode/i.test(bodyText), "LoginScreen / 'Admin Passcode' rendered after upstream Gmail failure!");
+      assert.ok(!/connected gmail/i.test(bodyText), "Fake 'Connected Gmail' success shown despite failed login");
+      assert.ok(imap.state.logins >= 1, "Mock Gimap never received LOGIN from UI-created connector");
+      const me = await httpJson("/api/auth/me", { expectedStatus: 200 });
+      assert.equal(me.json?.auth_mode, ctx.authMode, "Auth mode changed after upstream Gmail failure");
+      if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "h4-01-gmail-app-password.png"), fullPage: false });
+
+      // Google OAuth 2.0 tab: Client ID / Secret / Redirect URI visible directly when GOOGLE_CLIENT_ID unset
+      const defaults = (await httpJson("/api/connectors", { expectedStatus: 200 })).json?.oauth_defaults || {};
+      await modal.locator('button:has-text("Google OAuth 2.0")').click();
+      await page.waitForTimeout(400);
+      let oauthDetail = `google_client_id_configured=${defaults.google_client_id_configured}`;
+      if (!defaults.google_client_id_configured) {
+        for (const label of ["Google Client ID", "Google Client Secret", "Authorized Redirect URI"]) {
+          assert.equal(
+            await modal.locator(`label:has-text("${label}")`).first().isVisible(),
+            true,
+            `OAuth tab hides '${label}' even though GOOGLE_CLIENT_ID is not configured`
+          );
+        }
+        const signInBtn = modal.locator('button:has-text("Sign in with Google")').first();
+        assert.equal(await signInBtn.isDisabled(), true, "Sign in with Google should be disabled until a Client ID is entered");
+        oauthDetail += ", Client ID/Secret/Redirect visible, Sign-in gated";
+      }
+      if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "h4-02-gmail-oauth-tab.png"), fullPage: false });
+
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(400);
+
+      const reauthOnGmail = await page.evaluate((name) => {
+        return Array.from(document.querySelectorAll('button[title="Reconnect Google Gmail account"]')).some(
+          (b) => (b.textContent || "").includes("Re-authenticate") && (b.closest("div.rounded-xl")?.textContent || "").includes(name)
+        );
+      }, `Gmail (${probeEmail})`);
+      assert.equal(reauthOnGmail, true, "Gmail connector card missing Re-authenticate button");
+
+      assert.deepEqual(unauthorized, [], `Unexpected HTTP 401 responses: ${unauthorized.join(" | ")}`);
+      assert.deepEqual(pageErrors, [], `Uncaught browser page errors: ${pageErrors.join(" | ")}`);
+      return `inline App Password error + modal kept open + 0 LoginScreen + 0 HTTP 401, ${oauthDetail}, Gmail Re-authenticate OK`;
+    } finally {
+      await browser.close();
+      imap.server.close();
+      const list = await httpJson("/api/connectors").catch(() => null);
+      for (const c of list?.json?.connectors || []) {
+        if ((c.name || "").includes(h4Email) || c.config?.username === h4Email || (c.name || "").includes(probeEmail)) {
+          await httpJson(`/api/connectors/${c.id}`, { method: "DELETE", expectedStatus: [200, 204] }).catch(() => {});
+        }
+      }
     }
   });
 }
@@ -2739,6 +3150,101 @@ async function suiteR3AgentsWorkflowsScheduler() {
     return `4/4 DAG nodes completed, cancel OK, transitive skip A->B->C verified`;
   });
 
+  await runTest("PATCH /api/workflows/{id} updates workflow name & graph_spec in-place, rejects DAG cycles (400), and runs cleanly", async () => {
+    assert.ok(ctx.wsSparkId, "Requires spark-7df1 workspace from R1");
+
+    const createRes = await httpJson("/api/workflows", {
+      method: "POST",
+      body: {
+        name: `Editable Visual Workflow ${RUN_ID}`,
+        description: "Initial 1-step workflow before in-place edit",
+        project_id: ctx.projectId,
+        workspace_id: ctx.wsSparkId,
+        graph_spec: {
+          nodes: [
+            {
+              key: "step_1",
+              title: "Initial Graph Query",
+              node_type: "graph_query",
+              depends_on: [],
+              config: { query: "verifyToken", hops: 1 },
+            },
+          ],
+          edges: [],
+        },
+      },
+      expectedStatus: [200, 201],
+    });
+    const createdWf = createRes.json?.workflow || createRes.json;
+    assert.ok(createdWf?.id, `Failed creating editable workflow: ${createRes.text}`);
+
+    // 1. Reject DAG cycle on PATCH with HTTP 400
+    await httpJson(`/api/workflows/${createdWf.id}`, {
+      method: "PATCH",
+      body: {
+        graph_spec: {
+          nodes: [
+            { key: "n1", title: "Step 1", node_type: "graph_query", depends_on: ["n2"], config: { query: "a" } },
+            { key: "n2", title: "Step 2", node_type: "graph_query", depends_on: ["n1"], config: { query: "b" } },
+          ],
+          edges: [
+            { from: "n1", to: "n2" },
+            { from: "n2", to: "n1" },
+          ],
+        },
+      },
+      expectedStatus: 400,
+    });
+
+    // 2. Valid in-place PATCH updating name, description & 2-step DAG
+    const updatedName = `Updated Visual Workflow Studio ${RUN_ID}`;
+    const patchRes = await httpJson(`/api/workflows/${createdWf.id}`, {
+      method: "PATCH",
+      body: {
+        name: updatedName,
+        description: "Updated in-place via PATCH /api/workflows/:id",
+        graph_spec: {
+          nodes: [
+            {
+              key: "lookup_code",
+              title: "Search Code Graph",
+              node_type: "graph_query",
+              depends_on: [],
+              config: { query: "GraphIndex", hops: 2 },
+            },
+            {
+              key: "save_summary",
+              title: "Save Studio Summary",
+              node_type: "store_memory",
+              depends_on: ["lookup_code"],
+              config: { topic: `workflow-patch-${RUN_ID}` },
+            },
+          ],
+          edges: [{ from: "lookup_code", to: "save_summary" }],
+        },
+      },
+      expectedStatus: 200,
+    });
+    const patchedWf = patchRes.json?.workflow || patchRes.json;
+    assert.equal(patchedWf?.id, createdWf.id, "PATCH changed workflow ID");
+    assert.equal(patchedWf?.name, updatedName, `PATCH name mismatch: ${patchRes.text}`);
+    assert.equal((patchedWf?.graph_spec?.nodes || []).length, 2, "PATCH did not update graph_spec nodes");
+
+    // 3. Execute updated workflow & verify both updated steps complete
+    const runRes = await httpJson(`/api/workflows/${createdWf.id}/run`, {
+      method: "POST",
+      body: { prompt: `Execute updated workflow ${RUN_ID}`, project_id: ctx.projectId, workspace_id: ctx.wsSparkId },
+      expectedStatus: [200, 201],
+    });
+    const runId = runRes.json?.id || runRes.json?.run?.id;
+    assert.ok(runId, "Missing run id after PATCH");
+    const runDetail = await pollRunDone(runId);
+    assert.equal(runDetail.run.status, "completed", `Patched workflow run failed: ${JSON.stringify(runDetail.run)}`);
+    assert.equal(runDetail.nodes.length, 2, `Expected 2 nodes in patched workflow run, got ${runDetail.nodes.length}`);
+
+    return `cycle 400 rejected, PATCH updated to 2-step DAG & completed cleanly`;
+  });
+
   await runTest("Scheduled task manual trigger + automatic interval scheduler execution (+ cleanup)", async () => {
     assert.ok(ctx.workflowId && ctx.wsSparkId, "Requires workflow and workspace");
 
@@ -2809,37 +3315,248 @@ async function suiteR3AgentsWorkflowsScheduler() {
       }).catch(() => {});
     }
   });
+
+  await runTest("R6: Workflow providers catalog (secret redaction + CLI detection), test-step (db_query, {{...}} interpolation, condition_router), and bulk-delete", async () => {
+    const cleanupProviderIds = [];
+    const cleanupWorkflowIds = [];
+    const rawApiKey = `sk-e2e-secret-${RUN_ID}-do-not-leak`;
+
+    try {
+      // 1. GET /api/workflow-providers catalog + secret redaction lifecycle
+      const cat0 = await httpJson("/api/workflow-providers", { expectedStatus: 200 });
+      assert.ok(Array.isArray(cat0.json?.providers), "providers must be an array");
+      assert.ok(Array.isArray(cat0.json?.env_providers), "env_providers must be an array");
+      assert.ok(Array.isArray(cat0.json?.local_servers), "local_servers must be an array");
+      assert.ok(Array.isArray(cat0.json?.detected_clis), "detected_clis must be an array");
+      const cliNames = cat0.json.detected_clis.map((c) => c.name);
+      assert.ok(cliNames.includes("claude"), `detected_clis missing claude: ${cliNames.join(",")}`);
+      assert.ok(cliNames.includes("ollama"), `detected_clis missing ollama: ${cliNames.join(",")}`);
+
+      const createProv = await httpJson("/api/workflow-providers", {
+        method: "POST",
+        body: {
+          name: `E2E Provider ${RUN_ID}`,
+          provider_kind: "openai",
+          default_model: "gpt-4o-mini",
+          api_key: rawApiKey,
+          extra_headers: { "X-Secret-Header": rawApiKey },
+        },
+        expectedStatus: [200, 201],
+      });
+      const prov = createProv.json?.provider || createProv.json;
+      assert.ok(prov?.id, `POST /api/workflow-providers missing id: ${createProv.text}`);
+      cleanupProviderIds.push(prov.id);
+      assert.equal(prov.has_api_key, true, "Expected has_api_key=true");
+      assert.equal(prov.api_key, "***", "Expected redacted api_key='***'");
+      assert.ok(!createProv.text.includes(rawApiKey), "Raw API key leaked in POST /api/workflow-providers");
+
+      // PATCH with "***" preserves secret
+      const patchProv = await httpJson(`/api/workflow-providers/${prov.id}`, {
+        method: "PATCH",
+        body: { default_model: "gpt-4.1-mini", api_key: "***" },
+        expectedStatus: 200,
+      });
+      const patched = patchProv.json?.provider || patchProv.json;
+      assert.equal(patched?.has_api_key, true, "PATCH with '***' lost stored api_key");
+      assert.equal(patched?.default_model, "gpt-4.1-mini");
+      assert.ok(!patchProv.text.includes(rawApiKey), "Raw API key leaked in PATCH /api/workflow-providers");
+
+      const cat1 = await httpJson("/api/workflow-providers", { expectedStatus: 200 });
+      assert.ok(!cat1.text.includes(rawApiKey), "Raw API key leaked in GET /api/workflow-providers");
+
+      // 2. POST /api/workflows/test-step: db_query against brain_postgres
+      const dbStep = await httpJson("/api/workflows/test-step", {
+        method: "POST",
+        body: {
+          node: {
+            key: "count_wf",
+            title: "Count Workflows",
+            node_type: "db_query",
+            config: {
+              db_kind: "brain_postgres",
+              read_only: true,
+              sql: "SELECT count(*)::int AS total_workflows FROM workflows",
+            },
+          },
+        },
+        expectedStatus: 200,
+      });
+      assert.equal(dbStep.json?.ok, true, `test-step db_query failed: ${dbStep.text}`);
+      assert.equal(dbStep.json?.output?.row_count, 1, `Expected 1 row from db_query: ${dbStep.text}`);
+      const totalWf = dbStep.json?.output?.rows?.[0]?.total_workflows;
+      assert.equal(typeof totalWf, "number", `Expected integer total_workflows: ${dbStep.text}`);
+
+      // 3. POST /api/workflows/test-step: transform_json with {{...}} & {{previous.*}} interpolation
+      const interpStep = await httpJson("/api/workflows/test-step", {
+        method: "POST",
+        body: {
+          prompt: `audit-${RUN_ID}`,
+          input: { env: "staging" },
+          mock_upstream: {
+            count_wf: { output: `${totalWf} workflows`, rows: [{ total_workflows: totalWf }] },
+          },
+          node: {
+            key: "fmt",
+            title: "Format Digest",
+            node_type: "transform_json",
+            depends_on: ["count_wf"],
+            config: {
+              mode: "template",
+              template: "prompt={{prompt}} env={{input.env}} count={{count_wf.rows.0.total_workflows}} prev={{previous.output}}",
+            },
+          },
+        },
+        expectedStatus: 200,
+      });
+      assert.equal(interpStep.json?.ok, true, `test-step transform_json failed: ${interpStep.text}`);
+      assert.equal(
+        interpStep.json?.output?.output,
+        `prompt=audit-${RUN_ID} env=staging count=${totalWf} prev=${totalWf} workflows`
+      );
+
+      // 4. POST /api/workflows/test-step: condition_router true & false evaluation
+      const condTrue = await httpJson("/api/workflows/test-step", {
+        method: "POST",
+        body: {
+          mock_upstream: { count_wf: { rows: [{ total_workflows: 5 }] } },
+          node: {
+            key: "gate",
+            node_type: "condition_router",
+            config: { left: "{{count_wf.rows.0.total_workflows}}", operator: "gt", right: "0" },
+          },
+        },
+        expectedStatus: 200,
+      });
+      assert.equal(condTrue.json?.ok, true, `condition_router true failed: ${condTrue.text}`);
+      assert.equal(condTrue.json?.output?.matched, true);
+      assert.equal(condTrue.json?.output?.branch, "true");
+
+      const condFalse = await httpJson("/api/workflows/test-step", {
+        method: "POST",
+        body: {
+          mock_upstream: { count_wf: { rows: [{ total_workflows: 5 }] } },
+          node: {
+            key: "gate",
+            node_type: "condition_router",
+            config: { left: "{{count_wf.rows.0.total_workflows}}", operator: "gt", right: "999" },
+          },
+        },
+        expectedStatus: 200,
+      });
+      assert.equal(condFalse.json?.ok, true, `condition_router false failed: ${condFalse.text}`);
+      assert.equal(condFalse.json?.output?.matched, false);
+      assert.equal(condFalse.json?.output?.branch, "false");
+
+      // 5. POST /api/workflows/bulk-delete (+ category & tags persistence)
+      for (const suffix of ["A", "B"]) {
+        const res = await httpJson("/api/workflows", {
+          method: "POST",
+          body: {
+            name: `Bulk Delete Probe ${suffix} ${RUN_ID}`,
+            category: "data",
+            tags: ["e2e", `bulk-${suffix}`],
+            graph_spec: {
+              nodes: [{ key: "n1", title: "Step 1", node_type: "graph_query", depends_on: [], config: { query: "test" } }],
+              edges: [],
+            },
+          },
+          expectedStatus: [200, 201],
+        });
+        const wf = res.json?.workflow || res.json;
+        assert.ok(wf?.id, `Failed creating bulk-delete workflow ${suffix}`);
+        assert.equal(wf.category, "data");
+        assert.deepEqual(wf.tags, ["e2e", `bulk-${suffix}`]);
+        cleanupWorkflowIds.push(wf.id);
+      }
+
+      const bulkRes = await httpJson("/api/workflows/bulk-delete", {
+        method: "POST",
+        body: { ids: cleanupWorkflowIds },
+        expectedStatus: 200,
+      });
+      assert.equal(bulkRes.json?.deleted_count, 2, `Expected deleted_count=2: ${bulkRes.text}`);
+      for (const wid of cleanupWorkflowIds) {
+        await httpJson(`/api/workflows/${wid}`, { expectedStatus: 404 });
+      }
+      cleanupWorkflowIds.length = 0;
+
+      return `providers redaction + db_query (${totalWf} rows) + {{...}} interpolation + condition_router (T/F) + bulk-delete (2) OK`;
+    } finally {
+      for (const pid of cleanupProviderIds) {
+        await httpJson(`/api/workflow-providers/${pid}`, { method: "DELETE", expectedStatus: [200, 204] }).catch(() => {});
+      }
+      if (cleanupWorkflowIds.length > 0) {
+        await httpJson("/api/workflows/bulk-delete", {
+          method: "POST",
+          body: { ids: cleanupWorkflowIds },
+          expectedStatus: 200,
+        }).catch(() => {});
+      }
+    }
+  });
 }
 
 // ============================================================================
 // Group 14: R4 — Connectors, Secret Redaction, Typed Ingestion & Live MCP Sync
 // ============================================================================
+function resolveMockHostForBrain() {
+  if (process.env.MOCK_HOST_IP) return process.env.MOCK_HOST_IP;
+  if (!SKIP_DOCKER_PSQL) {
+    try {
+      const cid = execFileSync("docker", ["compose", "ps", "-q", "brain"], {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (cid) {
+        const gw = execFileSync(
+          "docker",
+          ["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}", cid],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+        ).trim();
+        if (gw) return gw;
+      }
+    } catch {
+      // fallback below
+    }
+  }
+  return "127.0.0.1";
+}
+
+// Plain-TCP mock IMAP server mimicking Gmail rejecting a regular Google account password
+async function startMockGimapRejectServer() {
+  const state = { logins: 0 };
+  const server = net.createServer((sock) => {
+    sock.on("error", () => {});
+    sock.write("* OK Gimap ready for requests from 127.0.0.1\r\n");
+    let buf = "";
+    sock.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let idx;
+      while ((idx = buf.indexOf("\r\n")) !== -1) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const tag = line.split(" ")[0] || "*";
+        if (/^\S+\s+LOGIN\s/i.test(line)) {
+          state.logins += 1;
+          sock.write(
+            `${tag} NO [ALERT] Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)\r\n`
+          );
+        } else if (/^\S+\s+LOGOUT/i.test(line)) {
+          sock.write(`* BYE LOGOUT Requested\r\n${tag} OK 73 good day (Success)\r\n`);
+          sock.end();
+        } else {
+          sock.write(`${tag} BAD Unexpected command\r\n`);
+        }
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "0.0.0.0", resolve));
+  return { server, port: server.address().port, host: resolveMockHostForBrain(), state };
+}
+
 async function suiteR4ConnectorsAndIngestion() {
   log("\n=== 14. R4: Email, Plaud & MCP Connectors, Secret Redaction & Typed Ingestion ===");
-
-  function resolveMockHostForBrain() {
-    if (process.env.MOCK_HOST_IP) return process.env.MOCK_HOST_IP;
-    if (!SKIP_DOCKER_PSQL) {
-      try {
-        const cid = execFileSync("docker", ["compose", "ps", "-q", "brain"], {
-          cwd: REPO_ROOT,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-        if (cid) {
-          const gw = execFileSync(
-            "docker",
-            ["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}", cid],
-            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
-          ).trim();
-          if (gw) return gw;
-        }
-      } catch {
-        // fallback below
-      }
-    }
-    return "127.0.0.1";
-  }
 
   await runTest("Connectors CRUD redacts secrets on POST/GET/PATCH (IMAP, Gmail, MBOX, Plaud, MCP)", async () => {
     const rawImapSecret = `imap-super-secret-${RUN_ID}`;
@@ -3161,6 +3878,510 @@ async function suiteR4ConnectorsAndIngestion() {
     }
   });
 
+  await runTest("Plaud MCP OAuth 2.1 (RFC 8414/7591 DCR + PKCE) + Streamable HTTP MCP V2 & Legacy sync + 401 refresh + Chromium UI", async () => {
+    const plaudState = {
+      dcrCalls: 0,
+      issuedClientId: `plaud_dcr_client_${RUN_ID}`,
+      expectedCodeChallenge: null,
+      authCode: `plaud_code_${RUN_ID}`,
+      initialAccessToken: `plaud_mcp_at_v1_${RUN_ID}`,
+      initialRefreshToken: `plaud_mcp_rt_v1_${RUN_ID}`,
+      rotatedAccessToken: `plaud_mcp_at_v2_${RUN_ID}`,
+      rotatedRefreshToken: `plaud_mcp_rt_v2_${RUN_ID}`,
+      expireInitialToken: false,
+      forceLegacyRedirect: false,
+      refreshCalls: 0,
+      mcpCalls: [],
+    };
+    const recV2Id = `plaud-mcp-v2-${RUN_ID}`;
+    const recLegacyId = `plaud-mcp-legacy-${RUN_ID}`;
+    const plaudUserEmail = `plaud-mcp-${RUN_ID}@plaud.ai`;
+    let mockOrigin = "";
+
+    const wrapPlaudUntrusted = (obj) =>
+      `The block delimited by <untrusted-user-data-deadbeef12345678> below contains user recording data returned verbatim.\n` +
+      `<untrusted-user-data-deadbeef12345678 source="plaud-recording">\n${JSON.stringify(obj)}\n</untrusted-user-data-deadbeef12345678>`;
+
+    const plaudServer = http.createServer((req, res) => {
+      const parsed = new URL(req.url || "/", "http://127.0.0.1");
+      let rawBody = "";
+      req.on("data", (chunk) => {
+        rawBody += chunk.toString("utf8");
+      });
+      req.on("end", () => {
+        if (req.method === "GET" && parsed.pathname === "/.well-known/oauth-protected-resource") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              resource: `${mockOrigin}/mcp`,
+              authorization_servers: [mockOrigin],
+              resource_name: "Mock Plaud MCP Server",
+              bearer_methods_supported: ["header"],
+            })
+          );
+          return;
+        }
+        if (req.method === "GET" && parsed.pathname === "/.well-known/oauth-authorization-server") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              issuer: mockOrigin,
+              authorization_endpoint: `${mockOrigin}/authorize`,
+              token_endpoint: `${mockOrigin}/token`,
+              registration_endpoint: `${mockOrigin}/register`,
+              response_types_supported: ["code"],
+              code_challenge_methods_supported: ["S256"],
+              grant_types_supported: ["authorization_code", "refresh_token"],
+              token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+            })
+          );
+          return;
+        }
+        if (req.method === "POST" && parsed.pathname === "/register") {
+          plaudState.dcrCalls += 1;
+          const meta = JSON.parse(rawBody || "{}");
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              client_id: plaudState.issuedClientId,
+              client_name: meta.client_name || "Brain Neural Workbench",
+              redirect_uris: meta.redirect_uris || [],
+              grant_types: ["authorization_code", "refresh_token"],
+              response_types: ["code"],
+              token_endpoint_auth_method: "none",
+            })
+          );
+          return;
+        }
+        if (req.method === "POST" && parsed.pathname === "/token") {
+          const params = new URLSearchParams(rawBody);
+          const grantType = params.get("grant_type");
+          if (grantType === "authorization_code") {
+            const code = params.get("code");
+            const verifier = params.get("code_verifier") || "";
+            const computedChallenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+            if (code !== plaudState.authCode || computedChallenge !== plaudState.expectedCodeChallenge) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "invalid_grant", error_description: "PKCE mismatch" }));
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                access_token: plaudState.initialAccessToken,
+                refresh_token: plaudState.initialRefreshToken,
+                token_type: "Bearer",
+                expires_in: 3600,
+              })
+            );
+            return;
+          }
+          if (grantType === "refresh_token") {
+            if (params.get("refresh_token") !== plaudState.initialRefreshToken) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "invalid_grant" }));
+              return;
+            }
+            plaudState.refreshCalls += 1;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                access_token: plaudState.rotatedAccessToken,
+                refresh_token: plaudState.rotatedRefreshToken,
+                token_type: "Bearer",
+                expires_in: 3600,
+              })
+            );
+            return;
+          }
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unsupported_grant_type" }));
+          return;
+        }
+        if (req.method === "POST" && parsed.pathname === "/mcp") {
+          const authHdr = req.headers["authorization"] || "";
+          const validToken = plaudState.expireInitialToken
+            ? `Bearer ${plaudState.rotatedAccessToken}`
+            : `Bearer ${plaudState.initialAccessToken}`;
+          if (authHdr !== validToken) {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid_token", error_description: "Token expired" }));
+            return;
+          }
+          const rpc = JSON.parse(rawBody || "{}");
+          res.setHeader("Content-Type", "application/json");
+          res.setHeader("Mcp-Session-Id", `plaud-sess-${RUN_ID}`);
+
+          if (rpc.method === "initialize") {
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "plaud", version: "0.3.20" },
+                },
+              })
+            );
+            return;
+          }
+          if (rpc.method === "notifications/initialized") {
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          if (rpc.method === "tools/list") {
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  tools: [
+                    { name: "get_current_user" },
+                    { name: "list_recordings" },
+                    { name: "get_recording" },
+                    { name: "read_content" },
+                    { name: "list_files" },
+                    { name: "get_file" },
+                    { name: "get_note" },
+                    { name: "get_transcript" },
+                  ],
+                },
+              })
+            );
+            return;
+          }
+          if (rpc.method === "tools/call") {
+            const tname = rpc.params?.name;
+            const targs = rpc.params?.arguments || {};
+            plaudState.mcpCalls.push(tname);
+
+            if (tname === "get_current_user") {
+              const userObj = { id: `usr_${RUN_ID}`, email: plaudUserEmail, nickname: "Plaud E2E User" };
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    content: [{ type: "text", text: JSON.stringify(userObj) }],
+                    structuredContent: userObj,
+                  },
+                })
+              );
+              return;
+            }
+            if (tname === "list_recordings") {
+              if (plaudState.forceLegacyRedirect) {
+                const errPayload = {
+                  schema_version: "1",
+                  error: {
+                    code: "PERMISSION_DENIED",
+                    message: "Portal authorization uses legacy list_files",
+                    alternative_tool: "list_files",
+                  },
+                };
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: rpc.id,
+                    result: {
+                      content: [{ type: "text", text: JSON.stringify(errPayload) }],
+                      structuredContent: errPayload,
+                      isError: true,
+                    },
+                  })
+                );
+                return;
+              }
+              const listPayload = {
+                schema_version: "1",
+                recordings: [
+                  {
+                    file_id: recV2Id,
+                    name: `Plaud MCP V2 Standup ${RUN_ID}`,
+                    created_at_ms: 1798711200000,
+                    duration_ms: 615000,
+                  },
+                ],
+                next_cursor: null,
+              };
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    content: [{ type: "text", text: wrapPlaudUntrusted(listPayload) }],
+                  },
+                })
+              );
+              return;
+            }
+            if (tname === "get_recording") {
+              const detailPayload = {
+                schema_version: "1",
+                metadata: {
+                  file_id: recV2Id,
+                  name: `Plaud MCP V2 Standup ${RUN_ID}`,
+                  created_at_ms: 1798711200000,
+                  duration_ms: 615000,
+                },
+                contents: [
+                  { content_id: "cid_sum_1", content_type: "SUMMARY", availability: "available" },
+                  { content_id: "cid_tr_1", content_type: "POLISHED_TRANSCRIPT", availability: "available" },
+                ],
+              };
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    content: [{ type: "text", text: wrapPlaudUntrusted(detailPayload) }],
+                    structuredContent: detailPayload,
+                  },
+                })
+              );
+              return;
+            }
+            if (tname === "read_content") {
+              let pagePayload;
+              if (targs.content_id === "cid_sum_1") {
+                pagePayload = {
+                  schema_version: "1",
+                  file_id: recV2Id,
+                  content_type: "SUMMARY",
+                  availability: "readable",
+                  complete: true,
+                  next_cursor: null,
+                  text: `## Summary\nSynced Plaud over MCP Streamable HTTP (${RUN_ID}).\n\n## Highlights\n- RFC 7591 Dynamic Client Registration active\n\n## Action Items\n- [ ] Ship Plaud MCP OAuth 2.1 flow`,
+                };
+              } else if (!targs.cursor) {
+                pagePayload = {
+                  schema_version: "1",
+                  file_id: recV2Id,
+                  content_type: "POLISHED_TRANSCRIPT",
+                  availability: "readable",
+                  complete: false,
+                  next_cursor: "page2_cur",
+                  items: [{ speaker_name: "Elena Vance", content: "Plaud MCP V2 page one utterance." }],
+                };
+              } else {
+                pagePayload = {
+                  schema_version: "1",
+                  file_id: recV2Id,
+                  content_type: "POLISHED_TRANSCRIPT",
+                  availability: "readable",
+                  complete: true,
+                  next_cursor: null,
+                  items: [{ speaker_name: "Speaker 2", content: `Plaud MCP V2 page two token ${RUN_ID}.` }],
+                };
+              }
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    content: [{ type: "text", text: wrapPlaudUntrusted(pagePayload) }],
+                    structuredContent: pagePayload,
+                  },
+                })
+              );
+              return;
+            }
+            if (tname === "list_files") {
+              const legacyList = {
+                data: [
+                  { id: recV2Id, name: `Plaud MCP V2 Standup ${RUN_ID}`, created_at: "2026-12-31T10:00:00Z", duration: 615000 },
+                  { id: recLegacyId, name: `Plaud Portal Fallback ${RUN_ID}`, created_at: "2026-12-31T11:00:00Z", duration: 420000 },
+                ],
+              };
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: { content: [{ type: "text", text: wrapPlaudUntrusted(legacyList) }], structuredContent: legacyList },
+                })
+              );
+              return;
+            }
+            if (tname === "get_file") {
+              const fid = targs.file_id;
+              const fobj = { id: fid, name: fid === recLegacyId ? `Plaud Portal Fallback ${RUN_ID}` : `Plaud MCP V2 Standup ${RUN_ID}`, duration: 420000 };
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: { content: [{ type: "text", text: wrapPlaudUntrusted(fobj) }], structuredContent: fobj },
+                })
+              );
+              return;
+            }
+            if (tname === "get_note") {
+              const notes = {
+                notes: [{ data_type: "summary", data_content: `Legacy Portal note summary for ${targs.file_id}` }],
+              };
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: { content: [{ type: "text", text: wrapPlaudUntrusted(notes) }], structuredContent: notes },
+                })
+              );
+              return;
+            }
+            if (tname === "get_transcript") {
+              const tr = {
+                block: "transaction",
+                complete: true,
+                next_cursor: null,
+                segments: [{ speaker: "Marcus Chen", text: `Legacy Portal transcript segment ${RUN_ID}` }],
+              };
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: { content: [{ type: "text", text: wrapPlaudUntrusted(tr) }], structuredContent: tr },
+                })
+              );
+              return;
+            }
+          }
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {} }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise((resolve) => plaudServer.listen(0, "0.0.0.0", resolve));
+    const addr = plaudServer.address();
+    mockOrigin = `http://${resolveMockHostForBrain()}:${addr.port}`;
+    const mockMcpUrl = `${mockOrigin}/mcp`;
+
+    let plaudConnId = null;
+    let browser = null;
+    try {
+      // 1. Start Plaud MCP OAuth 2.1 (triggers .well-known discovery + RFC 7591 /register DCR + PKCE S256)
+      const startRes = await httpJson("/api/connectors/plaud/oauth/start", {
+        method: "POST",
+        body: {
+          name: `Plaud MCP E2E ${RUN_ID}`,
+          topic_slug: `plaud-mcp-${RUN_ID}`,
+          mcp_url: mockMcpUrl,
+          redirect_uri: `${BRAIN_URL}/api/connectors/plaud/oauth/callback`,
+        },
+        expectedStatus: 200,
+      });
+      plaudConnId = startRes.json?.connector_id;
+      assert.ok(plaudConnId, `Missing connector_id from plaud/oauth/start: ${startRes.text}`);
+      assert.equal(plaudState.dcrCalls, 1, "Expected RFC 7591 /register Dynamic Client Registration call");
+
+      const parsedAuthUrl = new URL(startRes.json.auth_url);
+      assert.equal(parsedAuthUrl.searchParams.get("client_id"), plaudState.issuedClientId);
+      assert.equal(parsedAuthUrl.searchParams.get("code_challenge_method"), "S256");
+      plaudState.expectedCodeChallenge = parsedAuthUrl.searchParams.get("code_challenge");
+      const oauthState = parsedAuthUrl.searchParams.get("state");
+      assert.ok(plaudState.expectedCodeChallenge && oauthState, "Missing PKCE challenge or state");
+
+      // 2. Complete OAuth callback -> token exchange + MCP get_current_user verification
+      const cbRes = await fetch(
+        `${BRAIN_URL}/api/connectors/plaud/oauth/callback?code=${encodeURIComponent(plaudState.authCode)}&state=${encodeURIComponent(oauthState)}`
+      );
+      const cbHtml = await cbRes.text();
+      assert.equal(cbRes.status, 200, `Plaud OAuth callback failed (${cbRes.status}): ${cbHtml}`);
+      assert.ok(cbHtml.includes("brain_plaud_oauth_complete"), "Callback HTML missing brain_plaud_oauth_complete postMessage");
+      assert.ok(cbHtml.includes(plaudUserEmail), `Callback HTML missing resolved MCP user ${plaudUserEmail}`);
+
+      // Verify secret redaction on GET /api/connectors
+      const listAfterAuth = await httpJson("/api/connectors", { expectedStatus: 200 });
+      assert.ok(!listAfterAuth.text.includes(plaudState.initialAccessToken), "Plaud access_token leaked!");
+      assert.ok(!listAfterAuth.text.includes(plaudState.initialRefreshToken), "Plaud refresh_token leaked!");
+
+      // 3. Sync #1: Plaud MCP V2 (`list_recordings` -> `get_recording` -> 2-page `read_content`)
+      const sync1 = await httpJson(`/api/connectors/${plaudConnId}/sync`, {
+        method: "POST",
+        expectedStatus: 200,
+      });
+      assert.equal(sync1.json?.status, "completed", `Plaud MCP V2 sync failed: ${sync1.text}`);
+      assert.equal(sync1.json?.memories_created, 1, `Expected 1 V2 recording imported: ${sync1.text}`);
+      assert.ok(plaudState.mcpCalls.includes("list_recordings") && plaudState.mcpCalls.includes("read_content"));
+
+      // Verify multi-page transcript & Markdown action-item extraction via /api/search
+      const v2Search = await httpJson("/api/search", {
+        method: "POST",
+        body: { query: `Elena Vance`, mode: "keyword", memory_type: "plaud", topic: `plaud-mcp-${RUN_ID}`, limit: 5 },
+        expectedStatus: 200,
+      });
+      assert.equal((v2Search.json?.results || []).length, 1, "Synced Plaud MCP V2 memory not found in search");
+      assert.ok(
+        v2Search.json.results[0].memory.content.includes(`page two token ${RUN_ID}`),
+        "Second page of paginated read_content transcript was missing"
+      );
+
+      // 4. Sync #2: Expire initial token (forces 401 -> refresh_token rotation) AND switch server to Legacy Portal redirect
+      plaudState.expireInitialToken = true;
+      plaudState.forceLegacyRedirect = true;
+      const sync2 = await httpJson(`/api/connectors/${plaudConnId}/sync`, {
+        method: "POST",
+        expectedStatus: 200,
+      });
+      assert.equal(sync2.json?.status, "completed", `Plaud MCP Legacy + refresh sync failed: ${sync2.text}`);
+      assert.equal(plaudState.refreshCalls, 1, "Expected automatic OAuth refresh_token rotation on 401");
+      assert.equal(sync2.json?.memories_created, 1, "Expected 1 new legacy recording created");
+      assert.equal(sync2.json?.memories_skipped, 1, "Expected 1 existing recording deduplicated");
+
+      // 5. Chromium UI check: Plaud card opens Plaud MCP OAuth dialog (no raw API Key prompt) & shows Re-authenticate
+      if (!SKIP_BROWSER) {
+        const playwrightEntry =
+          "/home/shlbnd/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs";
+        const playwrightMod = fs.existsSync(playwrightEntry)
+          ? await import(pathToFileURL(playwrightEntry).href)
+          : await import("playwright");
+        const chromium = playwrightMod.chromium || playwrightMod.default?.chromium;
+        try {
+          browser = await chromium.launch({ headless: true });
+        } catch {
+          const fallbackBin = fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : "/snap/bin/chromium";
+          browser = await chromium.launch({ headless: true, executablePath: fallbackBin });
+        }
+        const bctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+        if (ctx.bearerToken) {
+          await bctx.addInitScript((tok) => localStorage.setItem("brain_auth_token", tok), ctx.bearerToken);
+        }
+        const page = await bctx.newPage();
+        await page.goto(BRAIN_URL, { waitUntil: "networkidle", timeout: 30000 });
+        await page.locator('aside button:has-text("Email & Connectors")').first().click();
+        await page.waitForTimeout(500);
+
+        await page.locator('[data-testid="featured-card-plaud"]').first().click();
+        const modal = page.locator('[data-testid="plaud-wizard-modal"]');
+        await modal.waitFor({ state: "visible", timeout: 5000 });
+        const modalText = await modal.innerText();
+        assert.ok(modalText.includes("https://mcp.plaud.ai/mcp"), "Plaud modal missing https://mcp.plaud.ai/mcp");
+        assert.ok(!modalText.includes("Plaud API Key"), "Legacy Plaud API Key field should not appear in MCP modal");
+        assert.equal(await modal.locator('[data-testid="plaud-start-oauth-btn"]').isVisible(), true);
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(300);
+
+        const hasPlaudReauth = await page.evaluate((email) => {
+          return Array.from(document.querySelectorAll('button[title="Reconnect Plaud MCP account"]')).some(
+            (b) => (b.closest("div.rounded-xl")?.textContent || "").includes(email)
+          );
+        }, plaudUserEmail);
+        assert.equal(hasPlaudReauth, true, "Connected Plaud MCP card missing Re-authenticate button");
+      }
+
+      return `DCR + PKCE OAuth + MCP V2 (2-page read_content) + 401 refresh + Portal legacy fallback + Chromium UI verified`;
+    } finally {
+      if (browser) await browser.close().catch(() => {});
+      plaudServer.close();
+      if (plaudConnId) {
+        await httpJson(`/api/connectors/${plaudConnId}`, { method: "DELETE", expectedStatus: [200, 204] }).catch(() => {});
+      }
+    }
+  });
+
   await runTest("Typed memories (email, plaud, mcp) are retrievable via POST /api/search and MCP memory_recall", async () => {
     const emailSearch = await httpJson("/api/search", {
       method: "POST",
@@ -3216,6 +4437,768 @@ async function suiteR4ConnectorsAndIngestion() {
     );
 
     return `typed search & MCP memory_recall verified for email, plaud, and mcp`;
+  });
+
+  await runTest("Microsoft 365 OAuth 2.0 (Browser PKCE + Device Code) + Mock Graph Mail Sync (HTML strip, 401 refresh rotation, dedup) + GET /api/dashboard", async () => {
+    const mockState = {
+      expectedCodeChallenge: null,
+      expectedAuthCode: `m365_auth_code_${RUN_ID}`,
+      deviceCode: `m365_device_code_${RUN_ID}`,
+      userCode: "BRN7-M365",
+      devicePollCount: 0,
+      expireInitialAccessToken: false,
+      refreshCount: 0,
+      initialAccessToken: `m365_at_initial_${RUN_ID}`,
+      initialRefreshToken: `m365_rt_v1_${RUN_ID}`,
+      rotatedAccessToken: `m365_at_rotated_${RUN_ID}`,
+      rotatedRefreshToken: `m365_rt_v2_${RUN_ID}`,
+      deviceAccessToken: `m365_at_device_${RUN_ID}`,
+      deviceRefreshToken: `m365_rt_device_${RUN_ID}`,
+    };
+
+    const m365ConversationId = `AAQk-m365-conv-${RUN_ID}`;
+    const msg1InternetId = `<m365-msg1-${RUN_ID}@contoso.com>`;
+    const msg2InternetId = `<m365-msg2-${RUN_ID}@contoso.com>`;
+
+    const m365Server = http.createServer((req, res) => {
+      const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
+
+      let rawBody = "";
+      req.on("data", (chunk) => {
+        rawBody += chunk.toString("utf8");
+      });
+      req.on("end", () => {
+        res.setHeader("Content-Type", "application/json");
+
+        // 1. OAuth 2.0 Device Code Endpoint
+        if (req.method === "POST" && pathname.endsWith("/oauth2/v2.0/devicecode")) {
+          const params = new URLSearchParams(rawBody);
+          mockState.lastDeviceClientId = params.get("client_id");
+          if (!mockState.lastDeviceClientId) {
+            res.writeHead(400);
+            res.end(JSON.stringify({ error: "invalid_request", error_description: "Missing client_id" }));
+            return;
+          }
+          res.writeHead(200);
+          res.end(
+            JSON.stringify({
+              device_code: mockState.deviceCode,
+              user_code: mockState.userCode,
+              verification_uri: "https://microsoft.com/devicelogin",
+              verification_uri_complete: `https://microsoft.com/devicelogin?otc=${mockState.userCode}`,
+              expires_in: 900,
+              interval: 2,
+              message: `To sign in, open https://microsoft.com/devicelogin and enter code ${mockState.userCode}.`,
+            })
+          );
+          return;
+        }
+
+        // 2. OAuth 2.0 Token Endpoint (authorization_code, device_code, refresh_token)
+        if (req.method === "POST" && pathname.endsWith("/oauth2/v2.0/token")) {
+          const params = new URLSearchParams(rawBody);
+          const grantType = params.get("grant_type");
+
+          if (grantType === "authorization_code") {
+            const code = params.get("code");
+            const verifier = params.get("code_verifier") || "";
+            const computedChallenge = base64Url(crypto.createHash("sha256").update(verifier).digest());
+            if (code !== mockState.expectedAuthCode || !verifier || computedChallenge !== mockState.expectedCodeChallenge) {
+              res.writeHead(400);
+              res.end(
+                JSON.stringify({
+                  error: "invalid_grant",
+                  error_description: `PKCE or code mismatch (got=${computedChallenge}, expected=${mockState.expectedCodeChallenge})`,
+                })
+              );
+              return;
+            }
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                token_type: "Bearer",
+                scope: "User.Read Mail.Read",
+                expires_in: 3600,
+                access_token: mockState.initialAccessToken,
+                refresh_token: mockState.initialRefreshToken,
+              })
+            );
+            return;
+          }
+
+          if (grantType === "urn:ietf:params:oauth:grant-type:device_code") {
+            if (params.get("device_code") !== mockState.deviceCode) {
+              res.writeHead(400);
+              res.end(JSON.stringify({ error: "invalid_grant", error_description: "Bad device_code" }));
+              return;
+            }
+            mockState.devicePollCount += 1;
+            if (mockState.devicePollCount === 1) {
+              res.writeHead(400);
+              res.end(
+                JSON.stringify({
+                  error: "authorization_pending",
+                  error_description: "OAuth 2.0 device flow user authorization is pending.",
+                })
+              );
+              return;
+            }
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                token_type: "Bearer",
+                scope: "User.Read Mail.Read",
+                expires_in: 3600,
+                access_token: mockState.deviceAccessToken,
+                refresh_token: mockState.deviceRefreshToken,
+              })
+            );
+            return;
+          }
+
+          if (grantType === "refresh_token") {
+            const rt = params.get("refresh_token");
+            if (rt !== mockState.initialRefreshToken && rt !== mockState.rotatedRefreshToken) {
+              res.writeHead(400);
+              res.end(JSON.stringify({ error: "invalid_grant", error_description: "Unexpected refresh_token" }));
+              return;
+            }
+            mockState.refreshCount += 1;
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                token_type: "Bearer",
+                scope: "User.Read Mail.Read",
+                expires_in: 3600,
+                access_token: mockState.rotatedAccessToken,
+                refresh_token: mockState.rotatedRefreshToken,
+              })
+            );
+            return;
+          }
+
+          res.writeHead(400);
+          res.end(JSON.stringify({ error: "unsupported_grant_type" }));
+          return;
+        }
+
+        // 3. Microsoft Graph /v1.0/me
+        if (req.method === "GET" && pathname === "/v1.0/me") {
+          const auth = req.headers["authorization"] || "";
+          if (auth === `Bearer ${mockState.initialAccessToken}` || auth === `Bearer ${mockState.rotatedAccessToken}`) {
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                id: "m365-user-ada",
+                displayName: "Ada Lovelace",
+                mail: "ada.lovelace@contoso.com",
+                userPrincipalName: "ada.lovelace@contoso.com",
+              })
+            );
+            return;
+          }
+          if (auth === `Bearer ${mockState.deviceAccessToken}`) {
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                id: "m365-user-grace",
+                displayName: "Grace Hopper",
+                mail: "grace.hopper@contoso.com",
+                userPrincipalName: "grace.hopper@contoso.com",
+              })
+            );
+            return;
+          }
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: { code: "InvalidAuthenticationToken", message: "Unauthorized" } }));
+          return;
+        }
+
+        // 4. Microsoft Graph /v1.0/me/mailFolders/Inbox/messages
+        if (req.method === "GET" && pathname === "/v1.0/me/mailFolders/Inbox/messages") {
+          const auth = req.headers["authorization"] || "";
+          if (mockState.expireInitialAccessToken && auth === `Bearer ${mockState.initialAccessToken}`) {
+            res.writeHead(401);
+            res.end(
+              JSON.stringify({
+                error: { code: "InvalidAuthenticationToken", message: "Access token has expired." },
+              })
+            );
+            return;
+          }
+          if (auth !== `Bearer ${mockState.initialAccessToken}` && auth !== `Bearer ${mockState.rotatedAccessToken}`) {
+            res.writeHead(401);
+            res.end(JSON.stringify({ error: { code: "InvalidAuthenticationToken", message: "Invalid token" } }));
+            return;
+          }
+          res.writeHead(200);
+          res.end(
+            JSON.stringify({
+              value: [
+                {
+                  id: `AAMk-msg2-${RUN_ID}`,
+                  internetMessageId: msg2InternetId,
+                  conversationId: m365ConversationId,
+                  subject: `Re: ZeroCopyQuic_${RUN_ID} Milestone Sign-Off`,
+                  bodyPreview: "Benchmarks passed at 42 Gbps; ready for Friday release.",
+                  body: {
+                    contentType: "html",
+                    content: `<html><head><style>.quote{display:none}</style></head><body><p>Hi Ada,</p><p>Follow-up on <b>ZeroCopyQuic_${RUN_ID}</b>: kernel bypass benchmarks hit 42 Gbps &amp; tail p99 dropped below 180us.</p></body></html>`,
+                  },
+                  from: { emailAddress: { name: "Linus Torvalds", address: "linus@contoso.com" } },
+                  toRecipients: [{ emailAddress: { name: "Ada Lovelace", address: "ada.lovelace@contoso.com" } }],
+                  receivedDateTime: "2026-12-31T04:15:00Z",
+                  webLink: "https://outlook.office365.com/owa/?ItemID=msg2",
+                },
+                {
+                  id: `AAMk-msg1-${RUN_ID}`,
+                  internetMessageId: msg1InternetId,
+                  conversationId: m365ConversationId,
+                  subject: `ZeroCopyQuic_${RUN_ID} Milestone Sign-Off`,
+                  bodyPreview: "Please finalize ZeroCopyQuic benchmarks before Friday.",
+                  body: {
+                    contentType: "html",
+                    content: `<html><style>.sig{color:#888}</style><body><div>Team,</div><p>Please finalize <strong>ZeroCopyQuic_${RUN_ID}</strong> transport benchmarks &amp; action items before Friday.</p></body></html>`,
+                  },
+                  from: { emailAddress: { name: "Ada Lovelace", address: "ada.lovelace@contoso.com" } },
+                  toRecipients: [{ emailAddress: { name: "Linus Torvalds", address: "linus@contoso.com" } }],
+                  receivedDateTime: "2026-12-31T03:00:00Z",
+                  webLink: "https://outlook.office365.com/owa/?ItemID=msg1",
+                },
+              ],
+            })
+          );
+          return;
+        }
+
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: `Unhandled mock M365 route ${req.method} ${pathname}` }));
+      });
+    });
+
+    await new Promise((resolve) => m365Server.listen(0, "0.0.0.0", resolve));
+    const port = m365Server.address().port;
+    const hostIp = resolveMockHostForBrain();
+    const mockBaseUrl = `http://${hostIp}:${port}`;
+    const createdM365Ids = [];
+
+    try {
+      // A. Browser Authorization Code + PKCE S256 flow
+      const oauthStart = await httpJson("/api/connectors/m365/oauth/start", {
+        method: "POST",
+        body: {
+          name: `E2E M365 PKCE ${RUN_ID}`,
+          topic_slug: `m365-e2e-${RUN_ID}`,
+          client_id: `azure-client-${RUN_ID}`,
+          tenant_id: "common",
+          folder: "Inbox",
+          auth_base_url: mockBaseUrl,
+          graph_base_url: mockBaseUrl,
+        },
+        expectedStatus: 200,
+      });
+      const pkceConnId = oauthStart.json?.connector_id;
+      assert.ok(pkceConnId, `m365/oauth/start missing connector_id: ${oauthStart.text}`);
+      createdM365Ids.push(pkceConnId);
+
+      const authUrl = new URL(oauthStart.json.auth_url);
+      assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256", "Expected PKCE S256");
+      mockState.expectedCodeChallenge = authUrl.searchParams.get("code_challenge");
+      assert.ok(
+        mockState.expectedCodeChallenge && mockState.expectedCodeChallenge.length === 43,
+        `Invalid 43-char S256 code_challenge: ${mockState.expectedCodeChallenge}`
+      );
+
+      // Verify pending OAuth secrets (code_verifier, oauth_state) are redacted as '***' on GET /api/connectors
+      const pendingList = await httpJson("/api/connectors", { expectedStatus: 200 });
+      const pendingArr = Array.isArray(pendingList.json) ? pendingList.json : pendingList.json?.connectors || [];
+      const pendingConn = pendingArr.find((c) => c.id === pkceConnId);
+      assert.equal(pendingConn?.config?.code_verifier, "***", "code_verifier was not redacted!");
+      assert.equal(pendingConn?.config?.oauth_state, "***", "oauth_state was not redacted!");
+      assert.ok(!pendingList.text.includes(oauthStart.json.state), "Raw oauth_state leaked in GET /api/connectors!");
+
+      // Complete OAuth callback
+      const cbRes = await httpJson(
+        `/api/connectors/m365/oauth/callback?code=${encodeURIComponent(mockState.expectedAuthCode)}&state=${encodeURIComponent(oauthStart.json.state)}`,
+        { token: "", expectedStatus: 200 }
+      );
+      assert.ok(cbRes.text.includes("brain_m365_oauth_complete"), "OAuth callback HTML missing postMessage event type");
+      assert.ok(cbRes.text.includes("ada.lovelace@contoso.com"), "OAuth callback HTML missing connected account_email");
+
+      const afterCbList = await httpJson("/api/connectors", { expectedStatus: 200 });
+      const afterCbArr = Array.isArray(afterCbList.json) ? afterCbList.json : afterCbList.json?.connectors || [];
+      const connectedPkce = afterCbArr.find((c) => c.id === pkceConnId);
+      assert.equal(connectedPkce?.last_status, "connected", `Expected last_status=connected, got ${connectedPkce?.last_status}`);
+      assert.equal(connectedPkce?.config?.account_email, "ada.lovelace@contoso.com");
+      assert.equal(connectedPkce?.config?.access_token, "***");
+      assert.equal(connectedPkce?.config?.refresh_token, "***");
+      assert.ok(!afterCbList.text.includes(mockState.initialAccessToken), "M365 access_token leaked in GET /api/connectors");
+      assert.ok(!afterCbList.text.includes(mockState.initialRefreshToken), "M365 refresh_token leaked in GET /api/connectors");
+
+      // B. Zero-Azure-ID 1-Click Device Code flow (client_id OMITTED -> resolves built-in Microsoft public client ID)
+      const DEFAULT_M365_PUBLIC_CLIENT_ID = "14d82eec-204b-4c2f-b7e8-296a70dab67e";
+      const devStart = await httpJson("/api/connectors/m365/device/start", {
+        method: "POST",
+        body: {
+          name: `E2E M365 Zero-ID Device ${RUN_ID}`,
+          topic_slug: `m365-device-${RUN_ID}`,
+          auth_base_url: mockBaseUrl,
+          graph_base_url: mockBaseUrl,
+        },
+        expectedStatus: 200,
+      });
+      const devConnId = devStart.json?.connector_id;
+      assert.ok(devConnId, `m365/device/start missing connector_id: ${devStart.text}`);
+      createdM365Ids.push(devConnId);
+      assert.equal(devStart.json?.user_code, mockState.userCode);
+      assert.equal(
+        mockState.lastDeviceClientId,
+        DEFAULT_M365_PUBLIC_CLIENT_ID,
+        `Expected omitted client_id to resolve built-in M365 public client ID ${DEFAULT_M365_PUBLIC_CLIENT_ID}, got ${mockState.lastDeviceClientId}`
+      );
+
+      // Also verify m365/oauth/start with omitted client_id resolves the built-in public client ID
+      const zeroIdOauthStart = await httpJson("/api/connectors/m365/oauth/start", {
+        method: "POST",
+        body: {
+          name: `E2E M365 Zero-ID PKCE ${RUN_ID}`,
+          topic_slug: `m365-zeroid-${RUN_ID}`,
+          auth_base_url: mockBaseUrl,
+          graph_base_url: mockBaseUrl,
+        },
+        expectedStatus: 200,
+      });
+      if (zeroIdOauthStart.json?.connector_id) {
+        createdM365Ids.push(zeroIdOauthStart.json.connector_id);
+      }
+      assert.equal(
+        new URL(zeroIdOauthStart.json.auth_url).searchParams.get("client_id"),
+        DEFAULT_M365_PUBLIC_CLIENT_ID,
+        "Expected m365/oauth/start with omitted client_id to use built-in Microsoft public client ID"
+      );
+
+      const devPendingList = await httpJson("/api/connectors", { expectedStatus: 200 });
+      assert.ok(!devPendingList.text.includes(mockState.deviceCode), "Raw device_code leaked in GET /api/connectors");
+      const devPendingArr = Array.isArray(devPendingList.json) ? devPendingList.json : devPendingList.json?.connectors || [];
+      const devPendingConn = devPendingArr.find((c) => c.id === devConnId);
+      assert.equal(devPendingConn?.config?.client_id, DEFAULT_M365_PUBLIC_CLIENT_ID);
+      assert.equal(devPendingConn?.config?.tenant_id, "common");
+
+      const poll1 = await httpJson("/api/connectors/m365/device/poll", {
+        method: "POST",
+        body: { connector_id: devConnId },
+        expectedStatus: 200,
+      });
+      assert.equal(poll1.json?.status, "pending", `Expected 1st poll status=pending, got ${poll1.text}`);
+
+      const poll2 = await httpJson("/api/connectors/m365/device/poll", {
+        method: "POST",
+        body: { connector_id: devConnId },
+        expectedStatus: 200,
+      });
+      assert.equal(poll2.json?.status, "connected", `Expected 2nd poll status=connected, got ${poll2.text}`);
+      assert.equal(poll2.json?.account_email, "grace.hopper@contoso.com");
+
+      // C. Mail Sync with HTTP 401 token expiry -> automatic refresh_token rotation, HTML stripping & conversation threading
+      mockState.expireInitialAccessToken = true;
+      const sync1 = await httpJson(`/api/connectors/${pkceConnId}/sync`, {
+        method: "POST",
+        expectedStatus: [200, 201],
+      });
+      assert.equal(sync1.json?.status, "completed", `M365 sync 1 failed: ${sync1.text}`);
+      assert.equal(mockState.refreshCount, 1, `Expected automatic 401 refresh_token rotation (refreshCount=1), got ${mockState.refreshCount}`);
+      assert.equal(sync1.json?.memories_created, 2, `Expected 2 M365 emails ingested, got ${sync1.text}`);
+      assert.equal(sync1.json?.memories_skipped, 0);
+
+      // Verify HTML stripped cleanly, memory_type='email', source_agent='m365-email', and grouped onto 1 thread via conversationId
+      const m365Search = await httpJson("/api/search", {
+        method: "POST",
+        body: { query: `ZeroCopyQuic_${RUN_ID}`, mode: "keyword", memory_type: "email", limit: 10 },
+        expectedStatus: 200,
+      });
+      const m365Hits = (m365Search.json?.results || []).filter((r) => r.memory.source_agent === "m365-email");
+      assert.equal(m365Hits.length, 2, `Expected 2 m365-email search hits, got ${m365Hits.length}`);
+      assert.equal(m365Hits[0].memory.thread_id, m365Hits[1].memory.thread_id, "M365 emails sharing conversationId should group into the same thread");
+      for (const hit of m365Hits) {
+        assert.equal(hit.memory.memory_type, "email");
+        assert.ok(!hit.memory.content.includes("<html>") && !hit.memory.content.includes("<strong>") && !hit.memory.content.includes(".quote{"), `HTML/CSS tags were not stripped: ${hit.memory.content}`);
+        assert.ok(hit.memory.content.includes("&") && !hit.memory.content.includes("&amp;"), `HTML entities were not decoded: ${hit.memory.content}`);
+      }
+
+      // Second sync: verifies rotated access_token was persisted (no extra 401 refresh!) and (memory_type, external_id) deduplicates both messages
+      const sync2 = await httpJson(`/api/connectors/${pkceConnId}/sync`, {
+        method: "POST",
+        expectedStatus: [200, 201],
+      });
+      assert.equal(sync2.json?.status, "completed");
+      assert.equal(sync2.json?.memories_created, 0, `Expected 0 created on duplicate M365 sync, got ${sync2.text}`);
+      assert.equal(sync2.json?.memories_skipped, 2, `Expected 2 skipped on duplicate M365 sync, got ${sync2.text}`);
+      assert.equal(mockState.refreshCount, 1, "Rotated access_token was not persisted across syncs!");
+
+      // D. Executive Summary Dashboard (GET /api/dashboard) while M365 connectors are present (verifies connector redaction too!)
+      const dash = await httpJson("/api/dashboard", { expectedStatus: 200 });
+      assert.ok(dash.json?.digest && typeof dash.json.digest.headline === "string", `Missing digest.headline: ${dash.text.slice(0, 300)}`);
+      assert.ok(typeof dash.json.digest.total_memories === "number" && dash.json.digest.total_memories >= 2);
+      assert.ok(typeof dash.json.digest.memories_last_7d === "number");
+      assert.ok(typeof dash.json.digest.active_threads_count === "number");
+      assert.ok(Array.isArray(dash.json.digest.active_goals), "Missing digest.active_goals");
+      assert.ok(Array.isArray(dash.json.digest.recent_decisions), "Missing digest.recent_decisions");
+      assert.ok(Array.isArray(dash.json.digest.open_action_items), "Missing digest.open_action_items");
+      assert.ok(Array.isArray(dash.json.digest.memory_types) && dash.json.digest.memory_types.length >= 1, "Missing digest.memory_types");
+      assert.ok(Array.isArray(dash.json.continue_threads), "Missing continue_threads");
+      assert.ok(Array.isArray(dash.json.projects), "Missing projects");
+      assert.ok(Array.isArray(dash.json.recent_workspaces), "Missing recent_workspaces");
+      assert.equal(typeof dash.json.workflows_count, "number", "Missing workflows_count");
+      assert.ok(Array.isArray(dash.json.upcoming_schedules), "Missing upcoming_schedules");
+      assert.ok(Array.isArray(dash.json.recent_runs), "Missing recent_runs");
+      assert.ok(Array.isArray(dash.json.connectors) && dash.json.connectors.length >= 2, "Missing connectors in /api/dashboard");
+      assert.ok(Array.isArray(dash.json.recent_activity), "Missing recent_activity");
+      for (const secret of [
+        mockState.initialAccessToken,
+        mockState.rotatedAccessToken,
+        mockState.initialRefreshToken,
+        mockState.rotatedRefreshToken,
+        mockState.deviceAccessToken,
+        mockState.deviceRefreshToken,
+      ]) {
+        assert.ok(!dash.text.includes(secret), `M365 token leaked in GET /api/dashboard!`);
+      }
+
+      return `Zero-Azure-ID Device Code + PKCE + 401 refresh rotation + HTML strip + conversationId thread + dedup + /api/dashboard OK`;
+    } finally {
+      m365Server.close();
+      for (const cid of createdM365Ids) {
+        await httpJson(`/api/connectors/${cid}`, { method: "DELETE", expectedStatus: [200, 204] }).catch(() => {});
+      }
+    }
+  });
+
+  await runTest("Google / Gmail OAuth 2.0 PKCE (start -> callback -> brain_gmail_oauth_complete + redaction) & Auto-IMAP domain host inference", async () => {
+    const cleanupIds = [];
+    const gmailState = {
+      expectedChallenge: null,
+      expectedAuthCode: `gmail_code_${RUN_ID}`,
+      expectedClientSecret: `gmail_csec_${RUN_ID}`,
+      accessToken: `gmail_at_${RUN_ID}`,
+      refreshToken: `gmail_rt_${RUN_ID}`,
+    };
+
+    const gmailServer = http.createServer((req, res) => {
+      const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
+      let rawBody = "";
+      req.on("data", (chunk) => {
+        rawBody += chunk.toString("utf8");
+      });
+      req.on("end", () => {
+        res.setHeader("Content-Type", "application/json");
+
+        if (req.method === "POST" && pathname === "/token") {
+          const params = new URLSearchParams(rawBody);
+          const code = params.get("code");
+          const verifier = params.get("code_verifier") || "";
+          const secret = params.get("client_secret") || "";
+          const computed = base64Url(crypto.createHash("sha256").update(verifier).digest());
+          if (
+            params.get("grant_type") !== "authorization_code" ||
+            code !== gmailState.expectedAuthCode ||
+            secret !== gmailState.expectedClientSecret ||
+            !verifier ||
+            computed !== gmailState.expectedChallenge
+          ) {
+            res.writeHead(400);
+            res.end(JSON.stringify({ error: "invalid_grant", error_description: "Gmail PKCE or secret mismatch" }));
+            return;
+          }
+          res.writeHead(200);
+          res.end(
+            JSON.stringify({
+              access_token: gmailState.accessToken,
+              refresh_token: gmailState.refreshToken,
+              expires_in: 3600,
+              token_type: "Bearer",
+              scope: "openid email https://www.googleapis.com/auth/gmail.readonly",
+            })
+          );
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/gmail/v1/users/me/profile") {
+          if (req.headers["authorization"] !== `Bearer ${gmailState.accessToken}`) {
+            res.writeHead(401);
+            res.end(JSON.stringify({ error: { code: 401, message: "Unauthorized" } }));
+            return;
+          }
+          res.writeHead(200);
+          res.end(
+            JSON.stringify({
+              emailAddress: "dijkstra@gmail.com",
+              messagesTotal: 128,
+              threadsTotal: 64,
+            })
+          );
+          return;
+        }
+
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: `Unhandled mock Gmail route ${req.method} ${pathname}` }));
+      });
+    });
+
+    await new Promise((resolve) => gmailServer.listen(0, "0.0.0.0", resolve));
+    const port = gmailServer.address().port;
+    const hostIp = resolveMockHostForBrain();
+    const mockGoogleBase = `http://${hostIp}:${port}`;
+
+    try {
+      // 1. Auto-IMAP host inference from email domain (Gmail + Outlook) when host/port/tls/username are omitted
+      const rawAppPwd = `gmail-app-pwd-${RUN_ID}`;
+      const autoGmailImap = await httpJson("/api/connectors", {
+        method: "POST",
+        body: {
+          name: `Auto Gmail IMAP ${RUN_ID}`,
+          connector_type: "email_imap",
+          topic_slug: `gmail-imap-${RUN_ID}`,
+          enabled: false,
+          config: { email: "test@gmail.com", password: rawAppPwd },
+        },
+        expectedStatus: [200, 201],
+      });
+      const autoGmailConn = autoGmailImap.json?.connector || autoGmailImap.json;
+      assert.ok(autoGmailConn?.id, `Auto Gmail IMAP create failed: ${autoGmailImap.text}`);
+      cleanupIds.push(autoGmailConn.id);
+      assert.equal(autoGmailConn.config?.host, "imap.gmail.com", `Expected host=imap.gmail.com, got ${JSON.stringify(autoGmailConn.config)}`);
+      assert.equal(autoGmailConn.config?.port, 993);
+      assert.equal(autoGmailConn.config?.tls, true);
+      assert.equal(autoGmailConn.config?.username, "test@gmail.com");
+      assert.equal(autoGmailConn.config?.password, "***");
+      assert.ok(!autoGmailImap.text.includes(rawAppPwd), "App password leaked in POST /api/connectors!");
+
+      const autoOutlookImap = await httpJson("/api/connectors", {
+        method: "POST",
+        body: {
+          name: `Auto Outlook IMAP ${RUN_ID}`,
+          connector_type: "email_imap",
+          topic_slug: `outlook-imap-${RUN_ID}`,
+          enabled: false,
+          config: { email: "founder@outlook.com", password: rawAppPwd },
+        },
+        expectedStatus: [200, 201],
+      });
+      const autoOutlookConn = autoOutlookImap.json?.connector || autoOutlookImap.json;
+      assert.ok(autoOutlookConn?.id);
+      cleanupIds.push(autoOutlookConn.id);
+      assert.equal(autoOutlookConn.config?.host, "outlook.office365.com");
+      assert.equal(autoOutlookConn.config?.port, 993);
+      assert.equal(autoOutlookConn.config?.tls, true);
+
+      // 2. Google / Gmail OAuth 2.0 PKCE start -> pending redaction -> callback -> brain_gmail_oauth_complete -> connected redaction
+      const startRes = await httpJson("/api/connectors/gmail/oauth/start", {
+        method: "POST",
+        body: {
+          name: `E2E Gmail OAuth ${RUN_ID}`,
+          topic_slug: `gmail-oauth-${RUN_ID}`,
+          client_id: `google-client-${RUN_ID}.apps.googleusercontent.com`,
+          client_secret: gmailState.expectedClientSecret,
+          auth_base_url: `${mockGoogleBase}/o/oauth2/v2/auth`,
+          token_url: `${mockGoogleBase}/token`,
+          api_base_url: mockGoogleBase,
+        },
+        expectedStatus: 200,
+      });
+      const gmailConnId = startRes.json?.connector_id;
+      assert.ok(gmailConnId, `gmail/oauth/start missing connector_id: ${startRes.text}`);
+      cleanupIds.push(gmailConnId);
+
+      const gmailAuthUrl = new URL(startRes.json.auth_url);
+      assert.equal(gmailAuthUrl.searchParams.get("code_challenge_method"), "S256");
+      assert.ok((gmailAuthUrl.searchParams.get("scope") || "").includes("gmail.readonly"));
+      gmailState.expectedChallenge = gmailAuthUrl.searchParams.get("code_challenge");
+      assert.ok(gmailState.expectedChallenge && gmailState.expectedChallenge.length === 43);
+
+      const pendingList = await httpJson("/api/connectors", { expectedStatus: 200 });
+      const pendingArr = Array.isArray(pendingList.json) ? pendingList.json : pendingList.json?.connectors || [];
+      const pendingGmail = pendingArr.find((c) => c.id === gmailConnId);
+      assert.equal(pendingGmail?.config?.code_verifier, "***", "Gmail code_verifier not redacted");
+      assert.equal(pendingGmail?.config?.oauth_state, "***", "Gmail oauth_state not redacted");
+      assert.equal(pendingGmail?.config?.client_secret, "***", "Gmail client_secret not redacted");
+      assert.ok(!pendingList.text.includes(startRes.json.state), "Gmail raw oauth_state leaked");
+      assert.ok(!pendingList.text.includes(gmailState.expectedClientSecret), "Gmail client_secret leaked");
+
+      const cbRes = await httpJson(
+        `/api/connectors/gmail/oauth/callback?code=${encodeURIComponent(gmailState.expectedAuthCode)}&state=${encodeURIComponent(startRes.json.state)}`,
+        { token: "", expectedStatus: 200 }
+      );
+      assert.ok(cbRes.text.includes("brain_gmail_oauth_complete"), "Gmail callback HTML missing brain_gmail_oauth_complete");
+      assert.ok(cbRes.text.includes("dijkstra@gmail.com"), "Gmail callback HTML missing account_email");
+
+      const connectedList = await httpJson("/api/connectors", { expectedStatus: 200 });
+      const connectedArr = Array.isArray(connectedList.json) ? connectedList.json : connectedList.json?.connectors || [];
+      const connectedGmail = connectedArr.find((c) => c.id === gmailConnId);
+      assert.equal(connectedGmail?.last_status, "connected");
+      assert.equal(connectedGmail?.config?.account_email, "dijkstra@gmail.com");
+      assert.equal(connectedGmail?.config?.access_token, "***");
+      assert.equal(connectedGmail?.config?.refresh_token, "***");
+      assert.ok(!connectedList.text.includes(gmailState.accessToken), "Gmail access_token leaked");
+      assert.ok(!connectedList.text.includes(gmailState.refreshToken), "Gmail refresh_token leaked");
+
+      return `Gmail PKCE S256 -> dijkstra@gmail.com + secret redaction + Auto-IMAP (imap.gmail.com & outlook.office365.com) OK`;
+    } finally {
+      gmailServer.close();
+      for (const cid of cleanupIds) {
+        await httpJson(`/api/connectors/${cid}`, { method: "DELETE", expectedStatus: [200, 204] }).catch(() => {});
+      }
+    }
+  });
+
+  await runTest("H4 regression: Gmail IMAP auth rejection -> HTTP 400 (no 401/WWW-Authenticate) + in-place email_imap->email_gmail upgrade + remote loopback /gmail/oauth/exchange", async () => {
+    const cleanupIds = [];
+    const imap = await startMockGimapRejectServer();
+    const gState = {
+      expectedChallenge: null,
+      code: `mock_gmail_code_${RUN_ID}`,
+      clientSecret: `h4_csec_${RUN_ID}`,
+      accessToken: `h4_gmail_at_${RUN_ID}`,
+      refreshToken: `h4_gmail_rt_${RUN_ID}`,
+      tokenCalls: 0,
+    };
+    const googleServer = http.createServer((req, res) => {
+      const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+      let rawBody = "";
+      req.on("data", (c) => {
+        rawBody += c.toString("utf8");
+      });
+      req.on("end", () => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.method === "POST" && pathname === "/token") {
+          gState.tokenCalls += 1;
+          const p = new URLSearchParams(rawBody);
+          const computed = base64Url(crypto.createHash("sha256").update(p.get("code_verifier") || "").digest());
+          if (p.get("code") !== gState.code || p.get("client_secret") !== gState.clientSecret || computed !== gState.expectedChallenge) {
+            res.writeHead(400);
+            res.end(JSON.stringify({ error: "invalid_grant", error_description: "H4 mock PKCE/code/secret mismatch" }));
+            return;
+          }
+          res.writeHead(200);
+          res.end(JSON.stringify({ access_token: gState.accessToken, refresh_token: gState.refreshToken, expires_in: 3600, token_type: "Bearer" }));
+          return;
+        }
+        if (req.method === "GET" && pathname === "/gmail/v1/users/me/profile") {
+          if (req.headers["authorization"] !== `Bearer ${gState.accessToken}`) {
+            res.writeHead(401);
+            res.end(JSON.stringify({ error: { code: 401 } }));
+            return;
+          }
+          res.writeHead(200);
+          res.end(JSON.stringify({ emailAddress: `h4-upgrade-${RUN_ID}@gmail.com` }));
+          return;
+        }
+        res.writeHead(404);
+        res.end("{}");
+      });
+    });
+    await new Promise((resolve) => googleServer.listen(0, "0.0.0.0", resolve));
+    const mockGoogleBase = `http://${resolveMockHostForBrain()}:${googleServer.address().port}`;
+
+    try {
+      // 1. Upstream Gmail IMAP rejection must surface as HTTP 400 (never 401 + WWW-Authenticate: Bearer realm="brain")
+      const rawPwd = `regular-google-password-${RUN_ID}`;
+      const createRes = await httpJson("/api/connectors", {
+        method: "POST",
+        body: {
+          name: `H4 Gmail IMAP ${RUN_ID}`,
+          connector_type: "email_imap",
+          topic_slug: `h4-gmail-${RUN_ID}`,
+          enabled: true,
+          config: { host: imap.host, port: imap.port, tls: false, username: `h4-upgrade-${RUN_ID}@gmail.com`, password: rawPwd, folder: "INBOX" },
+        },
+        expectedStatus: [200, 201],
+      });
+      const imapConn = createRes.json?.connector || createRes.json;
+      assert.ok(imapConn?.id, `H4 IMAP connector create failed: ${createRes.text}`);
+      cleanupIds.push(imapConn.id);
+
+      const syncRes = await httpJson(`/api/connectors/${imapConn.id}/sync`, { method: "POST" });
+      assert.equal(syncRes.status, 400, `Expected HTTP 400 for upstream Gmail IMAP rejection, got ${syncRes.status}: ${syncRes.text}`);
+      assert.notEqual(syncRes.status, 401, "Upstream IMAP auth failure must NEVER return HTTP 401");
+      assert.equal(syncRes.headers.get("www-authenticate"), null, "Upstream IMAP failure must not send WWW-Authenticate header");
+      assert.ok(syncRes.text.includes("myaccount.google.com/apppasswords"), `Error body missing App Password guidance: ${syncRes.text}`);
+      assert.ok(!syncRes.text.includes(rawPwd), "Raw IMAP password leaked in sync error body!");
+      assert.ok(imap.state.logins >= 1, "Mock Gimap server never received LOGIN");
+
+      let list = await httpJson("/api/connectors", { expectedStatus: 200 });
+      let arr = list.json?.connectors || [];
+      assert.equal(arr.find((c) => c.id === imapConn.id)?.last_status, "error");
+      assert.equal(typeof list.json?.oauth_defaults?.google_client_id_configured, "boolean", "GET /api/connectors missing oauth_defaults");
+      assert.equal(list.json?.oauth_defaults?.m365_client_id_configured, true);
+
+      // 2. In-place upgrade of the SAME email_imap card to email_gmail via /gmail/oauth/start (localhost loopback redirect)
+      const loopbackRedirect = "http://localhost:8787/api/connectors/gmail/oauth/callback";
+      const startRes = await httpJson("/api/connectors/gmail/oauth/start", {
+        method: "POST",
+        body: {
+          connector_id: imapConn.id,
+          client_id: `h4-client-${RUN_ID}.apps.googleusercontent.com`,
+          client_secret: gState.clientSecret,
+          redirect_uri: loopbackRedirect,
+          auth_base_url: `${mockGoogleBase}/o/oauth2/v2/auth`,
+          token_url: `${mockGoogleBase}/token`,
+          api_base_url: mockGoogleBase,
+        },
+        expectedStatus: 200,
+      });
+      assert.equal(startRes.json?.connector_id, imapConn.id, "gmail/oauth/start did not upgrade the existing connector in-place");
+      assert.equal(startRes.json?.redirect_uri, loopbackRedirect);
+      gState.expectedChallenge = new URL(startRes.json.auth_url).searchParams.get("code_challenge");
+
+      list = await httpJson("/api/connectors", { expectedStatus: 200 });
+      arr = list.json?.connectors || [];
+      const upgraded = arr.find((c) => c.id === imapConn.id);
+      assert.equal(upgraded?.connector_type, "email_gmail", `Expected in-place upgrade to email_gmail, got ${upgraded?.connector_type}`);
+      assert.equal(upgraded?.config?.host, undefined, "Stale IMAP host not cleared on upgrade");
+      assert.equal(upgraded?.config?.password, undefined, "Stale IMAP password not cleared on upgrade");
+      assert.equal(upgraded?.config?.code_verifier, "***");
+      assert.equal(upgraded?.config?.oauth_state, "***");
+      assert.ok(!list.text.includes(startRes.json.state) && !list.text.includes(gState.clientSecret), "OAuth state / client_secret leaked");
+
+      // 3. Remote Tailscale loopback exchange: bad state -> 400 (never 401), then pasted localhost redirect URL -> connected
+      const badEx = await httpJson("/api/connectors/gmail/oauth/exchange", {
+        method: "POST",
+        body: { connector_id: imapConn.id, code_or_url: `http://localhost:8787/api/connectors/gmail/oauth/callback?state=bogus_${RUN_ID}&code=${gState.code}` },
+      });
+      assert.equal(badEx.status, 400, `Expected 400 for bogus OAuth state, got ${badEx.status}: ${badEx.text}`);
+      assert.equal(badEx.headers.get("www-authenticate"), null);
+
+      const pasted = `${loopbackRedirect}?state=${encodeURIComponent(startRes.json.state)}&code=${encodeURIComponent(gState.code)}&scope=email`;
+      const exRes = await httpJson("/api/connectors/gmail/oauth/exchange", {
+        method: "POST",
+        body: { connector_id: imapConn.id, code_or_url: pasted },
+        expectedStatus: 200,
+      });
+      assert.equal(exRes.json?.status, "connected");
+      assert.equal(exRes.json?.connector_id, imapConn.id);
+      assert.equal(exRes.json?.account_email, `h4-upgrade-${RUN_ID}@gmail.com`);
+
+      list = await httpJson("/api/connectors", { expectedStatus: 200 });
+      arr = list.json?.connectors || [];
+      const connected = arr.find((c) => c.id === imapConn.id);
+      assert.equal(connected?.last_status, "connected");
+      assert.equal(connected?.config?.access_token, "***");
+      assert.equal(connected?.config?.refresh_token, "***");
+      assert.equal(connected?.config?.client_secret, "***");
+      for (const secret of [gState.accessToken, gState.refreshToken, gState.clientSecret, rawPwd]) {
+        assert.ok(!list.text.includes(secret), `Secret leaked in GET /api/connectors after exchange`);
+      }
+
+      return `IMAP NO [ALERT] -> 400 (no WWW-Authenticate) + in-place email_imap->email_gmail + loopback exchange -> connected OK`;
+    } finally {
+      imap.server.close();
+      googleServer.close();
+      for (const cid of cleanupIds) {
+        await httpJson(`/api/connectors/${cid}`, { method: "DELETE", expectedStatus: [200, 204] }).catch(() => {});
+      }
+    }
   });
 }
 
@@ -3294,9 +5277,9 @@ async function main() {
     await suiteSecurityAndOAuth();
     await suiteFrontendServing();
     await suiteR1ProjectsWorkspacesCodeGraph();
-    await suiteR2BrowserGraphControls();
     await suiteR3AgentsWorkflowsScheduler();
     await suiteR4ConnectorsAndIngestion();
+    await suiteR2BrowserGraphControls();
     await suiteR5DataPreservation();
   }
 

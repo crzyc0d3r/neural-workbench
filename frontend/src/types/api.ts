@@ -1,9 +1,11 @@
 export type WorkspaceId =
+  | 'dashboard'
   | 'graph'
   | 'timeline'
   | 'threads'
   | 'search'
   | 'projects'
+  | 'workflows'
   | 'connectors'
   | 'analytics'
   | 'import-export'
@@ -565,22 +567,58 @@ export interface CodeSearchResponse {
 // R3: Workflows, Remote Agents & Scheduled Tasks
 // =============================================================================
 
+export type WorkflowStepType =
+  | 'crew_agent'
+  | 'cli_agent'
+  | 'crew_synthesizer'
+  | 'db_query'
+  | 'graph_query'
+  | 'store_memory'
+  | 'connector_fetch'
+  | 'web_search'
+  | 'web_fetch'
+  | 'http_request'
+  | 'mcp_tool'
+  | 'shell_cmd'
+  | 'condition_router'
+  | 'parallel_map'
+  | 'transform_json'
+  | 'agent_task';
+
+export interface WorkflowNodePosition {
+  x: number;
+  y: number;
+}
+
 export interface WorkflowNodeSpec {
   key: string;
   title: string;
-  node_type: 'graph_query' | 'agent_task' | 'shell_cmd' | 'store_memory' | string;
+  node_type: WorkflowStepType | string;
   depends_on?: string[];
+  position?: WorkflowNodePosition;
   config?: Record<string, unknown>;
 }
 
 export interface WorkflowEdgeSpec {
+  id?: string;
   from: string;
   to: string;
+  source_handle?: string;
+  target_handle?: string;
+  label?: string;
+  condition_branch?: 'true' | 'false' | string;
+}
+
+export interface WorkflowViewport {
+  x: number;
+  y: number;
+  zoom: number;
 }
 
 export interface WorkflowGraphSpec {
   nodes: WorkflowNodeSpec[];
   edges: WorkflowEdgeSpec[];
+  viewport?: WorkflowViewport;
 }
 
 export interface WorkflowDto {
@@ -591,8 +629,148 @@ export interface WorkflowDto {
   description: string;
   graph_spec: WorkflowGraphSpec;
   is_active: boolean;
+  category?: string;
+  tags?: string[];
+  default_provider_id?: string | null;
+  default_model?: string;
+  default_agent_cli?: string;
   created_at: string;
   updated_at: string;
+}
+
+/** Provider kinds supported by the backend `invoke_llm` router. */
+export type WorkflowProviderKind =
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'xai'
+  | 'openrouter'
+  | 'groq'
+  | 'deepseek'
+  | 'ollama'
+  | 'vllm'
+  | 'lmstudio'
+  | 'llamacpp'
+  | 'openai_compatible'
+  | 'cli'
+  | string;
+
+/** A user-configured model provider row (`workflow_model_providers`). Secrets are redacted. */
+export interface WorkflowModelProviderDto {
+  id: string;
+  name: string;
+  provider_kind: WorkflowProviderKind;
+  base_url: string;
+  /** Never returned in plaintext; `***` or empty when present. */
+  api_key?: string;
+  has_api_key: boolean;
+  default_model: string;
+  models: string[];
+  extra_headers?: Record<string, string>;
+  cli_command: string;
+  cli_args: string[];
+  enabled: boolean;
+  is_default: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** A provider available via server environment variables (e.g. `OPENAI_API_KEY`). */
+export interface EnvProviderStatusDto {
+  provider_kind: WorkflowProviderKind;
+  env_var: string;
+  configured: boolean;
+  label?: string;
+  default_model?: string;
+  base_url?: string;
+  models?: string[];
+}
+
+/** A locally probed model server (Ollama, vLLM, LM Studio, llama.cpp). */
+export interface LocalModelServerDto {
+  /** e.g. 'ollama' | 'vllm' | 'lmstudio' | 'llamacpp' */
+  kind: WorkflowProviderKind;
+  /** Human label, e.g. 'Ollama' */
+  name: string;
+  /** Alias of `kind` (normalized client-side). */
+  provider_kind?: WorkflowProviderKind;
+  /** Alias of `name` (normalized client-side). */
+  label?: string;
+  base_url: string;
+  reachable: boolean;
+  models: string[];
+  latency_ms?: number | null;
+  error?: string | null;
+}
+
+/** An installed CLI agent binary detected on the server PATH. */
+export interface DetectedCliDto {
+  name: string;
+  label?: string;
+  installed: boolean;
+  /** Normalized client-side from backend `path`. */
+  binary_path?: string | null;
+  /** Raw backend field (alias of `binary_path`). */
+  path?: string | null;
+  version?: string | null;
+  headless_example?: string;
+}
+
+export interface WorkflowProvidersCatalogResponse {
+  providers: WorkflowModelProviderDto[];
+  env_providers: EnvProviderStatusDto[];
+  local_servers: LocalModelServerDto[];
+  detected_clis: DetectedCliDto[];
+  /** Provider kinds the backend router accepts (optional). */
+  provider_kinds?: unknown[];
+}
+
+/** A saved external database connection usable by `db_query` steps. DSN passwords are redacted. */
+export interface WorkflowDbConnectionDto {
+  id: string;
+  name: string;
+  db_kind: 'postgres' | 'sqlite' | 'brain_postgres' | string;
+  connection_uri: string;
+  read_only: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** A workflow template, either built-in (frontend catalog) or user-saved (`workflow_templates`). */
+export interface WorkflowTemplateDto {
+  id: string;
+  slug: string;
+  name: string;
+  category: string;
+  badge: string;
+  tagline: string;
+  description: string;
+  is_builtin: boolean;
+  required_capabilities: string[];
+  graph_spec: WorkflowGraphSpec;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TestWorkflowStepRequest {
+  node: WorkflowNodeSpec;
+  mock_upstream?: Record<string, unknown>;
+  input?: Record<string, unknown>;
+  prompt?: string;
+  project_id?: string | null;
+  workspace_id?: string | null;
+  default_provider_id?: string | null;
+  default_model?: string;
+  default_agent_cli?: string;
+}
+
+export interface TestWorkflowStepResponse {
+  ok: boolean;
+  duration_ms: number;
+  output: Record<string, unknown>;
+  logs: string;
+  resolved_config?: Record<string, unknown>;
+  error?: string | null;
 }
 
 export interface TaskRunDto {
@@ -670,7 +848,14 @@ export interface ScheduledTaskDto {
 export interface IngestionConnectorDto {
   id: string;
   name: string;
-  connector_type: 'email_imap' | 'email_gmail' | 'email_mbox' | 'plaud' | 'mcp_source' | string;
+  connector_type:
+    | 'email_m365'
+    | 'email_imap'
+    | 'email_gmail'
+    | 'email_mbox'
+    | 'plaud'
+    | 'mcp_source'
+    | string;
   topic_slug: string;
   config: Record<string, unknown>;
   enabled: boolean;
@@ -680,6 +865,21 @@ export interface IngestionConnectorDto {
   items_ingested: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface UpdateConnectorRequest {
+  name?: string;
+  connector_type?: string;
+  topic_slug?: string;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface ConnectorOAuthDefaultsDto {
+  google_client_id_configured: boolean;
+  m365_client_id_configured: boolean;
+  plaud_mcp_oauth_supported?: boolean;
+  plaud_default_mcp_url?: string;
 }
 
 export interface IngestionRunDto {
@@ -704,4 +904,201 @@ export interface IngestResponse {
   nodes_created: number;
   edges_created: number;
   memory_ids: string[];
+}
+
+// =============================================================================
+// R5: Executive Dashboard, Workflow In-Place Updates & M365 OAuth 2.0 Connector
+// =============================================================================
+
+export interface DashboardGoalItem {
+  thread_id: string;
+  title: string;
+  current_goal: string;
+  last_agent: string;
+  topic_name?: string | null;
+  updated_at: string;
+}
+
+export interface DashboardDecisionItem {
+  text: string;
+  thread_id: string;
+  thread_title: string;
+  updated_at: string;
+}
+
+export interface DashboardActionItem {
+  text: string;
+  thread_id?: string | null;
+  source_title: string;
+  source_kind: string;
+}
+
+export interface MemoryTypeCount {
+  memory_type: string;
+  count: number;
+}
+
+export interface DashboardDigest {
+  headline: string;
+  total_memories: number;
+  memories_last_7d: number;
+  active_threads_count: number;
+  active_goals: DashboardGoalItem[];
+  recent_decisions: DashboardDecisionItem[];
+  open_action_items: DashboardActionItem[];
+  memory_types: MemoryTypeCount[];
+}
+
+export interface DashboardResponse {
+  digest: DashboardDigest;
+  continue_threads: ThreadDto[];
+  projects: ProjectDto[];
+  recent_workspaces: WorkspaceDto[];
+  workflows_count: number;
+  upcoming_schedules: ScheduledTaskDto[];
+  recent_runs: TaskRunDto[];
+  connectors: IngestionConnectorDto[];
+  recent_activity: ActivityEventDto[];
+}
+
+export interface UpdateWorkflowRequest {
+  name?: string;
+  description?: string;
+  project_id?: string | null;
+  workspace_id?: string | null;
+  graph_spec?: WorkflowGraphSpec;
+  is_active?: boolean;
+  category?: string;
+  tags?: string[];
+  default_provider_id?: string | null;
+  default_model?: string;
+  default_agent_cli?: string;
+}
+
+export interface CreateWorkflowRequest {
+  name: string;
+  description?: string;
+  project_id?: string;
+  workspace_id?: string;
+  graph_spec: WorkflowGraphSpec;
+  is_active?: boolean;
+  category?: string;
+  tags?: string[];
+  default_provider_id?: string | null;
+  default_model?: string;
+  default_agent_cli?: string;
+}
+
+export interface M365OAuthStartRequest {
+  connector_id?: string;
+  name?: string;
+  topic_slug?: string;
+  client_id?: string;
+  tenant_id?: string;
+  client_secret?: string;
+  redirect_uri?: string;
+  folder?: string;
+  auth_base_url?: string;
+  graph_base_url?: string;
+}
+
+export interface M365OAuthStartResponse {
+  connector_id: string;
+  auth_url: string;
+  state: string;
+  redirect_uri: string;
+}
+
+export interface M365DeviceStartRequest {
+  connector_id?: string;
+  name?: string;
+  topic_slug?: string;
+  client_id?: string;
+  tenant_id?: string;
+  folder?: string;
+  auth_base_url?: string;
+  graph_base_url?: string;
+}
+
+export interface M365DeviceStartResponse {
+  connector_id: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete?: string | null;
+  expires_in: number;
+  interval: number;
+  message: string;
+}
+
+export interface M365DevicePollResponse {
+  status: 'pending' | 'connected' | string;
+  connector_id?: string;
+  account_email?: string | null;
+  account_name?: string | null;
+  error?: string | null;
+}
+
+export interface GmailOAuthStartRequest {
+  connector_id?: string;
+  name?: string;
+  topic_slug?: string;
+  client_id?: string;
+  client_secret?: string;
+  redirect_uri?: string;
+  query?: string;
+  auth_base_url?: string;
+  token_url?: string;
+  api_base_url?: string;
+}
+
+export interface GmailOAuthStartResponse {
+  connector_id: string;
+  auth_url: string;
+  state: string;
+  redirect_uri: string;
+}
+
+export interface GmailOAuthExchangeRequest {
+  connector_id?: string;
+  code_or_url: string;
+}
+
+export interface GmailOAuthExchangeResponse {
+  status: string;
+  connector_id: string;
+  account_email: string;
+}
+
+export interface PlaudOAuthStartRequest {
+  connector_id?: string;
+  name?: string;
+  topic_slug?: string;
+  mcp_url?: string;
+  redirect_uri?: string;
+  client_id?: string;
+  client_secret?: string;
+  max_items?: number;
+  auth_base_url?: string;
+  token_url?: string;
+  registration_url?: string;
+}
+
+export interface PlaudOAuthStartResponse {
+  connector_id: string;
+  auth_url: string;
+  state: string;
+  redirect_uri: string;
+  mcp_url: string;
+}
+
+export interface PlaudOAuthExchangeRequest {
+  connector_id?: string;
+  code_or_url: string;
+}
+
+export interface PlaudOAuthExchangeResponse {
+  status: string;
+  connector_id: string;
+  account_email: string;
+  account_name?: string | null;
 }

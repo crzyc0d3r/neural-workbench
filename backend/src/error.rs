@@ -18,6 +18,8 @@ pub enum AppError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    BadGateway(String),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("Internal error: {0}")]
@@ -42,6 +44,7 @@ impl IntoResponse for AppError {
             AppError::Forbidden(m) => (StatusCode::FORBIDDEN, m.clone(), None),
             AppError::NotFound(m) => (StatusCode::NOT_FOUND, m.clone(), None),
             AppError::Conflict(m) => (StatusCode::CONFLICT, m.clone(), None),
+            AppError::BadGateway(m) => (StatusCode::BAD_GATEWAY, m.clone(), None),
             AppError::Database(e) => {
                 tracing::error!(error = %e, "Database error");
                 (

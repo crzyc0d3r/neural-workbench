@@ -19,7 +19,7 @@ import type { AgentSetupConfig, ApiKeyDto, SetupConfigsResponse } from '../types
 import { AgentBadge } from '../components/AgentBadge';
 import { CopyButton } from '../components/CopyButton';
 
-interface SetupHubViewProps {
+export interface SetupHubViewProps {
   defaultPublicUrl?: string;
   onNotify: (kind: 'success' | 'error' | 'info', message: string) => void;
 }
@@ -335,7 +335,6 @@ bearer_token_env_var = "BRAIN_API_KEY"
     };
   }
 
-  // Claude Code Streamable HTTP MCP JSON
   const snippet = JSON.stringify(
     {
       mcpServers: {
@@ -380,7 +379,6 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
   const [creatingKey, setCreatingKey] = useState(false);
   const [newlyCreatedSecret, setNewlyCreatedSecret] = useState<string | null>(null);
 
-  // Sync defaultPublicUrl once serverStatus arrives if user hasn't manually edited remoteUrl
   useEffect(() => {
     if (defaultPublicUrl && !isLocalUrl(defaultPublicUrl) && !remoteEditedRef.current) {
       setRemoteUrl(defaultPublicUrl.trim().replace(/\/+$/, ''));
@@ -391,7 +389,6 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
   const activeUrl =
     urlMode === 'local' ? localUrl : remoteUrl.trim() || 'https://brain.yourdomain.com';
 
-  // Debounced (250ms) fetch with AbortController
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
@@ -403,7 +400,6 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        // Fallback templates handle everything gracefully
       } finally {
         if (!controller.signal.aborted) {
           setLoadingConfigs(false);
@@ -463,8 +459,6 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
     }
   };
 
-  // Resolve backend-provided agent config if present, else use rich client template,
-  // and ALWAYS substitute newlyCreatedSecret into both configSnippet & cliCommand
   const activeTab = AGENT_TABS.find((t) => t.id === activeAgentId) || AGENT_TABS[0];
 
   const resolvedAgentContent = useMemo(() => {
@@ -499,25 +493,25 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
   }, [activeTab, activeUrl, newlyCreatedSecret, serverConfigs]);
 
   return (
-    <div className="flex flex-col h-full overflow-hidden">
-      <header className="shrink-0 border-b border-slate-800/80 bg-[#0c111d]/90 px-4 lg:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="pl-10 lg:pl-0">
-          <h1 className="text-sm font-semibold text-slate-100">Agent Setup Hub</h1>
-          <p className="text-[11px] text-slate-400">
+    <div className="flex flex-col h-full overflow-hidden ui-canvas">
+      <header className="shrink-0 border-b ui-divider bg-[var(--bg-surface)] px-4 lg:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="pl-9 lg:pl-0">
+          <h1 className="text-sm font-semibold text-[var(--text-primary)]">Agent Setup Hub</h1>
+          <p className="text-xs text-[var(--text-muted)]">
             Connect all 9 AI agents to your shared Brain MCP server with one-click configs & keys
           </p>
         </div>
 
         {/* Local vs Remote URL Toggle */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-xl bg-[#090d16] border border-slate-800 p-1">
+          <div className="inline-flex rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] p-0.5">
             <button
               type="button"
               onClick={() => setUrlMode('local')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer ${
                 urlMode === 'local'
-                  ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/35'
-                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-xs font-semibold'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               <Laptop className="h-3.5 w-3.5" />
@@ -526,10 +520,10 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
             <button
               type="button"
               onClick={() => setUrlMode('remote')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer ${
                 urlMode === 'remote'
-                  ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-400/35'
-                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-xs font-semibold'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               <Globe className="h-3.5 w-3.5" />
@@ -546,28 +540,30 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                 setRemoteUrl(e.target.value);
               }}
               placeholder="https://brain.yourdomain.com"
-              className="w-60 rounded-lg bg-[#090d16] border border-indigo-500/40 focus:border-indigo-400 focus:outline-none px-3 py-1.5 text-xs font-mono text-slate-100"
+              className="ui-input !w-60 !py-1.5 !text-xs font-mono"
             />
           ) : (
-            <span className="text-xs font-mono text-cyan-300 bg-[#090d16] border border-slate-800 px-3 py-1.5 rounded-lg">
+            <span className="text-xs font-mono text-[var(--accent)] bg-[var(--accent-soft)] border border-[var(--accent-border)] px-3 py-1.5 rounded-lg">
               {localUrl}/mcp
             </span>
           )}
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 lg:p-6 space-y-6">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
         <div className="max-w-6xl mx-auto space-y-6">
           {/* Inline API Key Manager */}
-          <section className="rounded-2xl bg-[#111827] border border-slate-800/90 p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Key className="h-4 w-4 text-amber-400" />
+          <section className="ui-card p-5 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="h-9 w-9 rounded-lg bg-amber-500/12 border border-amber-500/25 flex items-center justify-center">
+                  <Key className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                </div>
                 <div>
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  <h2 className="text-sm font-semibold text-[var(--text-primary)]">
                     Bearer API Key Manager
                   </h2>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-xs text-[var(--text-muted)]">
                     Issue per-agent Bearer tokens for MCP and REST authentication
                   </p>
                 </div>
@@ -579,13 +575,9 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                   value={newKeyName}
                   onChange={(e) => setNewKeyName(e.target.value)}
                   placeholder="Key label (e.g. cursor-laptop)"
-                  className="w-48 sm:w-56 rounded-lg bg-[#090d16] border border-slate-800 focus:border-cyan-500/60 focus:outline-none px-3 py-1.5 text-xs text-slate-100"
+                  className="ui-input !w-48 sm:!w-56 !py-1.5 !text-xs"
                 />
-                <button
-                  type="submit"
-                  disabled={creatingKey}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-60 text-slate-950 font-semibold text-xs px-3 py-1.5 cursor-pointer"
-                >
+                <button type="submit" disabled={creatingKey} className="ui-btn-primary !py-1.5">
                   {creatingKey ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
@@ -597,18 +589,23 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
             </div>
 
             {newlyCreatedSecret && (
-              <div className="rounded-xl bg-amber-500/10 border border-amber-400/35 p-3.5 space-y-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-                  <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+              <div className="rounded-xl bg-[var(--warning-soft)] border border-[var(--warning-border)] p-4 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--warning)]">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
                   <span>Copy your new API key now — it will not be shown again!</span>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#090d16] border border-amber-500/25 px-3 py-2">
-                  <code className="text-xs font-mono text-amber-100 break-all">
+                <div className="flex flex-wrap items-center justify-between gap-2 ui-card px-3 py-2">
+                  <code className="text-xs font-mono text-[var(--text-primary)] break-all">
                     {newlyCreatedSecret}
                   </code>
-                  <CopyButton text={newlyCreatedSecret} label="Copy Key" variant="primary" size="xs" />
+                  <CopyButton
+                    text={newlyCreatedSecret}
+                    label="Copy Key"
+                    variant="primary"
+                    size="xs"
+                  />
                 </div>
-                <p className="text-[10px] text-amber-200/70">
+                <p className="text-[11px] text-[var(--text-secondary)]">
                   The config snippets and CLI commands below automatically preview with this key
                   while this banner is open.
                 </p>
@@ -616,61 +613,67 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
             )}
 
             {keysLoading ? (
-              <div className="text-xs text-slate-500 py-2 flex items-center gap-2">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+              <div className="text-xs text-[var(--text-muted)] py-2 flex items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                 <span>Loading API keys...</span>
               </div>
             ) : keys.length === 0 ? (
-              <div className="text-xs text-slate-500 bg-[#090d16]/60 border border-slate-800/80 rounded-xl px-4 py-3">
-                No API keys created yet. In <code className="text-slate-300">local_open</code> mode
-                keys are optional; create one before enabling <code className="text-slate-300">secured</code> mode.
+              <div className="text-xs text-[var(--text-secondary)] ui-subtle px-4 py-3">
+                No API keys created yet. In{' '}
+                <code className="font-mono font-medium text-[var(--text-primary)]">local_open</code>{' '}
+                mode keys are optional; create one before enabling{' '}
+                <code className="font-mono font-medium text-[var(--text-primary)]">secured</code>{' '}
+                mode.
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
-                    <tr className="border-b border-slate-800 text-[10px] uppercase tracking-wider text-slate-500">
-                      <th className="pb-2 font-semibold">Name</th>
-                      <th className="pb-2 font-semibold">Prefix</th>
-                      <th className="pb-2 font-semibold">Scopes</th>
-                      <th className="pb-2 font-semibold">Created</th>
-                      <th className="pb-2 font-semibold">Last Used</th>
-                      <th className="pb-2 font-semibold text-right">Action</th>
+                    <tr className="border-b ui-divider ui-section-title">
+                      <th className="pb-2.5 font-semibold">Name</th>
+                      <th className="pb-2.5 font-semibold">Prefix</th>
+                      <th className="pb-2.5 font-semibold">Scopes</th>
+                      <th className="pb-2.5 font-semibold">Created</th>
+                      <th className="pb-2.5 font-semibold">Last Used</th>
+                      <th className="pb-2.5 font-semibold text-right">Action</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/60">
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
                     {keys.map((k) => {
                       const revoked = Boolean(k.revoked_at);
                       return (
                         <tr key={k.id} className={revoked ? 'opacity-45' : ''}>
-                          <td className="py-2.5 font-medium text-slate-200">{k.name}</td>
-                          <td className="py-2.5 font-mono text-cyan-300">{k.key_prefix}…</td>
+                          <td className="py-2.5 font-medium text-[var(--text-primary)]">
+                            {k.name}
+                          </td>
+                          <td className="py-2.5 font-mono text-[var(--accent)]">
+                            {k.key_prefix}…
+                          </td>
                           <td className="py-2.5">
                             <div className="flex items-center gap-1">
                               {(k.scopes || ['mcp', 'api']).map((s) => (
-                                <span
-                                  key={s}
-                                  className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono"
-                                >
+                                <span key={s} className="ui-badge !text-[10.5px] font-mono">
                                   {s}
                                 </span>
                               ))}
                             </div>
                           </td>
-                          <td className="py-2.5 text-slate-400">
+                          <td className="py-2.5 text-[var(--text-muted)]">
                             {formatRelativeTime(k.created_at)}
                           </td>
-                          <td className="py-2.5 text-slate-400">
+                          <td className="py-2.5 text-[var(--text-muted)]">
                             {k.last_used_at ? formatRelativeTime(k.last_used_at) : 'Never'}
                           </td>
                           <td className="py-2.5 text-right">
                             {revoked ? (
-                              <span className="text-[10px] text-rose-400 font-medium">Revoked</span>
+                              <span className="text-[11px] text-[var(--danger)] font-medium">
+                                Revoked
+                              </span>
                             ) : (
                               <button
                                 type="button"
                                 onClick={() => void handleRevokeKey(k.id, k.name)}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                                className="ui-btn-danger !py-1 !px-2.5 !text-xs"
                               >
                                 <Trash2 className="h-3 w-3" />
                                 <span>Revoke</span>
@@ -687,8 +690,8 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
           </section>
 
           {/* 9-Agent Tabs */}
-          <section className="rounded-2xl bg-[#111827] border border-slate-800/90 overflow-hidden">
-            <div className="flex items-center gap-1.5 overflow-x-auto px-4 pt-3 pb-2.5 border-b border-slate-800/80 bg-[#0d1322]">
+          <section className="ui-card overflow-hidden">
+            <div className="flex items-center gap-1.5 overflow-x-auto px-4 py-2.5 border-b ui-divider bg-[var(--bg-subtle)]/65">
               {AGENT_TABS.map((tab) => {
                 const active = tab.id === activeAgentId;
                 return (
@@ -696,15 +699,15 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveAgentId(tab.id)}
-                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-medium transition-all shrink-0 cursor-pointer ${
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium transition-all shrink-0 cursor-pointer ${
                       active
-                        ? 'bg-slate-800 border-cyan-400/40 text-slate-50 shadow-sm'
-                        : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+                        ? 'bg-[var(--bg-surface)] border-[var(--accent-border)] text-[var(--accent)] font-semibold shadow-xs'
+                        : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]/60'
                     }`}
                   >
                     <span>{tab.label}</span>
                     {tab.category === 'remote' && (
-                      <span className="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
+                      <span className="text-[9.5px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-semibold">
                         OAuth
                       </span>
                     )}
@@ -715,23 +718,26 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
               <button
                 type="button"
                 onClick={() => setConfigRefreshTick((n) => n + 1)}
-                className="ml-auto p-1.5 rounded-lg text-slate-500 hover:text-slate-200 shrink-0 cursor-pointer"
+                className="ml-auto ui-btn-ghost !p-1.5 shrink-0"
                 title="Refresh server config templates"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loadingConfigs ? 'animate-spin' : ''}`} />
               </button>
             </div>
 
-            <div className="p-5 space-y-5">
+            <div className="p-5 sm:p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <AgentBadge agent={activeTab.badgeAgent} size="md" />
-                  <span className="text-xs text-slate-400">
-                    Endpoint: <code className="text-cyan-300 font-mono">{activeUrl.replace(/\/+$/, '')}/mcp</code>
+                  <span className="text-xs text-[var(--text-secondary)]">
+                    Endpoint:{' '}
+                    <code className="text-[var(--accent)] font-mono font-medium">
+                      {activeUrl.replace(/\/+$/, '')}/mcp
+                    </code>
                   </span>
                 </div>
                 {activeTab.category === 'remote' && (
-                  <span className="inline-flex items-center gap-1.5 text-[11px] text-indigo-200 bg-indigo-500/15 border border-indigo-400/30 px-2.5 py-1 rounded-lg">
+                  <span className="inline-flex items-center gap-1.5 text-xs text-[var(--accent)] bg-[var(--accent-soft)] border border-[var(--accent-border)] px-2.5 py-1 rounded-lg font-medium">
                     <ShieldCheck className="h-3.5 w-3.5" />
                     <span>OAuth 2.1 DCR + PKCE S256 Ready</span>
                   </span>
@@ -739,7 +745,7 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
               </div>
 
               {resolvedAgentContent.oauthInfo && (
-                <div className="rounded-xl bg-indigo-500/10 border border-indigo-400/25 px-4 py-3 text-xs text-indigo-100 leading-relaxed">
+                <div className="rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] px-4 py-3 text-xs text-[var(--text-primary)] leading-relaxed">
                   {resolvedAgentContent.oauthInfo}
                 </div>
               )}
@@ -747,13 +753,17 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
               {/* 1. One-Command CLI Installer */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                    <Terminal className="h-4 w-4 text-emerald-400" />
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                    <Terminal className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                     <span>One-Command CLI Installer</span>
                   </div>
-                  <CopyButton text={resolvedAgentContent.cliCommand} label="Copy Command" size="xs" />
+                  <CopyButton
+                    text={resolvedAgentContent.cliCommand}
+                    label="Copy Command"
+                    size="xs"
+                  />
                 </div>
-                <pre className="rounded-xl bg-[#090d16] border border-slate-800 px-4 py-3 text-xs font-mono text-emerald-300 overflow-x-auto">
+                <pre className="ui-subtle px-4 py-3 text-xs font-mono text-emerald-700 dark:text-emerald-300 overflow-x-auto">
                   {resolvedAgentContent.cliCommand}
                 </pre>
               </div>
@@ -761,10 +771,10 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
               {/* 2. MCP Config / Connector JSON or TOML */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                    <FileCode2 className="h-4 w-4 text-cyan-400" />
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                    <FileCode2 className="h-4 w-4 text-[var(--accent)]" />
                     <span>MCP Config — </span>
-                    <code className="text-[11px] font-mono text-cyan-300">
+                    <code className="text-xs font-mono text-[var(--accent)]">
                       {resolvedAgentContent.configFile}
                     </code>
                   </div>
@@ -775,7 +785,7 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                     size="xs"
                   />
                 </div>
-                <pre className="rounded-xl bg-[#090d16] border border-slate-800 p-4 text-xs font-mono text-slate-200 overflow-x-auto leading-relaxed">
+                <pre className="ui-subtle p-4 text-xs font-mono text-[var(--text-primary)] overflow-x-auto leading-relaxed">
                   {resolvedAgentContent.configSnippet}
                 </pre>
               </div>
@@ -783,8 +793,8 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
               {/* 3. Mandatory Cross-Agent Memory Loop Instructions */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                    <BookOpen className="h-4 w-4 text-violet-400" />
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                    <BookOpen className="h-4 w-4 text-violet-600 dark:text-violet-400" />
                     <span>{activeTab.instructionsLabel}</span>
                   </div>
                   <CopyButton
@@ -793,7 +803,7 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                     size="xs"
                   />
                 </div>
-                <pre className="rounded-xl bg-[#090d16] border border-slate-800 p-4 text-xs font-mono text-slate-300 whitespace-pre-wrap leading-relaxed max-h-72 overflow-y-auto">
+                <pre className="ui-subtle p-4 text-xs font-mono text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed max-h-72 overflow-y-auto">
                   {resolvedAgentContent.instructions}
                 </pre>
               </div>

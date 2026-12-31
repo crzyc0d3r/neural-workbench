@@ -20,14 +20,14 @@ import type {
 } from '../types/api';
 import { AgentBadge, NodeTypeBadge } from '../components/AgentBadge';
 
-interface SearchViewProps {
+export interface SearchViewProps {
   onOpenThread: (threadId: string) => void;
   onNotify: (kind: 'success' | 'error' | 'info', message: string) => void;
 }
 
 const MODES: Array<{ id: SearchMode; label: string; desc: string }> = [
   { id: 'hybrid', label: 'Hybrid RRF', desc: 'DiskANN + FTS + Graph' },
-  { id: 'vector', label: 'Vector DiskANN', desc: '384-dim cosine' },
+  { id: 'vector', label: 'Semantic Vector', desc: '384-dim DiskANN cosine' },
   { id: 'keyword', label: 'Keyword FTS', desc: 'Postgres tsvector' },
   { id: 'graph', label: 'Graph', desc: 'Entity neighborhood' },
 ];
@@ -66,11 +66,11 @@ function ScoreBar({
   const pct = maxRef > 0 ? Math.min(100, (safeVal / maxRef) * 100) : 0;
   return (
     <div className="space-y-1">
-      <div className="flex items-center justify-between text-[10px]">
-        <span className="text-slate-400">{label}</span>
-        <span className="font-mono text-slate-300">{safeVal.toFixed(3)}</span>
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-[var(--text-muted)]">{label}</span>
+        <span className="font-mono text-[var(--text-secondary)]">{safeVal.toFixed(3)}</span>
       </div>
-      <div className="h-1.5 rounded-full bg-slate-800/90 overflow-hidden">
+      <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-subtle)] overflow-hidden">
         <div
           className={`h-full rounded-full transition-all duration-300 ${colorClass}`}
           style={{ width: `${Math.max(pct, safeVal > 0 ? 4 : 0)}%` }}
@@ -85,6 +85,7 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
   const [mode, setMode] = useState<SearchMode>('hybrid');
   const [agent, setAgent] = useState('');
   const [topic, setTopic] = useState('');
+  const [memoryType, setMemoryType] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [pinnedOnly, setPinnedOnly] = useState(false);
@@ -117,6 +118,7 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
           mode,
           agent: agent || undefined,
           topic: topic || undefined,
+          memory_type: memoryType || undefined,
           date_from: dateFrom || undefined,
           date_to: dateTo || undefined,
           pinned_only: pinnedOnly || undefined,
@@ -132,7 +134,18 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
         setLoading(false);
       }
     },
-    [query, mode, agent, topic, dateFrom, dateTo, pinnedOnly, includePrivate, onNotify],
+    [
+      query,
+      mode,
+      agent,
+      topic,
+      memoryType,
+      dateFrom,
+      dateTo,
+      pinnedOnly,
+      includePrivate,
+      onNotify,
+    ],
   );
 
   // Re-run search smoothly when mode or filters change after initial search
@@ -143,32 +156,31 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
       }, 150);
       return () => window.clearTimeout(timer);
     }
-  }, [mode, agent, topic, dateFrom, dateTo, pinnedOnly, includePrivate]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mode, agent, topic, memoryType, dateFrom, dateTo, pinnedOnly, includePrivate]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     void executeSearch();
   };
 
-  // Normalize bar scale across current result batch so small RRF scores (~0.03) still render vividly
   const maxVector = Math.max(1, ...results.map((r) => r.vector_score || 0));
   const maxFts = Math.max(0.1, ...results.map((r) => r.fts_score || 0));
   const maxGraph = Math.max(0.1, ...results.map((r) => r.graph_score || 0));
   const maxCombined = Math.max(0.05, ...results.map((r) => r.combined_score || 0));
 
   return (
-    <div className="flex flex-col h-full overflow-hidden">
+    <div className="flex flex-col h-full overflow-hidden ui-canvas">
       {/* Search Header */}
-      <header className="shrink-0 border-b border-slate-800/80 bg-[#0c111d]/95 px-4 lg:px-6 py-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 pl-10 lg:pl-0">
+      <header className="shrink-0 border-b ui-divider bg-[var(--bg-surface)] px-4 lg:px-6 py-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 pl-9 lg:pl-0">
           <div>
-            <h1 className="text-sm font-semibold text-slate-100">Hybrid Neural Search</h1>
-            <p className="text-[11px] text-slate-400">
-              Reciprocal Rank Fusion over pgvectorscale DiskANN, Postgres FTS, and Knowledge Graph
+            <h1 className="text-sm font-semibold text-[var(--text-primary)]">Hybrid Search</h1>
+            <p className="text-xs text-[var(--text-muted)]">
+              Semantic DiskANN vectors + full-text keyword match + knowledge graph boost
             </p>
           </div>
           {elapsedMs !== null && hasSearched && (
-            <span className="text-[11px] font-mono text-cyan-300 bg-cyan-500/10 border border-cyan-500/25 px-2.5 py-1 rounded-lg">
+            <span className="ui-badge font-mono !text-[var(--accent)] !border-[var(--accent-border)] !bg-[var(--accent-soft)]">
               {results.length} results · {elapsedMs}ms
             </span>
           )}
@@ -176,21 +188,22 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
 
         {/* Search Input + Mode Pills */}
         <form onSubmit={handleSubmit} className="space-y-3">
-          <div className="flex flex-col sm:flex-row gap-2">
+          <div className="flex flex-col sm:flex-row gap-2.5">
             <div className="relative flex-1">
-              <Search className="h-4 w-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <Search className="h-4 w-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
+                autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Ask a conceptual question, recall a decision, or search exact symbols..."
-                className="w-full rounded-xl bg-[#090d16] border border-slate-700/90 focus:border-cyan-400/70 focus:outline-none focus:ring-2 focus:ring-cyan-500/20 pl-10 pr-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500"
+                placeholder="Ask a conceptual question, recall a decision, email, or search exact symbols..."
+                className="ui-input !pl-10 !py-2.5"
               />
             </div>
             <button
               type="submit"
               disabled={loading || !query.trim()}
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-semibold text-xs px-5 py-2.5 transition-colors cursor-pointer shrink-0"
+              className="ui-btn-primary !px-5 !py-2.5 shrink-0"
             >
               {loading ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -203,17 +216,17 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Mode toggle */}
-            <div className="inline-flex items-center rounded-xl bg-[#090d16] border border-slate-800 p-1">
+            <div className="inline-flex items-center rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] p-0.5">
               {MODES.map((m) => (
                 <button
                   key={m.id}
                   type="button"
                   onClick={() => setMode(m.id)}
                   title={m.desc}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer ${
                     mode === m.id
-                      ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/35'
-                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                      ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {m.label}
@@ -224,7 +237,7 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
             <select
               value={agent}
               onChange={(e) => setAgent(e.target.value)}
-              className="rounded-lg bg-[#090d16] border border-slate-800 px-2.5 py-1.5 text-xs text-slate-200"
+              className="ui-select !w-auto !py-1.5 !px-2.5 !text-xs"
             >
               <option value="">All Agents</option>
               {KNOWN_AGENTS.map((a) => (
@@ -237,7 +250,7 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
             <select
               value={topic}
               onChange={(e) => setTopic(e.target.value)}
-              className="rounded-lg bg-[#090d16] border border-slate-800 px-2.5 py-1.5 text-xs text-slate-200"
+              className="ui-select !w-auto !py-1.5 !px-2.5 !text-xs"
             >
               <option value="">All Topics</option>
               {topics.map((t) => (
@@ -247,40 +260,52 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
               ))}
             </select>
 
+            <select
+              value={memoryType}
+              onChange={(e) => setMemoryType(e.target.value)}
+              className="ui-select !w-auto !py-1.5 !px-2.5 !text-xs"
+            >
+              <option value="">All Kinds</option>
+              <option value="turn">Conversations</option>
+              <option value="email">Emails</option>
+              <option value="plaud">Plaud Voice</option>
+              <option value="mcp_item">MCP Items</option>
+            </select>
+
             <input
               type="date"
               value={dateFrom}
               onChange={(e) => setDateFrom(e.target.value)}
               title="From date"
-              className="rounded-lg bg-[#090d16] border border-slate-800 px-2 py-1 text-xs text-slate-200"
+              className="ui-input !w-auto !py-1 !px-2.5 !text-xs"
             />
             <input
               type="date"
               value={dateTo}
               onChange={(e) => setDateTo(e.target.value)}
               title="To date"
-              className="rounded-lg bg-[#090d16] border border-slate-800 px-2 py-1 text-xs text-slate-200"
+              className="ui-input !w-auto !py-1 !px-2.5 !text-xs"
             />
 
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer ml-1">
+            <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] cursor-pointer ml-1 select-none">
               <input
                 type="checkbox"
                 checked={pinnedOnly}
                 onChange={(e) => setPinnedOnly(e.target.checked)}
-                className="rounded border-slate-700 bg-slate-900 text-amber-400"
+                className="rounded border-[var(--border-strong)] text-amber-500"
               />
-              <Pin className="h-3 w-3 text-amber-400" />
+              <Pin className="h-3 w-3 text-amber-500" />
               <span>Pinned</span>
             </label>
 
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+            <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={includePrivate}
                 onChange={(e) => setIncludePrivate(e.target.checked)}
-                className="rounded border-slate-700 bg-slate-900 text-rose-400"
+                className="rounded border-[var(--border-strong)] text-rose-500"
               />
-              <Lock className="h-3 w-3 text-rose-400" />
+              <Lock className="h-3 w-3 text-rose-500" />
               <span>Private</span>
             </label>
           </div>
@@ -288,15 +313,17 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
       </header>
 
       {/* Body: Results + Matched Graph Entities Sidebar */}
-      <div className="flex-1 flex overflow-hidden">
-        <div className="flex-1 overflow-y-auto p-4 lg:p-6 space-y-3">
+      <div className="flex-1 flex flex-col xl:flex-row overflow-hidden">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3.5">
           {!hasSearched ? (
-            <div className="rounded-2xl bg-[#111827] border border-slate-800/80 p-10 text-center max-w-xl mx-auto mt-8 space-y-3">
-              <Search className="h-8 w-8 text-cyan-400/70 mx-auto" />
-              <h2 className="text-sm font-semibold text-slate-100">
-                Search Across Every Agent Conversation
+            <div className="ui-card p-10 text-center max-w-xl mx-auto mt-8 space-y-3">
+              <div className="h-11 w-11 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center mx-auto">
+                <Search className="h-5 w-5 text-[var(--accent)]" />
+              </div>
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                Search Across Every Agent, Email & Recording
               </h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
                 Query semantic meaning with DiskANN vectors even when you don&apos;t remember exact
                 keywords, or combine full-text search and knowledge graph entity boosts.
               </p>
@@ -310,7 +337,7 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
                         setQuery(sample);
                         void executeSearch(sample);
                       }}
-                      className="text-[11px] px-3 py-1.5 rounded-full bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700 text-slate-300 cursor-pointer"
+                      className="ui-btn-secondary !py-1.5 !px-3 !text-xs !rounded-full"
                     >
                       Try &ldquo;{sample}&rdquo;
                     </button>
@@ -319,13 +346,14 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
               </div>
             </div>
           ) : loading ? (
-            <div className="flex items-center justify-center py-16 gap-2 text-xs text-slate-400">
-              <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+            <div className="flex items-center justify-center py-16 gap-2 text-xs text-[var(--text-muted)]">
+              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
               <span>Running {mode} retrieval...</span>
             </div>
           ) : results.length === 0 ? (
-            <div className="rounded-2xl bg-[#111827] border border-slate-800/80 p-10 text-center text-xs text-slate-400">
-              No matching memories found for <span className="text-slate-100">&ldquo;{query}&rdquo;</span>.
+            <div className="ui-card p-10 text-center text-xs text-[var(--text-muted)] max-w-xl mx-auto mt-6">
+              No matching memories found for{' '}
+              <span className="font-semibold text-[var(--text-primary)]">&ldquo;{query}&rdquo;</span>.
             </div>
           ) : (
             results.map((item) => {
@@ -334,26 +362,26 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
               return (
                 <article
                   key={item.memory.id}
-                  className="rounded-2xl bg-[#111827] border border-slate-800/90 hover:border-cyan-500/35 p-4 transition-colors space-y-3"
+                  className="ui-card ui-card-hover hover:!border-[var(--accent-border)] p-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <AgentBadge agent={item.memory.source_agent} size="sm" />
-                        <span className="text-xs font-semibold text-slate-100 truncate">
+                        <span className="text-[13.5px] font-semibold text-[var(--text-primary)] truncate">
                           {item.thread_title || 'Untitled Thread'}
                         </span>
                         {item.topic_name && (
-                          <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-400/30 text-indigo-200">
-                            <Folder className="h-2.5 w-2.5" />
+                          <span className="ui-badge !text-[11px]">
+                            <Folder className="h-3 w-3 text-[var(--accent)]" />
                             {item.topic_name}
                           </span>
                         )}
-                        <span className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-400">
-                          <Calendar className="h-2.5 w-2.5" />
+                        <span className="inline-flex items-center gap-1 text-xs font-mono text-[var(--text-muted)]">
+                          <Calendar className="h-3 w-3" />
                           {item.memory.date_bucket?.slice(0, 10)}
                         </span>
-                        <span className="text-[10px] text-slate-500">
+                        <span className="text-xs text-[var(--text-muted)]">
                           {formatRelativeTime(item.memory.created_at)}
                         </span>
                       </div>
@@ -363,7 +391,7 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
                       <button
                         type="button"
                         onClick={() => onOpenThread(item.memory.thread_id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/30 text-cyan-200 text-[11px] font-medium cursor-pointer shrink-0"
+                        className="ui-btn-secondary !py-1 !px-2.5 !text-xs shrink-0"
                       >
                         <span>Open Thread</span>
                         <ExternalLink className="h-3 w-3" />
@@ -372,17 +400,17 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
                   </div>
 
                   {item.memory.summary && (
-                    <div className="text-xs font-medium text-cyan-200/90">
+                    <div className="text-xs font-medium text-[var(--accent)]">
                       {item.memory.summary}
                     </div>
                   )}
 
-                  <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">
+                  <p className="text-[13.5px] text-[var(--text-secondary)] leading-relaxed whitespace-pre-wrap">
                     {pieces.map((p, i) =>
                       p.hit ? (
                         <mark
                           key={i}
-                          className="bg-cyan-500/25 text-cyan-100 rounded px-0.5 font-medium"
+                          className="bg-amber-200/75 text-slate-900 dark:bg-indigo-500/30 dark:text-indigo-100 rounded px-0.5 font-medium"
                         >
                           {p.part}
                         </mark>
@@ -394,30 +422,30 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
                   </p>
 
                   {/* Visual Score Breakdown Bars */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-800/80">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t ui-divider">
                     <ScoreBar
                       label="Vector DiskANN"
                       value={item.vector_score}
                       maxRef={maxVector}
-                      colorClass="bg-cyan-400"
+                      colorClass="bg-indigo-500"
                     />
                     <ScoreBar
                       label="FTS Keyword"
                       value={item.fts_score}
                       maxRef={maxFts}
-                      colorClass="bg-emerald-400"
+                      colorClass="bg-emerald-500"
                     />
                     <ScoreBar
                       label="Graph"
                       value={item.graph_score}
                       maxRef={maxGraph}
-                      colorClass="bg-violet-400"
+                      colorClass="bg-violet-500"
                     />
                     <ScoreBar
                       label="Combined"
                       value={item.combined_score}
                       maxRef={maxCombined}
-                      colorClass="bg-amber-400"
+                      colorClass="bg-amber-500"
                     />
                   </div>
                 </article>
@@ -427,38 +455,35 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
         </div>
 
         {/* Matched Graph Entities Sidebar */}
-        <aside className="hidden xl:flex flex-col w-80 shrink-0 border-l border-slate-800/80 bg-[#0b101b] overflow-hidden">
-          <div className="px-4 py-3.5 border-b border-slate-800/80 flex items-center gap-2">
-            <Network className="h-4 w-4 text-violet-400" />
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+        <aside className="hidden xl:flex flex-col w-80 shrink-0 border-l ui-divider bg-[var(--bg-surface)] overflow-hidden">
+          <div className="px-4 py-3.5 border-b ui-divider flex items-center gap-2">
+            <Network className="h-4 w-4 text-[var(--accent)]" />
+            <h2 className="ui-section-title">
               Matched Graph Entities ({matchedNodes.length})
             </h2>
           </div>
           <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
             {matchedNodes.length === 0 ? (
-              <p className="text-xs text-slate-500 p-2">
+              <p className="text-xs text-[var(--text-muted)] p-2">
                 {hasSearched
                   ? 'No directly matched graph entities for this query.'
                   : 'Run a search to see related knowledge graph entities.'}
               </p>
             ) : (
               matchedNodes.map((node) => (
-                <div
-                  key={node.id}
-                  className="rounded-xl bg-[#111827] border border-slate-800/80 p-3 space-y-1.5"
-                >
+                <div key={node.id} className="ui-subtle p-3 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-100 truncate">
+                    <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
                       {node.name}
                     </span>
                     <NodeTypeBadge nodeType={node.node_type} />
                   </div>
                   {node.description && (
-                    <p className="text-[11px] text-slate-400 leading-relaxed line-clamp-2">
+                    <p className="text-xs text-[var(--text-secondary)] leading-relaxed line-clamp-2">
                       {node.description}
                     </p>
                   )}
-                  <div className="text-[10px] text-slate-500">
+                  <div className="text-[11px] text-[var(--text-muted)]">
                     {node.mention_count || 1} mentions
                   </div>
                 </div>

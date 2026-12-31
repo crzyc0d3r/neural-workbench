@@ -468,3 +468,58 @@ CREATE INDEX IF NOT EXISTS idx_task_run_nodes_run_id ON task_run_nodes (run_id);
 CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due ON scheduled_tasks (next_run_at ASC) WHERE enabled = true;
 CREATE INDEX IF NOT EXISTS idx_ingestion_connectors_type ON ingestion_connectors (connector_type);
 CREATE INDEX IF NOT EXISTS idx_ingestion_runs_connector ON ingestion_runs (connector_id, started_at DESC);
+
+-- =============================================================================
+-- R6: Workflow Builder — categories, model providers, DB connections, templates
+-- =============================================================================
+ALTER TABLE workflows ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'general';
+ALTER TABLE workflows ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE workflows ADD COLUMN IF NOT EXISTS default_provider_id UUID;
+ALTER TABLE workflows ADD COLUMN IF NOT EXISTS default_model TEXT NOT NULL DEFAULT '';
+ALTER TABLE workflows ADD COLUMN IF NOT EXISTS default_agent_cli TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS workflow_model_providers (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,
+    provider_kind TEXT NOT NULL,
+    base_url TEXT NOT NULL DEFAULT '',
+    api_key TEXT NOT NULL DEFAULT '',
+    default_model TEXT NOT NULL DEFAULT '',
+    models JSONB NOT NULL DEFAULT '[]'::jsonb,
+    extra_headers JSONB NOT NULL DEFAULT '{}'::jsonb,
+    cli_command TEXT NOT NULL DEFAULT '',
+    cli_args JSONB NOT NULL DEFAULT '[]'::jsonb,
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    is_default BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS workflow_db_connections (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name TEXT NOT NULL,
+    db_kind TEXT NOT NULL DEFAULT 'postgres',
+    connection_uri TEXT NOT NULL DEFAULT '',
+    read_only BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS workflow_templates (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'general',
+    badge TEXT NOT NULL DEFAULT '',
+    tagline TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    is_builtin BOOLEAN NOT NULL DEFAULT false,
+    required_capabilities JSONB NOT NULL DEFAULT '[]'::jsonb,
+    graph_spec JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflows_category ON workflows (category, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_model_providers_kind ON workflow_model_providers (provider_kind);
+CREATE INDEX IF NOT EXISTS idx_workflow_templates_category ON workflow_templates (category);

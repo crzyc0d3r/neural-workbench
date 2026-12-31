@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
-interface CopyButtonProps {
+export interface CopyButtonProps {
   text: string;
   label?: string;
   copiedLabel?: string;
@@ -42,26 +42,33 @@ export function CopyButton({
 
   const sizeClass =
     size === 'xs'
-      ? 'px-2 py-1 text-[11px] gap-1'
+      ? '!px-2.5 !py-1 !text-xs gap-1'
       : size === 'md'
-        ? 'px-3.5 py-2 text-xs gap-2'
-        : 'px-2.5 py-1.5 text-xs gap-1.5';
+        ? '!px-3.5 !py-2 !text-sm gap-2'
+        : '!px-3 !py-1.5 !text-xs gap-1.5';
 
-  const variantClass =
-    variant === 'primary'
-      ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border-cyan-400/35'
-      : 'bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border-slate-700/80';
+  const baseVariant = variant === 'primary' ? 'ui-btn-primary' : 'ui-btn-secondary';
 
   return (
     <button
       type="button"
       onClick={handleCopy}
-      className={`inline-flex items-center justify-center rounded-lg border font-medium transition-colors cursor-pointer ${sizeClass} ${variantClass} ${className}`}
+      className={`${baseVariant} ${sizeClass} ${className}`}
     >
       {copied ? (
         <>
-          <Check className="h-3.5 w-3.5 text-emerald-400" />
-          <span className="text-emerald-300">{copiedLabel}</span>
+          <Check
+            className={`h-3.5 w-3.5 ${
+              variant === 'primary' ? 'text-white' : 'text-emerald-600 dark:text-emerald-400'
+            }`}
+          />
+          <span
+            className={
+              variant === 'primary' ? 'text-white' : 'text-emerald-700 dark:text-emerald-300'
+            }
+          >
+            {copiedLabel}
+          </span>
         </>
       ) : (
         <>

@@ -16,8 +16,8 @@ Your exact agent identifier is **`claude-code`**. Follow this mandatory 3-phase 
 **Never claim you lack context from another AI agent without querying Brain first.**
 
 - Call `memory_resume` (passing `topic`, `thread_id`, `date`, or `query` and `target_agent: "claude-code"`) when continuing an existing topic/thread or picking up from another agent.
-- Call `memory_recall` for semantic + date + knowledge-graph lookup before answering questions that may reference prior sessions, preferences, architecture decisions, or tasks.
-- Use `memory_graph_query` or `memory_list_timeline` when exploring relationships or recent dates.
+- Call `memory_recall` for semantic + date + knowledge-graph lookup before answering questions that may reference prior sessions, Plaud voice recordings (`memory_type: "plaud"`), synced M365/Gmail/IMAP emails (`memory_type: "email"`), external MCP items (`memory_type: "mcp"`), preferences, or architecture decisions.
+- Use `memory_graph_query` or `memory_list_timeline` (supports `memory_type`) when exploring relationships or recent dates, and use `workspace_list`, `workspace_sync_status`, `code_graph_query`, `code_get_file`, or `code_get_symbol` when inspecting uncommitted code across `spark-54b2`, `spark-7df1`, and `MOAB`.
 
 ## Phase 2 — Respond
 

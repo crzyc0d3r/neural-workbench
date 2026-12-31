@@ -53,6 +53,8 @@ function parseArgs(argv) {
     apiKey: process.env.BRAIN_API_KEY || '',
     host: os.hostname().replace(/\.local$/i, ''),
     exportsDir: '',
+    stateFile: '',
+    full: false,
     dryRun: false,
     includeSubagents: false,
     noWsl: false,
@@ -64,14 +66,88 @@ function parseArgs(argv) {
     else if (a === '--api-key' && argv[i + 1]) opts.apiKey = argv[++i];
     else if (a === '--host' && argv[i + 1]) opts.host = argv[++i];
     else if (a === '--exports-dir' && argv[i + 1]) opts.exportsDir = argv[++i];
+    else if (a === '--state-file' && argv[i + 1]) opts.stateFile = argv[++i];
     else if (a === '--agents' && argv[i + 1]) {
       opts.agents = new Set(argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
-    } else if (a === '--dry-run') opts.dryRun = true;
+    } else if (a === '--full') opts.full = true;
+    else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--include-subagents') opts.includeSubagents = true;
     else if (a === '--no-wsl') opts.noWsl = true;
   }
   opts.url = opts.url.replace(/\/+$/, '');
   return opts;
+}
+
+function resolveStateFilePath(opts) {
+  if (opts.stateFile) return opts.stateFile;
+  const urlKey = crypto.createHash('sha256').update(`${opts.url}|${opts.host}`).digest('hex').slice(0, 16);
+  return path.join(os.homedir(), '.cache', 'brain-harvest', `watermark-${urlKey}.json`);
+}
+
+function loadWatermarkState(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return { version: 1, sessions: {} };
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (parsed && typeof parsed.sessions === 'object' && parsed.sessions) {
+      return { version: 1, sessions: { ...parsed.sessions } };
+    }
+  } catch {
+    // ignore corrupted cache and start clean
+  }
+  return { version: 1, sessions: {} };
+}
+
+function saveWatermarkState(filePath, state) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.tmp.${process.pid}`;
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({ version: 1, updated_at: new Date().toISOString(), sessions: state.sessions }),
+      'utf8',
+    );
+    fs.renameSync(tmp, filePath);
+  } catch {
+    // non-fatal if cache directory is read-only
+  }
+}
+
+function sessionFingerprint(session, defaultHost) {
+  const host = session.host || defaultHost;
+  const msgs = session.messages || [];
+  const first = msgs[0];
+  const last = msgs[msgs.length - 1];
+  const payload = JSON.stringify([
+    host,
+    session.agent,
+    session.sessionId,
+    session.topicName,
+    session.title,
+    session.recap || '',
+    msgs.length,
+    first?.created_at || '',
+    last?.created_at || '',
+    last?.role || '',
+    last?.content || '',
+  ]);
+  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+}
+
+async function checkServerThreadCount(opts) {
+  try {
+    const headers = {};
+    if (opts.apiKey) headers['Authorization'] = `Bearer ${opts.apiKey}`;
+    const res = await fetch(`${opts.url}/api/status`, {
+      headers,
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const count = data?.counts?.threads;
+    return typeof count === 'number' ? count : null;
+  } catch {
+    return null;
+  }
 }
 
 function detUuid(key) {
@@ -1397,6 +1473,7 @@ function tryHarvestWindowsWsl(opts) {
   const wslHost = `${opts.host}-WSL`;
   const flags = ['--url', opts.url, '--host', wslHost, '--no-wsl'];
   if (opts.apiKey) flags.push('--api-key', opts.apiKey);
+  if (opts.full) flags.push('--full');
   if (opts.dryRun) flags.push('--dry-run');
   if (opts.includeSubagents) flags.push('--include-subagents');
   if (opts.agents) flags.push('--agents', [...opts.agents].join(','));
@@ -1451,35 +1528,73 @@ async function main() {
     sessions.push(...found);
   }
 
+  const statePath = resolveStateFilePath(opts);
+  let watermark = opts.full ? { version: 1, sessions: {} } : loadWatermarkState(statePath);
+  if (!opts.full && !opts.dryRun && Object.keys(watermark.sessions).length > 0) {
+    const serverThreads = await checkServerThreadCount(opts);
+    if (serverThreads === 0) {
+      // Server database was reset; discard local watermark cache and re-upload all sessions
+      watermark = { version: 1, sessions: {} };
+    }
+  }
+
+  const changedSessions = [];
+  let skippedUnchangedSessions = 0;
+  let skippedUnchangedMessages = 0;
+  for (const s of sessions) {
+    const key = `${s.host || opts.host}:${s.agent}:${s.sessionId}`;
+    const fp = sessionFingerprint(s, opts.host);
+    s._wmKey = key;
+    s._wmFp = fp;
+    if (!opts.full && watermark.sessions[key] === fp) {
+      skippedUnchangedSessions += 1;
+      skippedUnchangedMessages += s.messages.length;
+    } else {
+      changedSessions.push(s);
+    }
+  }
+
   let uploadedThreads = 0;
   let uploadedMemories = 0;
   let uploadedNodes = 0;
   let uploadedEdges = 0;
 
-  if (!opts.dryRun && sessions.length > 0) {
-    for (let i = 0; i < sessions.length; i += BATCH_THREADS) {
-      const slice = sessions.slice(i, i + BATCH_THREADS);
+  if (!opts.dryRun && changedSessions.length > 0) {
+    for (let i = 0; i < changedSessions.length; i += BATCH_THREADS) {
+      const slice = changedSessions.slice(i, i + BATCH_THREADS);
       const snapshot = buildSnapshot(slice, opts.host);
       const res = await uploadBatch(opts, snapshot);
       uploadedThreads += res.threads_created || 0;
       uploadedMemories += res.memories_created || 0;
       uploadedNodes += res.nodes_created || 0;
       uploadedEdges += res.edges_created || 0;
+      for (const s of slice) {
+        watermark.sessions[s._wmKey] = s._wmFp;
+      }
+      saveWatermarkState(statePath, watermark);
     }
   }
 
   const exportsSummary = opts.exportsDir ? await uploadExportFiles(opts, opts.exportsDir) : null;
   const wslSummary = tryHarvestWindowsWsl(opts);
 
+  const changedMessages = changedSessions.reduce((acc, s) => acc + s.messages.length, 0);
   const summary = {
     host: opts.host,
     platform: os.platform(),
     brain_url: opts.url,
     dry_run: opts.dryRun,
+    incremental: !opts.full,
     discovered_sessions: sessions.length + (wslSummary?.discovered_sessions || 0),
     discovered_messages:
       sessions.reduce((acc, s) => acc + s.messages.length, 0) +
       (wslSummary?.discovered_messages || 0),
+    changed_sessions: changedSessions.length + (wslSummary?.changed_sessions || 0),
+    changed_messages: changedMessages + (wslSummary?.changed_messages || 0),
+    skipped_unchanged_sessions:
+      skippedUnchangedSessions + (wslSummary?.skipped_unchanged_sessions || 0),
+    skipped_unchanged_messages:
+      skippedUnchangedMessages + (wslSummary?.skipped_unchanged_messages || 0),
     by_agent: countsByAgent,
     wsl: wslSummary,
     uploaded: opts.dryRun

@@ -9,16 +9,17 @@ description: >-
 
 # Brain Cross-Agent Memory Protocol (Grok CLI)
 
-You are connected to **Brain**, the user's shared cross-agent MCP memory server (`memory_resume`, `memory_recall`, `memory_store_turn`, `memory_update_handoff`, `memory_graph_query`, `memory_list_timeline`, `memory_manage`).
+You are connected to **Brain**, the user's shared cross-agent MCP memory, connector, and code-graph server (12 tools: `memory_resume`, `memory_recall`, `memory_store_turn`, `memory_update_handoff`, `memory_graph_query`, `memory_list_timeline`, `memory_manage`, `workspace_list`, `workspace_sync_status`, `code_graph_query`, `code_get_file`, `code_get_symbol`).
 
 Your exact `source_agent` identifier is **`grok`**.
 
 ## Mandatory 3-Phase Memory Loop
 
 1. **Phase 1 — Before Answering**:
-   - Never claim you don't remember prior cross-agent work without querying Brain first.
+   - Never claim you don't remember prior cross-agent work, Plaud recordings, or emails without querying Brain first.
    - Call `memory_resume` (with `topic`, `thread_id`, `date`, or `query`, and `target_agent: "grok"`) when continuing a topic/thread or switching from another agent.
-   - Call `memory_recall` (semantic + date + graph search) before answering questions that may reference prior projects, decisions, or history.
+   - Call `memory_recall` (semantic + date + graph search; supports `memory_type: "plaud" | "email" | "mcp" | "conversation"` for synced Plaud MCP voice meetings, M365/Gmail emails, and external MCP items) before answering questions that may reference prior projects, meetings, emails, decisions, or history.
+   - Use `workspace_list`, `code_graph_query`, `code_get_file`, or `code_get_symbol` when inspecting uncommitted code across `spark-54b2`, `spark-7df1`, and `MOAB`.
 2. **Phase 2 — Respond**:
    - Use the retrieved `handoff_brief` (`current_goal`, `key_decisions`, `open_next_steps`), recent verbatim turns, and graph context to continue seamlessly.
 3. **Phase 3 — After Answering**:

@@ -647,8 +647,22 @@ pub struct Workflow {
     pub description: String,
     pub graph_spec: Value,
     pub is_active: bool,
+    #[serde(default = "default_workflow_category")]
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub default_provider_id: Option<Uuid>,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub default_agent_cli: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+pub fn default_workflow_category() -> String {
+    "general".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -659,6 +673,46 @@ pub struct CreateWorkflowRequest {
     pub workspace_id: Option<Uuid>,
     pub graph_spec: Value,
     pub is_active: Option<bool>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_provider_id: Option<Uuid>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_agent_cli: Option<String>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateWorkflowRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub project_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub workspace_id: Option<Option<Uuid>>,
+    pub graph_spec: Option<Value>,
+    pub is_active: Option<bool>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub default_provider_id: Option<Option<Uuid>>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_agent_cli: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -823,6 +877,7 @@ fn default_json_obj() -> Value {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UpdateConnectorRequest {
     pub name: Option<String>,
+    pub connector_type: Option<String>,
     pub topic_slug: Option<String>,
     pub config: Option<Value>,
     pub enabled: Option<bool>,
@@ -887,4 +942,211 @@ pub struct IngestResponse {
     pub nodes_created: usize,
     pub edges_created: usize,
     pub memory_ids: Vec<Uuid>,
+}
+
+// =============================================================================
+// Microsoft 365 OAuth 2.0 & Device Code DTOs
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct M365OAuthStartRequest {
+    pub connector_id: Option<Uuid>,
+    pub name: Option<String>,
+    pub topic_slug: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    pub tenant_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub folder: Option<String>,
+    pub auth_base_url: Option<String>,
+    pub graph_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct M365OAuthStartResponse {
+    pub connector_id: Uuid,
+    pub auth_url: String,
+    pub state: String,
+    pub redirect_uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct M365DeviceStartRequest {
+    pub connector_id: Option<Uuid>,
+    pub name: Option<String>,
+    pub topic_slug: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    pub tenant_id: Option<String>,
+    pub folder: Option<String>,
+    pub auth_base_url: Option<String>,
+    pub graph_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct M365DeviceStartResponse {
+    pub connector_id: Uuid,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub expires_in: u64,
+    pub interval: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct M365DevicePollRequest {
+    pub connector_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct M365DevicePollResponse {
+    pub status: String,
+    pub connector_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GmailOAuthStartRequest {
+    pub connector_id: Option<Uuid>,
+    pub name: Option<String>,
+    pub topic_slug: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub query: Option<String>,
+    pub auth_base_url: Option<String>,
+    pub token_url: Option<String>,
+    pub api_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GmailOAuthStartResponse {
+    pub connector_id: Uuid,
+    pub auth_url: String,
+    pub state: String,
+    pub redirect_uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GmailOAuthExchangeRequest {
+    pub connector_id: Option<Uuid>,
+    pub code_or_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GmailOAuthExchangeResponse {
+    pub status: String,
+    pub connector_id: Uuid,
+    pub account_email: String,
+}
+
+// =============================================================================
+// Plaud MCP OAuth 2.1 (Dynamic Client Registration + PKCE) DTOs
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PlaudOAuthStartRequest {
+    pub connector_id: Option<Uuid>,
+    pub name: Option<String>,
+    pub topic_slug: Option<String>,
+    pub mcp_url: Option<String>,
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub max_items: Option<u64>,
+    pub auth_base_url: Option<String>,
+    pub token_url: Option<String>,
+    pub registration_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaudOAuthStartResponse {
+    pub connector_id: Uuid,
+    pub auth_url: String,
+    pub state: String,
+    pub redirect_uri: String,
+    pub mcp_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaudOAuthExchangeRequest {
+    pub connector_id: Option<Uuid>,
+    pub code_or_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaudOAuthExchangeResponse {
+    pub status: String,
+    pub connector_id: Uuid,
+    pub account_email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+}
+
+// =============================================================================
+// Executive Summary Dashboard DTOs
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct DashboardGoalItem {
+    pub thread_id: Uuid,
+    pub title: String,
+    pub current_goal: String,
+    pub last_agent: String,
+    pub topic_name: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardDecisionItem {
+    pub text: String,
+    pub thread_id: Uuid,
+    pub thread_title: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardActionItem {
+    pub text: String,
+    pub thread_id: Option<Uuid>,
+    pub source_title: String,
+    pub source_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct MemoryTypeCount {
+    pub memory_type: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardDigest {
+    pub headline: String,
+    pub total_memories: i64,
+    pub memories_last_7d: i64,
+    pub active_threads_count: i64,
+    pub active_goals: Vec<DashboardGoalItem>,
+    pub recent_decisions: Vec<DashboardDecisionItem>,
+    pub open_action_items: Vec<DashboardActionItem>,
+    pub memory_types: Vec<MemoryTypeCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardResponse {
+    pub digest: DashboardDigest,
+    pub continue_threads: Vec<ThreadListItem>,
+    pub projects: Vec<ProjectWithStats>,
+    pub recent_workspaces: Vec<WorkspaceWithProject>,
+    pub workflows_count: i64,
+    pub upcoming_schedules: Vec<ScheduledTask>,
+    pub recent_runs: Vec<TaskRun>,
+    pub connectors: Vec<IngestionConnector>,
+    pub recent_activity: Vec<ActivityEvent>,
 }

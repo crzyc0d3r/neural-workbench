@@ -1402,6 +1402,332 @@ pub async fn analytics_handler(
     })))
 }
 
+pub async fn dashboard_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> AppResult<Json<DashboardResponse>> {
+    require_auth(&state, &headers).await?;
+
+    let total_memories: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM memories WHERE NOT is_private")
+            .fetch_one(&state.pool)
+            .await?;
+
+    let memories_last_7d: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM memories WHERE NOT is_private AND created_at >= now() - interval '7 days'",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+
+    let active_threads_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM threads WHERE NOT is_private")
+            .fetch_one(&state.pool)
+            .await?;
+
+    let active_goals = sqlx::query_as::<_, DashboardGoalItem>(
+        r#"
+        SELECT th.id AS thread_id,
+               th.title,
+               th.current_goal,
+               th.last_agent,
+               t.name AS topic_name,
+               th.updated_at
+        FROM threads th
+        LEFT JOIN topics t ON t.id = th.topic_id
+        WHERE NOT th.is_private
+          AND length(btrim(th.current_goal)) > 0
+        ORDER BY th.updated_at DESC
+        LIMIT 6
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    #[derive(sqlx::FromRow)]
+    struct ThreadHandoffRow {
+        id: Uuid,
+        title: String,
+        last_agent: String,
+        key_decisions: Value,
+        open_next_steps: Value,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    let handoff_rows = sqlx::query_as::<_, ThreadHandoffRow>(
+        r#"
+        SELECT id, title, last_agent, key_decisions, open_next_steps, updated_at
+        FROM threads
+        WHERE NOT is_private
+        ORDER BY updated_at DESC
+        LIMIT 30
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut recent_decisions: Vec<DashboardDecisionItem> = Vec::new();
+    let mut seen_decisions = std::collections::HashSet::new();
+    for row in &handoff_rows {
+        if let Some(arr) = row.key_decisions.as_array() {
+            for item in arr {
+                if let Some(txt) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if seen_decisions.insert(txt.to_lowercase()) {
+                        recent_decisions.push(DashboardDecisionItem {
+                            text: txt.to_string(),
+                            thread_id: row.id,
+                            thread_title: row.title.clone(),
+                            updated_at: row.updated_at,
+                        });
+                        if recent_decisions.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if recent_decisions.len() >= 8 {
+            break;
+        }
+    }
+
+    let mut open_action_items: Vec<DashboardActionItem> = Vec::new();
+    let mut seen_actions = std::collections::HashSet::new();
+    for row in &handoff_rows {
+        if let Some(arr) = row.open_next_steps.as_array() {
+            let kind = if row.last_agent == "plaud" {
+                "plaud"
+            } else if row.last_agent.contains("email") {
+                "email"
+            } else {
+                "thread"
+            };
+            for item in arr {
+                if let Some(txt) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if seen_actions.insert(txt.to_lowercase()) {
+                        open_action_items.push(DashboardActionItem {
+                            text: txt.to_string(),
+                            thread_id: Some(row.id),
+                            source_title: row.title.clone(),
+                            source_kind: kind.to_string(),
+                        });
+                        if open_action_items.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if open_action_items.len() >= 10 {
+            break;
+        }
+    }
+
+    if open_action_items.len() < 10 {
+        #[derive(sqlx::FromRow)]
+        struct TypedActionRow {
+            thread_id: Uuid,
+            source_title: String,
+            memory_type: String,
+            metadata: Value,
+        }
+        let typed_rows = sqlx::query_as::<_, TypedActionRow>(
+            r#"
+            SELECT m.thread_id,
+                   COALESCE(th.title, NULLIF(m.summary, ''), 'Note') AS source_title,
+                   m.memory_type,
+                   m.metadata
+            FROM memories m
+            LEFT JOIN threads th ON th.id = m.thread_id
+            WHERE NOT m.is_private
+              AND m.memory_type IN ('plaud', 'email')
+            ORDER BY m.created_at DESC
+            LIMIT 25
+            "#,
+        )
+        .fetch_all(&state.pool)
+        .await?;
+
+        for tr in typed_rows {
+            if let Some(arr) = tr
+                .metadata
+                .get("action_items")
+                .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(txt) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if seen_actions.insert(txt.to_lowercase()) {
+                            open_action_items.push(DashboardActionItem {
+                                text: txt.to_string(),
+                                thread_id: Some(tr.thread_id),
+                                source_title: tr.source_title.clone(),
+                                source_kind: tr.memory_type.clone(),
+                            });
+                            if open_action_items.len() >= 10 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if open_action_items.len() >= 10 {
+                break;
+            }
+        }
+    }
+
+    let memory_types = sqlx::query_as::<_, MemoryTypeCount>(
+        r#"
+        SELECT COALESCE(NULLIF(btrim(memory_type), ''), 'conversation') AS memory_type,
+               COUNT(*)::bigint AS count
+        FROM memories
+        WHERE NOT is_private
+        GROUP BY 1
+        ORDER BY count DESC, memory_type ASC
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let headline = if total_memories == 0 {
+        "Welcome to Brain — connect an AI agent, sync a workspace, or link Microsoft 365 Email to start building your neural memory.".to_string()
+    } else {
+        format!(
+            "{} memories across {} active threads ({} captured in the last 7 days) — {} active goals and {} open action items.",
+            total_memories,
+            active_threads_count,
+            memories_last_7d,
+            active_goals.len(),
+            open_action_items.len()
+        )
+    };
+
+    let continue_threads = sqlx::query_as::<_, ThreadListItem>(
+        r#"
+        SELECT th.id, th.topic_id,
+               t.name AS topic_name, t.slug AS topic_slug, t.color AS topic_color,
+               th.title, th.date_bucket, th.summary, th.current_goal,
+               th.key_decisions, th.open_next_steps, th.active_agents, th.last_agent,
+               th.is_private,
+               (SELECT COUNT(*)::bigint FROM memories m WHERE m.thread_id = th.id AND NOT m.is_private) AS memory_count,
+               th.metadata, th.created_at, th.updated_at
+        FROM threads th
+        LEFT JOIN topics t ON t.id = th.topic_id
+        WHERE NOT th.is_private
+        ORDER BY th.updated_at DESC
+        LIMIT 6
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let projects = sqlx::query_as::<_, ProjectWithStats>(
+        r#"
+        SELECT p.id, p.slug, p.name, p.description, p.repo_url, p.default_branch, p.metadata,
+               (SELECT COUNT(*)::bigint FROM workspaces w WHERE w.project_id = p.id) AS workspace_count,
+               (SELECT COUNT(*)::bigint FROM workspace_files wf WHERE wf.project_id = p.id AND NOT wf.is_deleted) AS file_count,
+               (SELECT COUNT(*)::bigint FROM code_symbols cs WHERE cs.project_id = p.id) AS symbol_count,
+               p.created_at, p.updated_at
+        FROM projects p
+        ORDER BY p.updated_at DESC
+        LIMIT 6
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let recent_workspaces = sqlx::query_as::<_, WorkspaceWithProject>(
+        r#"
+        SELECT w.id, w.project_id, p.name AS project_name, p.slug AS project_slug,
+               w.name, w.machine_name, w.local_path, w.branch, w.base_commit,
+               w.last_snapshot_id,
+               (SELECT COUNT(*)::bigint FROM workspace_files wf WHERE wf.workspace_id = w.id AND NOT wf.is_deleted) AS file_count,
+               (SELECT COUNT(*)::bigint FROM code_symbols cs WHERE cs.workspace_id = w.id) AS symbol_count,
+               w.metadata, w.created_at, w.updated_at
+        FROM workspaces w
+        JOIN projects p ON p.id = w.project_id
+        ORDER BY w.updated_at DESC
+        LIMIT 6
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let workflows_count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM workflows")
+        .fetch_one(&state.pool)
+        .await?;
+
+    let upcoming_schedules = sqlx::query_as::<_, ScheduledTask>(
+        r#"
+        SELECT *
+        FROM scheduled_tasks
+        WHERE enabled = true
+        ORDER BY COALESCE(next_run_at, updated_at) ASC
+        LIMIT 6
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let recent_runs = sqlx::query_as::<_, TaskRun>(
+        r#"
+        SELECT *
+        FROM task_runs
+        ORDER BY created_at DESC
+        LIMIT 6
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let raw_connectors = sqlx::query_as::<_, IngestionConnector>(
+        r#"
+        SELECT id, name, connector_type, topic_slug, config, enabled,
+               last_sync_at, last_status, last_error, items_ingested,
+               created_at, updated_at
+        FROM ingestion_connectors
+        ORDER BY created_at DESC
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let connectors: Vec<IngestionConnector> = raw_connectors
+        .into_iter()
+        .map(crate::connectors::redact_connector)
+        .collect();
+
+    let recent_activity = sqlx::query_as::<_, ActivityEvent>(
+        r#"
+        SELECT id, event_type, agent, summary, payload, created_at
+        FROM activity_events
+        ORDER BY id DESC
+        LIMIT 10
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    Ok(Json(DashboardResponse {
+        digest: DashboardDigest {
+            headline,
+            total_memories,
+            memories_last_7d,
+            active_threads_count,
+            active_goals,
+            recent_decisions,
+            open_action_items,
+            memory_types,
+        },
+        continue_threads,
+        projects,
+        recent_workspaces,
+        workflows_count,
+        upcoming_schedules,
+        recent_runs,
+        connectors,
+        recent_activity,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SetupConfigsQuery {
     pub url: Option<String>,

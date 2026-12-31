@@ -16,6 +16,6 @@ fi
 
 cat <<'EOF'
 [Brain Memory Loop Reminder]
-1. BEFORE answering: call memory_resume (continuing a topic/thread or switching agents, target_agent="claude-code") or memory_recall (semantic/date/graph lookup). Never claim you lack prior cross-agent context without querying Brain first.
+1. BEFORE answering: call memory_resume (continuing a topic/thread or switching agents, target_agent="claude-code") or memory_recall (semantic/date/graph lookup; supports memory_type="plaud"|"email"|"mcp"|"conversation", plus code_graph_query/code_get_file/workspace_list for cross-Spark code). Never claim you lack prior cross-agent, Plaud, or email context without querying Brain first.
 2. AFTER answering: call memory_store_turn with source_agent="claude-code", date (YYYY-MM-DD), topic, thread_id (if continuing), user_message, assistant_message, updated handoff (current_goal, key_decisions, open_next_steps, summary), and extracted entities + relations.
 EOF

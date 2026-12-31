@@ -86,6 +86,21 @@ pub fn spawn_background_worker(state: Arc<AppState>) {
             }
         });
     }
+
+    // 4. Periodic background auto-sync for enabled connectors (Plaud MCP, M365, Gmail, IMAP, External MCP)
+    let sync_interval_secs = state.config.connector_sync_interval_secs;
+    if sync_interval_secs > 0 {
+        let conn_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                crate::connectors::run_due_connector_syncs(&conn_state, sync_interval_secs).await;
+            }
+        });
+    }
 }
 
 async fn reap_stale_processing_seconds(pool: &PgPool, stale_secs: i64) {
@@ -283,7 +298,7 @@ async fn process_node_batch(state: &Arc<AppState>) -> (usize, bool) {
         WHERE id IN (
             SELECT id FROM graph_nodes
             WHERE embedding_status = 'pending'
-            ORDER BY first_seen ASC
+            ORDER BY canonical_name ASC, node_type ASC
             LIMIT $1
             FOR UPDATE SKIP LOCKED
         )

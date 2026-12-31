@@ -514,7 +514,7 @@ function buildAgentPlan(agentId, opts) {
         ),
       );
       notes.push(
-        `  Next: Reload Antigravity (or inspect Additional Options (...) -> MCP Servers) to see the 7 Brain tools.`,
+        `  Next: Reload Antigravity (or inspect Additional Options (...) -> MCP Servers) to see all 12 Brain tools.`,
       );
       break;
     }
@@ -601,8 +601,8 @@ function buildAgentPlan(agentId, opts) {
         ),
       );
 
-      const promptCmd = `node "${hookPromptMjs.replace(/\\/g, '/')}"`;
-      const stopCmd = `node "${hookStopMjs.replace(/\\/g, '/')}"`;
+      const promptCmd = `node "${hookPromptMjs.replace(/\\/g, '/')}" --agent claude-code --url "${opts.baseUrl}"`;
+      const stopCmd = `node "${hookStopMjs.replace(/\\/g, '/')}" --agent claude-code --url "${opts.baseUrl}"`;
 
       const settingsTarget = path.join(home, '.claude', 'settings.json');
       actions.push(
@@ -643,7 +643,7 @@ function buildAgentPlan(agentId, opts) {
         ),
       );
       notes.push(
-        `  Next: Run 'claude mcp list' to verify 'brain' is connected with all 7 memory tools.`,
+        `  Next: Run 'claude mcp list' to verify 'brain' is connected with all 12 Brain MCP tools.`,
       );
       break;
     }
@@ -731,8 +731,8 @@ function buildAgentPlan(agentId, opts) {
           true,
         ),
       );
-      const cursorPromptCmd = `node "${cursorPromptMjs.replace(/\\/g, '/')}" --agent cursor`;
-      const cursorStopCmd = `node "${cursorStopMjs.replace(/\\/g, '/')}" --agent cursor`;
+      const cursorPromptCmd = `node "${cursorPromptMjs.replace(/\\/g, '/')}" --agent cursor --url "${opts.baseUrl}"`;
+      const cursorStopCmd = `node "${cursorStopMjs.replace(/\\/g, '/')}" --agent cursor --url "${opts.baseUrl}"`;
       actions.push(
         buildJsonMergeAction(
           path.join(home, '.cursor', 'hooks.json'),
@@ -858,8 +858,8 @@ function buildAgentPlan(agentId, opts) {
           true,
         ),
       );
-      const codexPromptCmd = `node "${codexPromptMjs.replace(/\\/g, '/')}" --agent codex`;
-      const codexStopCmd = `node "${codexStopMjs.replace(/\\/g, '/')}" --agent codex`;
+      const codexPromptCmd = `node "${codexPromptMjs.replace(/\\/g, '/')}" --agent codex --url "${opts.baseUrl}"`;
+      const codexStopCmd = `node "${codexStopMjs.replace(/\\/g, '/')}" --agent codex --url "${opts.baseUrl}"`;
       actions.push(
         buildJsonMergeAction(
           path.join(home, '.codex', 'hooks.json'),
@@ -875,13 +875,14 @@ function buildAgentPlan(agentId, opts) {
                 for (const h of entry.hooks) {
                   if (typeof h?.command === 'string' && h.command.includes(marker)) {
                     h.command = commandStr;
+                    h.timeout = 10;
                     found = true;
                   }
                 }
               }
               if (!found) {
                 cfg.hooks[eventName].push({
-                  hooks: [{ type: 'command', command: commandStr, timeout: 5 }],
+                  hooks: [{ type: 'command', command: commandStr, timeout: 10 }],
                 });
               }
             };
@@ -930,8 +931,8 @@ function buildAgentPlan(agentId, opts) {
           true,
         ),
       );
-      const geminiBeforeCmd = `node "${geminiPromptMjs.replace(/\\/g, '/')}" --agent gemini-cli`;
-      const geminiAfterCmd = `node "${geminiStopMjs.replace(/\\/g, '/')}" --agent gemini-cli`;
+      const geminiBeforeCmd = `node "${geminiPromptMjs.replace(/\\/g, '/')}" --agent gemini-cli --url "${opts.baseUrl}"`;
+      const geminiAfterCmd = `node "${geminiStopMjs.replace(/\\/g, '/')}" --agent gemini-cli --url "${opts.baseUrl}"`;
       actions.push(
         buildJsonMergeAction(
           settingsTarget,
@@ -949,13 +950,14 @@ function buildAgentPlan(agentId, opts) {
                 for (const h of entry.hooks) {
                   if (typeof h?.command === 'string' && h.command.includes(marker)) {
                     h.command = commandStr;
+                    h.timeout = 10000;
                     found = true;
                   }
                 }
               }
               if (!found) {
                 cfg.hooks[eventName].push({
-                  hooks: [{ type: 'command', command: commandStr, timeout: 5000 }],
+                  hooks: [{ type: 'command', command: commandStr, timeout: 10000 }],
                 });
               }
             };
@@ -1076,6 +1078,11 @@ function buildAgentPlan(agentId, opts) {
           'memory_update_handoff',
           'memory_graph_query',
           'memory_list_timeline',
+          'workspace_list',
+          'workspace_sync_status',
+          'code_graph_query',
+          'code_get_file',
+          'code_get_symbol',
         ],
       };
       for (const targetPath of clinePaths) {

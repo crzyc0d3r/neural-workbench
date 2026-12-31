@@ -16,6 +16,8 @@ impl AuthMode {
     }
 }
 
+pub const DEFAULT_M365_PUBLIC_CLIENT_ID: &str = "14d82eec-204b-4c2f-b7e8-296a70dab67e";
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub database_url: String,
@@ -27,6 +29,9 @@ pub struct Config {
     pub auth_mode: AuthMode,
     pub admin_passcode: Option<String>,
     pub brain_api_key: Option<String>,
+    pub m365_client_id: String,
+    pub google_client_id: Option<String>,
+    pub google_client_secret: Option<String>,
     pub embedding_provider: String,
     pub embedding_model: String,
     pub embedding_device: String,
@@ -39,6 +44,7 @@ pub struct Config {
     pub enrichment_base_url: Option<String>,
     pub static_dir: String,
     pub fastembed_cache_dir: String,
+    pub connector_sync_interval_secs: u64,
 }
 
 impl Config {
@@ -87,6 +93,22 @@ impl Config {
             .filter(|s| !s.is_empty());
 
         let brain_api_key = env::var("BRAIN_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let m365_client_id = env::var("M365_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_M365_PUBLIC_CLIENT_ID.to_string());
+
+        let google_client_id = env::var("GOOGLE_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let google_client_secret = env::var("GOOGLE_CLIENT_SECRET")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -152,6 +174,11 @@ impl Config {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/app/models".to_string());
 
+        let connector_sync_interval_secs = env::var("CONNECTOR_SYNC_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(300);
+
         Self {
             database_url,
             db_max_connections,
@@ -162,6 +189,9 @@ impl Config {
             auth_mode,
             admin_passcode,
             brain_api_key,
+            m365_client_id,
+            google_client_id,
+            google_client_secret,
             embedding_provider,
             embedding_model,
             embedding_device,
@@ -182,6 +212,7 @@ impl Config {
                 .filter(|s| !s.trim().is_empty()),
             static_dir,
             fastembed_cache_dir,
+            connector_sync_interval_secs,
         }
     }
 
@@ -220,6 +251,9 @@ mod tests {
             auth_mode: mode,
             admin_passcode: passcode.map(String::from),
             brain_api_key: None,
+            m365_client_id: DEFAULT_M365_PUBLIC_CLIENT_ID.into(),
+            google_client_id: None,
+            google_client_secret: None,
             embedding_provider: "local".into(),
             embedding_model: "BAAI/bge-small-en-v1.5".into(),
             embedding_device: "auto".into(),
@@ -232,6 +266,7 @@ mod tests {
             enrichment_base_url: None,
             static_dir: "/app/static".into(),
             fastembed_cache_dir: "/app/models".into(),
+            connector_sync_interval_secs: 300,
         }
     }
 

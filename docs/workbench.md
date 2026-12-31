@@ -38,7 +38,7 @@ Create projects with nested machine workspaces (`spark-54b2`, `spark-7df1`, `MOA
 
 ## 6. Connectors & Typed Memories
 
-Configure and trigger ingestion connectors for **Email** (IMAP TLS, Gmail OAuth2/REST, direct `.mbox`/`.eml` upload), **Plaud** voice recordings (transcripts, summaries, action items), and **external Streamable HTTP MCP servers**. Imported records are stored with distinct `memory_type` tags and deduplicated by `(memory_type, external_id)` with automatic credential redaction (`***`).
+Configure and trigger ingestion connectors for **Email** (Microsoft 365 1-click OAuth/Device Code, IMAP TLS, Gmail OAuth2/REST, direct `.mbox`/`.eml` upload), **Plaud** voice recordings over the official **Plaud MCP protocol** (`https://mcp.plaud.ai/mcp` via OAuth 2.1 Dynamic Client Registration + PKCE, syncing recordings, speaker-diarized transcripts, summaries, highlights, and action items), and **external Streamable HTTP MCP servers**. Imported records are stored with distinct `memory_type` tags and deduplicated by `(memory_type, external_id)` with automatic credential redaction (`***`).
 
 ## 7. Analytics & Live Stream
 

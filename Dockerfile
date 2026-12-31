@@ -74,6 +74,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3t64 \
     libgomp1 \
     curl \
+    sqlite3 \
+    python3-minimal \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

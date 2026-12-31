@@ -13,6 +13,7 @@ mod models;
 mod oauth;
 mod taskgraph;
 mod worker;
+mod workflow_providers;
 mod workspaces;
 mod ws;
 
@@ -189,9 +190,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/oauth/token", post(oauth::token_endpoint))
         // WebSocket live event stream
         .route("/ws", get(ws::ws_handler))
-        // Health & Auth
+        // Health, Dashboard & Auth
         .route("/api/health", get(api::health_handler))
         .route("/api/status", get(api::status_handler))
+        .route("/api/dashboard", get(api::dashboard_handler))
         .route("/api/auth/login", post(auth::login_handler))
         .route("/api/auth/me", get(auth::me_handler))
         .route("/api/auth/ws-ticket", post(auth::ws_ticket_handler))
@@ -275,8 +277,57 @@ async fn main() -> anyhow::Result<()> {
             get(taskgraph::list_workflows_handler).post(taskgraph::create_workflow_handler),
         )
         .route(
+            "/api/workflows/test-step",
+            post(taskgraph::test_workflow_step_handler),
+        )
+        .route(
+            "/api/workflows/bulk-delete",
+            post(taskgraph::bulk_delete_workflows_handler),
+        )
+        // R6: Workflow model providers, DB connections & templates
+        .route(
+            "/api/workflow-providers",
+            get(workflow_providers::list_providers_handler)
+                .post(workflow_providers::create_provider_handler),
+        )
+        .route(
+            "/api/workflow-providers/discover",
+            post(workflow_providers::discover_models_handler),
+        )
+        .route(
+            "/api/workflow-providers/{id}",
+            patch(workflow_providers::patch_provider_handler)
+                .delete(workflow_providers::delete_provider_handler),
+        )
+        .route(
+            "/api/workflow-db-connections",
+            get(workflow_providers::list_db_connections_handler)
+                .post(workflow_providers::create_db_connection_handler),
+        )
+        .route(
+            "/api/workflow-db-connections/test",
+            post(workflow_providers::test_db_connection_handler),
+        )
+        .route(
+            "/api/workflow-db-connections/{id}",
+            patch(workflow_providers::patch_db_connection_handler)
+                .delete(workflow_providers::delete_db_connection_handler),
+        )
+        .route(
+            "/api/workflow-templates",
+            get(workflow_providers::list_templates_handler)
+                .post(workflow_providers::create_template_handler),
+        )
+        .route(
+            "/api/workflow-templates/{id}",
+            delete(workflow_providers::delete_template_handler),
+        )
+        .route(
             "/api/workflows/{id}",
-            get(taskgraph::get_workflow_handler).delete(taskgraph::delete_workflow_handler),
+            get(taskgraph::get_workflow_handler)
+                .patch(taskgraph::update_workflow_handler)
+                .put(taskgraph::update_workflow_handler)
+                .delete(taskgraph::delete_workflow_handler),
         )
         .route(
             "/api/workflows/{id}/run",
@@ -314,6 +365,46 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/connectors/{id}/runs",
             get(connectors::list_connector_runs_handler),
+        )
+        .route(
+            "/api/connectors/m365/oauth/start",
+            post(connectors::m365_oauth_start_handler),
+        )
+        .route(
+            "/api/connectors/m365/oauth/callback",
+            get(connectors::m365_oauth_callback_handler),
+        )
+        .route(
+            "/api/connectors/m365/device/start",
+            post(connectors::m365_device_start_handler),
+        )
+        .route(
+            "/api/connectors/m365/device/poll",
+            post(connectors::m365_device_poll_handler),
+        )
+        .route(
+            "/api/connectors/gmail/oauth/start",
+            post(connectors::gmail_oauth_start_handler),
+        )
+        .route(
+            "/api/connectors/gmail/oauth/callback",
+            get(connectors::gmail_oauth_callback_handler),
+        )
+        .route(
+            "/api/connectors/gmail/oauth/exchange",
+            post(connectors::gmail_oauth_exchange_handler),
+        )
+        .route(
+            "/api/connectors/plaud/oauth/start",
+            post(connectors::plaud_oauth_start_handler),
+        )
+        .route(
+            "/api/connectors/plaud/oauth/callback",
+            get(connectors::plaud_oauth_callback_handler),
+        )
+        .route(
+            "/api/connectors/plaud/oauth/exchange",
+            post(connectors::plaud_oauth_exchange_handler),
         )
         // Export + Large-Body Import/Restore/Push/Ingest
         .route("/api/export", get(import_export::export_handler))

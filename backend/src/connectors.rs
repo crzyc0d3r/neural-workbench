@@ -1,6 +1,7 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::Html,
     Json,
 };
 use base64::Engine;
@@ -42,11 +43,15 @@ const SECRET_KEYS: &[&str] = &[
     "client_secret",
     "api_key",
     "bearer_token",
+    "code_verifier",
+    "device_code",
+    "oauth_state",
 ];
 
 const VALID_CONNECTOR_TYPES: &[&str] = &[
     "email_imap",
     "email_gmail",
+    "email_m365",
     "email_mbox",
     "plaud",
     "mcp_source",
@@ -162,24 +167,133 @@ fn validate_connector_type(ct: &str) -> AppResult<String> {
     Ok(norm)
 }
 
+pub fn infer_imap_host_from_email(email_or_user: &str) -> Option<&'static str> {
+    let trimmed = email_or_user.trim().trim_end_matches('>');
+    let (_, raw_domain) = trimmed.rsplit_once('@')?;
+    let domain = raw_domain.trim().to_ascii_lowercase();
+    match domain.as_str() {
+        "gmail.com" | "googlemail.com" => Some("imap.gmail.com"),
+        "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "office365.com"
+        | "hotmail.co.uk" | "outlook.co.uk" => Some("outlook.office365.com"),
+        "icloud.com" | "me.com" | "mac.com" => Some("imap.mail.me.com"),
+        "yahoo.com" | "ymail.com" | "rocketmail.com" | "yahoo.co.uk" => Some("imap.mail.yahoo.com"),
+        "fastmail.com" | "fastmail.fm" => Some("imap.fastmail.com"),
+        "zoho.com" => Some("imap.zoho.com"),
+        "aol.com" => Some("imap.aol.com"),
+        _ => None,
+    }
+}
+
+pub fn normalize_imap_config(cfg: &mut Value) {
+    let Some(obj) = cfg.as_object_mut() else {
+        return;
+    };
+
+    let candidate_user = obj
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("user")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            obj.get("email")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(String::from);
+
+    let has_username = obj
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    if !has_username {
+        if let Some(ref u) = candidate_user {
+            obj.insert("username".to_string(), json!(u));
+        }
+    }
+
+    let has_host = obj
+        .get("host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+
+    if !has_host {
+        if let Some(ref u) = candidate_user {
+            if let Some(inferred_host) = infer_imap_host_from_email(u) {
+                obj.insert("host".to_string(), json!(inferred_host));
+                let has_port = obj
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&p| p > 0)
+                    .is_some();
+                if !has_port {
+                    obj.insert("port".to_string(), json!(993));
+                }
+                if obj.get("tls").and_then(|v| v.as_bool()).is_none() {
+                    obj.insert("tls".to_string(), json!(true));
+                }
+            }
+        }
+    }
+}
+
 fn validate_connector_config(connector_type: &str, config: &Value) -> AppResult<()> {
     match connector_type {
         "email_gmail" => {
-            if let Some(token_url) = config.get("token_url").and_then(|v| v.as_str()) {
-                if !token_url.trim().is_empty() {
-                    validate_http_url(token_url, "token_url")?;
+            for field in [
+                "auth_base_url",
+                "token_url",
+                "api_base",
+                "api_base_url",
+                "redirect_uri",
+            ] {
+                if let Some(raw_url) = config.get(field).and_then(|v| v.as_str()) {
+                    if !raw_url.trim().is_empty() {
+                        validate_http_url(raw_url, field)?;
+                    }
                 }
             }
-            if let Some(api_base) = config.get("api_base").and_then(|v| v.as_str()) {
-                if !api_base.trim().is_empty() {
-                    validate_http_url(api_base, "api_base")?;
+        }
+        "email_m365" => {
+            if let Some(auth_base) = config.get("auth_base_url").and_then(|v| v.as_str()) {
+                if !auth_base.trim().is_empty() {
+                    validate_http_url(auth_base, "auth_base_url")?;
+                }
+            }
+            if let Some(graph_base) = config.get("graph_base_url").and_then(|v| v.as_str()) {
+                if !graph_base.trim().is_empty() {
+                    validate_http_url(graph_base, "graph_base_url")?;
+                }
+            }
+            if let Some(redirect_uri) = config.get("redirect_uri").and_then(|v| v.as_str()) {
+                if !redirect_uri.trim().is_empty() {
+                    validate_http_url(redirect_uri, "redirect_uri")?;
                 }
             }
         }
         "plaud" => {
-            if let Some(api_url) = config.get("api_url").and_then(|v| v.as_str()) {
-                if !api_url.trim().is_empty() {
-                    validate_http_url(api_url, "api_url")?;
+            for field in [
+                "mcp_url",
+                "api_url",
+                "auth_base_url",
+                "token_url",
+                "registration_url",
+                "redirect_uri",
+            ] {
+                if let Some(raw_url) = config.get(field).and_then(|v| v.as_str()) {
+                    if !raw_url.trim().is_empty() {
+                        validate_http_url(raw_url, field)?;
+                    }
                 }
             }
         }
@@ -217,7 +331,22 @@ pub async fn list_connectors_handler(
     .await?;
 
     let connectors: Vec<IngestionConnector> = rows.into_iter().map(redact_connector).collect();
-    Ok(Json(json!({ "connectors": connectors })))
+    let has_google_id = state
+        .config
+        .google_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    Ok(Json(json!({
+        "connectors": connectors,
+        "oauth_defaults": {
+            "google_client_id_configured": has_google_id,
+            "m365_client_id_configured": true,
+            "plaud_mcp_oauth_supported": true,
+            "plaud_default_mcp_url": DEFAULT_PLAUD_MCP_URL
+        }
+    })))
 }
 
 pub async fn create_connector_handler(
@@ -237,7 +366,11 @@ pub async fn create_connector_handler(
             "Connector config must be a JSON object".into(),
         ));
     }
-    validate_connector_config(&connector_type, &req.config)?;
+    let mut config = req.config;
+    if connector_type == "email_imap" {
+        normalize_imap_config(&mut config);
+    }
+    validate_connector_config(&connector_type, &config)?;
 
     let topic_slug = req
         .topic_slug
@@ -259,7 +392,7 @@ pub async fn create_connector_handler(
     .bind(name)
     .bind(&connector_type)
     .bind(&topic_slug)
-    .bind(&req.config)
+    .bind(&config)
     .bind(req.enabled)
     .fetch_one(&state.pool)
     .await?;
@@ -315,7 +448,18 @@ pub async fn patch_connector_handler(
         .unwrap_or(&existing.topic_slug)
         .to_string();
 
-    let next_config = if let Some(ref inc_cfg) = req.config {
+    let next_type = if let Some(ref ct) = req.connector_type {
+        let trimmed = ct.trim();
+        if trimmed.is_empty() {
+            existing.connector_type.clone()
+        } else {
+            validate_connector_type(trimmed)?
+        }
+    } else {
+        existing.connector_type.clone()
+    };
+
+    let mut next_config = if let Some(ref inc_cfg) = req.config {
         if !inc_cfg.is_object() {
             return Err(AppError::BadRequest(
                 "Connector config must be a JSON object".into(),
@@ -325,8 +469,17 @@ pub async fn patch_connector_handler(
     } else {
         existing.config.clone()
     };
+    if existing.connector_type != next_type && next_type == "email_imap" {
+        if let Some(obj) = next_config.as_object_mut() {
+            obj.remove("oauth_state");
+            obj.remove("code_verifier");
+        }
+    }
+    if next_type == "email_imap" {
+        normalize_imap_config(&mut next_config);
+    }
 
-    validate_connector_config(&existing.connector_type, &next_config)?;
+    validate_connector_config(&next_type, &next_config)?;
     let next_enabled = req.enabled.unwrap_or(existing.enabled);
 
     let updated = sqlx::query_as::<_, IngestionConnector>(
@@ -336,6 +489,7 @@ pub async fn patch_connector_handler(
             topic_slug = $3,
             config = $4,
             enabled = $5,
+            connector_type = $6,
             updated_at = now()
         WHERE id = $1
         RETURNING id, name, connector_type, topic_slug, config, enabled,
@@ -348,6 +502,7 @@ pub async fn patch_connector_handler(
     .bind(&next_topic)
     .bind(&next_config)
     .bind(next_enabled)
+    .bind(&next_type)
     .fetch_one(&state.pool)
     .await?;
 
@@ -428,6 +583,141 @@ pub async fn sync_connector_handler(
     .await?
     .ok_or_else(|| AppError::NotFound("Connector not found".into()))?;
 
+    let final_run = execute_connector_sync(&state, &connector).await?;
+    Ok(Json(final_run))
+}
+
+fn cfg_has_usable_secret_or_str(cfg: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        cfg.get(*k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "***")
+            .is_some()
+    })
+}
+
+pub fn connector_ready_for_auto_sync(connector: &IngestionConnector) -> bool {
+    if !connector.enabled {
+        return false;
+    }
+    let st = connector.last_status.trim().to_ascii_lowercase();
+    if st == "pending_oauth" || st == "pending_device_code" {
+        return false;
+    }
+    let cfg = &connector.config;
+    match connector.connector_type.as_str() {
+        "plaud" => {
+            if cfg
+                .get("recordings")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            if cfg_has_usable_secret_or_str(
+                cfg,
+                &["access_token", "refresh_token", "bearer_token", "api_key"],
+            ) {
+                return true;
+            }
+            let url = cfg
+                .get("mcp_url")
+                .or_else(|| cfg.get("api_url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or(DEFAULT_PLAUD_MCP_URL);
+            !url.is_empty() && !url.contains("://mcp.plaud.ai")
+        }
+        "email_m365" | "email_gmail" => {
+            cfg_has_usable_secret_or_str(cfg, &["access_token", "refresh_token"])
+        }
+        "email_imap" => {
+            let has_host = cfg_has_usable_secret_or_str(cfg, &["host"])
+                || ["username", "user", "email"].iter().any(|k| {
+                    cfg.get(*k)
+                        .and_then(|v| v.as_str())
+                        .and_then(infer_imap_host_from_email)
+                        .is_some()
+                });
+            has_host
+                && cfg_has_usable_secret_or_str(cfg, &["username", "user", "email"])
+                && cfg_has_usable_secret_or_str(cfg, &["password", "app_password"])
+        }
+        "email_mbox" => cfg_has_usable_secret_or_str(cfg, &["mbox_path", "content"]),
+        "mcp_source" => cfg_has_usable_secret_or_str(cfg, &["mcp_url"]),
+        _ => false,
+    }
+}
+
+pub async fn run_due_connector_syncs(state: &Arc<AppState>, sync_interval_secs: u64) {
+    let interval_i64 = (sync_interval_secs.max(30)) as i64;
+    let due = match sqlx::query_as::<_, IngestionConnector>(
+        r#"
+        SELECT c.id, c.name, c.connector_type, c.topic_slug, c.config, c.enabled,
+               c.last_sync_at, c.last_status, c.last_error, c.items_ingested,
+               c.created_at, c.updated_at
+        FROM ingestion_connectors c
+        WHERE c.enabled = true
+          AND c.last_status NOT IN ('pending_oauth', 'pending_device_code')
+          AND (
+              (c.last_sync_at IS NULL AND c.created_at < now() - interval '120 seconds')
+              OR (c.last_sync_at < now() - ($1 * interval '1 second'))
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM ingestion_runs r
+              WHERE r.connector_id = c.id
+                AND r.status = 'running'
+                AND r.started_at > now() - interval '10 minutes'
+          )
+        ORDER BY COALESCE(c.last_sync_at, c.created_at) ASC
+        LIMIT 5
+        "#,
+    )
+    .bind(interval_i64)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed querying due ingestion connectors for auto-sync");
+            return;
+        }
+    };
+
+    for connector in due {
+        if !connector_ready_for_auto_sync(&connector) {
+            continue;
+        }
+        match execute_connector_sync(state, &connector).await {
+            Ok(run) => {
+                tracing::info!(
+                    connector_id = %connector.id,
+                    connector_type = %connector.connector_type,
+                    name = %connector.name,
+                    created = run.memories_created,
+                    skipped = run.memories_skipped,
+                    "Background auto-sync completed for connector"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    connector_id = %connector.id,
+                    connector_type = %connector.connector_type,
+                    name = %connector.name,
+                    error = %e,
+                    "Background auto-sync failed for connector"
+                );
+            }
+        }
+    }
+}
+
+pub async fn execute_connector_sync(
+    state: &Arc<AppState>,
+    connector: &IngestionConnector,
+) -> AppResult<IngestionRun> {
     let run = sqlx::query_as::<_, IngestionRun>(
         r#"
         INSERT INTO ingestion_runs (connector_id, connector_type, status)
@@ -444,17 +734,14 @@ pub async fn sync_connector_handler(
 
     let sync_result: AppResult<(IngestResponse, Option<Value>)> =
         match connector.connector_type.as_str() {
-            "email_imap" => sync_imap_connector(&state, &connector).await,
-            "email_gmail" => sync_gmail_connector(&state, &connector)
+            "email_imap" => sync_imap_connector(state, connector).await,
+            "email_gmail" => sync_gmail_connector(state, connector).await,
+            "email_m365" => sync_m365_connector(state, connector).await,
+            "email_mbox" => sync_mbox_connector(state, connector)
                 .await
                 .map(|r| (r, None)),
-            "email_mbox" => sync_mbox_connector(&state, &connector)
-                .await
-                .map(|r| (r, None)),
-            "plaud" => sync_plaud_connector(&state, &connector)
-                .await
-                .map(|r| (r, None)),
-            "mcp_source" => sync_mcp_connector(&state, &connector)
+            "plaud" => sync_plaud_connector(state, connector).await,
+            "mcp_source" => sync_mcp_connector(state, connector)
                 .await
                 .map(|r| (r, None)),
             other => Err(AppError::BadRequest(format!(
@@ -529,7 +816,7 @@ pub async fn sync_connector_handler(
             )
             .await;
 
-            Ok(Json(final_run))
+            Ok(final_run)
         }
         Err(err) => {
             let err_msg = err.to_string();
@@ -1864,29 +2151,61 @@ fn escape_imap_quoted(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+pub fn format_imap_login_error(host: &str, status_line: &str) -> AppError {
+    let host_lower = host.to_ascii_lowercase();
+    let status_lower = status_line.to_ascii_lowercase();
+    let trimmed_status = status_line.trim();
+    if host_lower.contains("gmail")
+        || host_lower.contains("googlemail")
+        || status_lower.contains("application-specific password required")
+        || status_lower.contains("invalid credentials")
+    {
+        AppError::BadRequest(format!(
+            "Google rejected this password because Gmail requires a 16-character Google App Password (regular Google account passwords are blocked on IMAP). Create one in 10 seconds at https://myaccount.google.com/apppasswords and paste it here. [Server: {trimmed_status}]"
+        ))
+    } else {
+        AppError::BadRequest(format!("Mail server rejected login: {trimmed_status}"))
+    }
+}
+
 async fn sync_imap_connector(
     state: &AppState,
     connector: &IngestionConnector,
 ) -> AppResult<(IngestResponse, Option<Value>)> {
-    let cfg = &connector.config;
+    let mut effective_cfg = connector.config.clone();
+    let had_explicit_host = effective_cfg
+        .get("host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    normalize_imap_config(&mut effective_cfg);
+    let cfg = &effective_cfg;
+
+    let username = cfg
+        .get("username")
+        .or_else(|| cfg.get("user"))
+        .or_else(|| cfg.get("email"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("IMAP connector config missing 'username'".into()))?;
     let host = cfg
         .get("host")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::BadRequest("IMAP connector config missing 'host'".into()))?;
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "IMAP host could not be auto-detected from username; please specify 'host' (e.g. imap.yourdomain.com)".into(),
+            )
+        })?;
     let use_tls = cfg.get("tls").and_then(|v| v.as_bool()).unwrap_or(true);
     let port = cfg
         .get("port")
         .and_then(|v| v.as_u64())
+        .filter(|&p| p > 0)
         .unwrap_or(if use_tls { 993 } else { 143 }) as u16;
-    let username = cfg
-        .get("username")
-        .or_else(|| cfg.get("user"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::BadRequest("IMAP connector config missing 'username'".into()))?;
     let password = cfg
         .get("app_password")
         .or_else(|| cfg.get("password"))
@@ -1964,10 +2283,7 @@ async fn sync_imap_connector(
     )
     .await?;
     if !login_resp.status_ok {
-        return Err(AppError::Unauthorized(format!(
-            "IMAP LOGIN failed: {}",
-            login_resp.status_line
-        )));
+        return Err(format_imap_login_error(host, &login_resp.status_line));
     }
 
     let select_resp = send_imap_cmd(
@@ -2065,10 +2381,13 @@ async fn sync_imap_connector(
     )
     .await?;
 
-    let updated_cfg = if max_uid_seen > last_uid {
-        let mut next = connector.config.clone();
-        if let Some(obj) = next.as_object_mut() {
-            obj.insert("last_uid".to_string(), json!(max_uid_seen));
+    let host_was_inferred = !had_explicit_host;
+    let updated_cfg = if max_uid_seen > last_uid || host_was_inferred {
+        let mut next = effective_cfg;
+        if max_uid_seen > last_uid {
+            if let Some(obj) = next.as_object_mut() {
+                obj.insert("last_uid".to_string(), json!(max_uid_seen));
+            }
         }
         Some(next)
     } else {
@@ -2079,108 +2398,1074 @@ async fn sync_imap_connector(
 }
 
 // =============================================================================
-// Gmail REST API + OAuth2 Refresh Token Sync
+// Google / Gmail OAuth 2.0 (PKCE) & Gmail REST API Sync
 // =============================================================================
 
-async fn sync_gmail_connector(
+const DEFAULT_GMAIL_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const DEFAULT_GMAIL_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const DEFAULT_GMAIL_API_BASE: &str = "https://gmail.googleapis.com";
+const GMAIL_OAUTH_SCOPES: &str = "openid email https://www.googleapis.com/auth/gmail.readonly";
+pub const GMAIL_MISSING_CLIENT_ID_MSG: &str = "Google OAuth Client ID is not configured on the server; connect instantaneously with your Gmail address + Google App Password, or set GOOGLE_CLIENT_ID in .env";
+
+fn render_gmail_oauth_callback_html(
+    ok: bool,
+    connector_id: Option<Uuid>,
+    account_email: Option<&str>,
+    error_message: Option<&str>,
+) -> Html<String> {
+    let payload = if ok {
+        json!({
+            "type": "brain_gmail_oauth_complete",
+            "ok": true,
+            "connector_id": connector_id,
+            "account_email": account_email,
+        })
+    } else {
+        json!({
+            "type": "brain_gmail_oauth_complete",
+            "ok": false,
+            "connector_id": connector_id,
+            "error": error_message.unwrap_or("Authorization failed"),
+        })
+    };
+    let safe_json = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"type\":\"brain_gmail_oauth_complete\",\"ok\":false}".into())
+        .replace('<', "\\u003c");
+
+    let (badge_color, heading, detail) = if ok {
+        let acct = account_email.unwrap_or("Google Gmail Account");
+        (
+            "#10b981",
+            "Connected — you can close this window",
+            format!(
+                "Gmail account <strong>{}</strong> is now linked to Brain.",
+                html_escape_m365(acct)
+            ),
+        )
+    } else {
+        (
+            "#ef4444",
+            "Google Gmail authorization did not complete",
+            html_escape_m365(error_message.unwrap_or("Authorization failed or was cancelled.")),
+        )
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Brain — Google Gmail</title>
+</head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f8fafc;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif;">
+  <div style="width:100%;max-width:440px;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:28px;box-shadow:0 10px 30px rgba(15,23,42,0.08);text-align:center;">
+    <div style="display:inline-block;width:12px;height:12px;border-radius:9999px;background:{badge_color};margin-bottom:10px;"></div>
+    <div style="font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:#4f46e5;font-weight:600;">Brain Email Connector</div>
+    <h1 style="margin:8px 0 10px;font-size:19px;font-weight:600;color:#0f172a;">{heading}</h1>
+    <p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#475569;">{detail}</p>
+    <button onclick="window.close()" style="padding:9px 18px;background:#4f46e5;color:#ffffff;font-weight:600;border:none;border-radius:8px;cursor:pointer;font-size:14px;">
+      Close Window
+    </button>
+  </div>
+  <script>
+    (function() {{
+      var msg = {safe_json};
+      try {{
+        if (window.opener && typeof window.opener.postMessage === "function") {{
+          window.opener.postMessage(msg, "*");
+        }}
+      }} catch (_) {{}}
+    }})();
+  </script>
+</body>
+</html>"#
+    );
+
+    Html(html)
+}
+
+async fn fetch_gmail_profile(
+    client: &reqwest::Client,
+    api_base: &str,
+    access_token: &str,
+) -> AppResult<String> {
+    let profile_url = format!("{}/gmail/v1/users/me/profile", api_base.trim_end_matches('/'));
+    let resp = client
+        .get(&profile_url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("Gmail profile fetch failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "Gmail /gmail/v1/users/me/profile returned {status}: {body}"
+        )));
+    }
+
+    let profile: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid Gmail profile JSON: {e}")))?;
+
+    let email = profile
+        .get("emailAddress")
+        .or_else(|| profile.get("email"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown@gmail.com")
+        .to_string();
+
+    Ok(email)
+}
+
+async fn upsert_gmail_connector_record(
+    state: &AppState,
+    connector_id: Option<Uuid>,
+    name: Option<&str>,
+    topic_slug: Option<&str>,
+    patch_cfg: Value,
+    status: &str,
+) -> AppResult<IngestionConnector> {
+    if let Some(cid) = connector_id {
+        let existing = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            SELECT id, name, connector_type, topic_slug, config, enabled,
+                   last_sync_at, last_status, last_error, items_ingested,
+                   created_at, updated_at
+            FROM ingestion_connectors
+            WHERE id = $1
+            "#,
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Connector not found".into()))?;
+
+        if existing.connector_type != "email_gmail" && existing.connector_type != "email_imap" {
+            return Err(AppError::BadRequest(format!(
+                "Connector {} has type '{}', expected 'email_gmail' or 'email_imap'",
+                cid, existing.connector_type
+            )));
+        }
+
+        let next_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.name)
+            .to_string();
+        let next_topic = topic_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.topic_slug)
+            .to_string();
+        let mut base_cfg = existing.config.clone();
+        if existing.connector_type == "email_imap" {
+            if let Some(obj) = base_cfg.as_object_mut() {
+                for stale_key in [
+                    "host",
+                    "port",
+                    "tls",
+                    "password",
+                    "app_password",
+                    "username",
+                    "user",
+                    "email",
+                    "mailbox",
+                    "last_uid",
+                ] {
+                    obj.remove(stale_key);
+                }
+            }
+        }
+        let merged_cfg = merge_config_preserving_secrets(&base_cfg, &patch_cfg);
+        validate_connector_config("email_gmail", &merged_cfg)?;
+
+        let updated = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            UPDATE ingestion_connectors
+            SET connector_type = 'email_gmail',
+                name = $2,
+                topic_slug = $3,
+                config = $4,
+                last_status = $5,
+                last_error = NULL,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, name, connector_type, topic_slug, config, enabled,
+                      last_sync_at, last_status, last_error, items_ingested,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(cid)
+        .bind(&next_name)
+        .bind(&next_topic)
+        .bind(&merged_cfg)
+        .bind(status)
+        .fetch_one(&state.pool)
+        .await?;
+
+        Ok(updated)
+    } else {
+        let final_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Google Gmail")
+            .to_string();
+        let final_topic = topic_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gmail")
+            .to_string();
+        validate_connector_config("email_gmail", &patch_cfg)?;
+
+        let created = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            INSERT INTO ingestion_connectors (name, connector_type, topic_slug, config, enabled, last_status)
+            VALUES ($1, 'email_gmail', $2, $3, true, $4)
+            RETURNING id, name, connector_type, topic_slug, config, enabled,
+                      last_sync_at, last_status, last_error, items_ingested,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(&final_name)
+        .bind(&final_topic)
+        .bind(&patch_cfg)
+        .bind(status)
+        .fetch_one(&state.pool)
+        .await?;
+
+        Ok(created)
+    }
+}
+
+pub async fn gmail_oauth_start_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<GmailOAuthStartRequest>,
+) -> AppResult<Json<GmailOAuthStartResponse>> {
+    require_auth(&state, &headers).await?;
+
+    let existing_connector = if let Some(cid) = req.connector_id {
+        let row = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            SELECT id, name, connector_type, topic_slug, config, enabled,
+                   last_sync_at, last_status, last_error, items_ingested,
+                   created_at, updated_at
+            FROM ingestion_connectors
+            WHERE id = $1
+            "#,
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Connector not found".into()))?;
+        if row.connector_type != "email_gmail" && row.connector_type != "email_imap" {
+            return Err(AppError::BadRequest(format!(
+                "Connector {} has type '{}', expected 'email_gmail' or 'email_imap'",
+                cid, row.connector_type
+            )));
+        }
+        Some(row)
+    } else {
+        None
+    };
+    let existing_cfg = existing_connector.as_ref().map(|c| &c.config);
+
+    let client_id = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            existing_cfg
+                .and_then(|c| c.get("client_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            state
+                .config
+                .google_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| AppError::BadRequest(GMAIL_MISSING_CLIENT_ID_MSG.to_string()))?
+        .to_string();
+
+    let resolved_secret = req
+        .client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "***")
+        .or_else(|| {
+            existing_cfg
+                .and_then(|c| c.get("client_secret"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "***")
+        })
+        .or_else(|| {
+            state
+                .config
+                .google_client_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(String::from);
+
+    let auth_base_url = req
+        .auth_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            existing_cfg
+                .and_then(|c| c.get("auth_base_url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_GMAIL_AUTH_URL)
+        .to_string();
+    let mut authorize_url = validate_http_url(&auth_base_url, "auth_base_url")?;
+
+    let token_url = req
+        .token_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            existing_cfg
+                .and_then(|c| c.get("token_url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_GMAIL_TOKEN_URL)
+        .to_string();
+    validate_http_url(&token_url, "token_url")?;
+
+    let api_base_url = req
+        .api_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            existing_cfg
+                .and_then(|c| c.get("api_base_url").or_else(|| c.get("api_base")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_GMAIL_API_BASE)
+        .trim_end_matches('/')
+        .to_string();
+    validate_http_url(&api_base_url, "api_base_url")?;
+
+    let redirect_uri = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!(
+                "{}/api/connectors/gmail/oauth/callback",
+                state.config.public_url.trim_end_matches('/')
+            )
+        });
+    validate_http_url(&redirect_uri, "redirect_uri")?;
+
+    let query = req
+        .query
+        .as_deref()
+        .map(str::trim)
+        .or_else(|| {
+            existing_cfg
+                .and_then(|c| c.get("query"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let code_verifier = generate_pkce_verifier();
+    let code_challenge = crate::oauth::pkce_s256(&code_verifier);
+    let oauth_state = crate::auth::random_token("gmail_st_", 16);
+
+    authorize_url
+        .query_pairs_mut()
+        .append_pair("client_id", &client_id)
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", GMAIL_OAUTH_SCOPES)
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent")
+        .append_pair("state", &oauth_state)
+        .append_pair("code_challenge", &code_challenge)
+        .append_pair("code_challenge_method", "S256");
+
+    let mut cfg = json!({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "query": query,
+        "auth_base_url": auth_base_url,
+        "token_url": token_url,
+        "api_base_url": api_base_url,
+        "api_base": api_base_url,
+        "code_verifier": code_verifier,
+        "oauth_state": oauth_state,
+    });
+    if let Some(sec) = resolved_secret {
+        cfg["client_secret"] = json!(sec);
+    }
+
+    let connector = upsert_gmail_connector_record(
+        &state,
+        req.connector_id,
+        req.name.as_deref(),
+        req.topic_slug.as_deref(),
+        cfg,
+        "pending_oauth",
+    )
+    .await?;
+
+    Ok(Json(GmailOAuthStartResponse {
+        connector_id: connector.id,
+        auth_url: authorize_url.to_string(),
+        state: oauth_state,
+        redirect_uri,
+    }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct GmailOAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+pub async fn gmail_oauth_callback_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GmailOAuthCallbackQuery>,
+) -> (StatusCode, Html<String>) {
+    let Some(provided_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_gmail_oauth_callback_html(
+                false,
+                None,
+                None,
+                Some("Missing OAuth state parameter."),
+            ),
+        );
+    };
+
+    let candidates = match sqlx::query_as::<_, IngestionConnector>(
+        r#"
+        SELECT id, name, connector_type, topic_slug, config, enabled,
+               last_sync_at, last_status, last_error, items_ingested,
+               created_at, updated_at
+        FROM ingestion_connectors
+        WHERE connector_type = 'email_gmail'
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                render_gmail_oauth_callback_html(
+                    false,
+                    None,
+                    None,
+                    Some(&format!("Database error: {e}")),
+                ),
+            );
+        }
+    };
+
+    let matched = candidates.into_iter().find(|c| {
+        c.config
+            .get("oauth_state")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|stored| crate::auth::constant_time_eq(stored, provided_state))
+            .unwrap_or(false)
+    });
+
+    let Some(connector) = matched else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_gmail_oauth_callback_html(
+                false,
+                None,
+                None,
+                Some("Invalid or expired OAuth state."),
+            ),
+        );
+    };
+
+    if let Some(oauth_err) = q.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        let desc = q
+            .error_description
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(oauth_err);
+        let mut next_cfg = connector.config.clone();
+        if let Some(obj) = next_cfg.as_object_mut() {
+            obj.remove("oauth_state");
+            obj.remove("code_verifier");
+        }
+        let _ = sqlx::query(
+            "UPDATE ingestion_connectors SET config = $2, last_status = 'error', last_error = $3, updated_at = now() WHERE id = $1",
+        )
+        .bind(connector.id)
+        .bind(&next_cfg)
+        .bind(desc)
+        .execute(&state.pool)
+        .await;
+
+        return (
+            StatusCode::OK,
+            render_gmail_oauth_callback_html(false, Some(connector.id), None, Some(desc)),
+        );
+    }
+
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_gmail_oauth_callback_html(
+                false,
+                Some(connector.id),
+                None,
+                Some("Missing authorization code."),
+            ),
+        );
+    };
+
+    match complete_gmail_code_exchange(&state, &connector, code).await {
+        Ok(account_email) => (
+            StatusCode::OK,
+            render_gmail_oauth_callback_html(
+                true,
+                Some(connector.id),
+                Some(&account_email),
+                None,
+            ),
+        ),
+        Err(err) => {
+            let msg = err.to_string();
+            let mut next_cfg = connector.config.clone();
+            if let Some(obj) = next_cfg.as_object_mut() {
+                obj.remove("oauth_state");
+                obj.remove("code_verifier");
+            }
+            let _ = sqlx::query(
+                "UPDATE ingestion_connectors SET config = $2, last_status = 'error', last_error = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(connector.id)
+            .bind(&next_cfg)
+            .bind(&msg)
+            .execute(&state.pool)
+            .await;
+
+            (
+                StatusCode::BAD_GATEWAY,
+                render_gmail_oauth_callback_html(false, Some(connector.id), None, Some(&msg)),
+            )
+        }
+    }
+}
+
+async fn complete_gmail_code_exchange(
     state: &AppState,
     connector: &IngestionConnector,
-) -> AppResult<IngestResponse> {
+    code: &str,
+) -> AppResult<String> {
     let cfg = &connector.config;
+    let client_id = cfg
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .config
+                .google_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| AppError::BadRequest("Missing client_id on Gmail connector".into()))?;
+    let redirect_uri = cfg
+        .get("redirect_uri")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("Missing redirect_uri on Gmail connector".into()))?;
+    let code_verifier = cfg
+        .get("code_verifier")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest("Missing PKCE code_verifier on Gmail connector".into())
+        })?;
+    let token_url = cfg
+        .get("token_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GMAIL_TOKEN_URL);
+    let api_base = cfg
+        .get("api_base_url")
+        .or_else(|| cfg.get("api_base"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GMAIL_API_BASE)
+        .trim_end_matches('/');
+    validate_http_url(token_url, "token_url")?;
+    validate_http_url(api_base, "api_base_url")?;
+
+    let client_secret = cfg
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "***")
+        .or_else(|| {
+            state
+                .config
+                .google_client_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", client_id),
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", code_verifier),
+    ];
+    if let Some(sec) = client_secret {
+        form.push(("client_secret", sec));
+    }
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
 
-    let static_token = cfg
+    let resp = client
+        .post(token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("Gmail token exchange failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "Gmail token exchange returned {status}: {body}"
+        )));
+    }
+
+    let token_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid Gmail token JSON: {e}")))?;
+
+    let access_token = token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Internal("Gmail token response missing access_token".into()))?;
+    let refresh_token = token_json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = token_json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
+
+    let account_email = fetch_gmail_profile(&client, api_base, access_token).await?;
+
+    let mut next_cfg = connector.config.clone();
+    if let Some(obj) = next_cfg.as_object_mut() {
+        obj.remove("oauth_state");
+        obj.remove("code_verifier");
+        obj.insert("access_token".into(), json!(access_token));
+        if let Some(rt) = refresh_token {
+            obj.insert("refresh_token".into(), json!(rt));
+        }
+        obj.insert("token_expires_at".into(), json!(expires_at));
+        obj.insert("account_email".into(), json!(account_email));
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE ingestion_connectors
+        SET config = $2,
+            last_status = 'connected',
+            last_error = NULL,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(connector.id)
+    .bind(&next_cfg)
+    .execute(&state.pool)
+    .await?;
+
+    record_and_broadcast(
+        &state.pool,
+        &state.ws,
+        "connector_connected",
+        "email_gmail",
+        &format!("Connected Gmail mailbox '{}'", account_email),
+        json!({
+            "connector_id": connector.id,
+            "account_email": account_email,
+        }),
+    )
+    .await;
+
+    Ok(account_email)
+}
+
+pub fn parse_oauth_code_or_redirect_url(raw: &str) -> AppResult<(String, Option<String>)> {
+    parse_oauth_code_or_redirect_url_for(raw, "Google")
+}
+
+pub fn parse_oauth_code_or_redirect_url_for(
+    raw: &str,
+    provider_label: &str,
+) -> AppResult<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest(
+            "Authorization code or redirect URL is required".into(),
+        ));
+    }
+
+    let normalized_url_candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://")
+    {
+        Some(trimmed.to_string())
+    } else if (trimmed.starts_with("localhost:") || trimmed.starts_with("127.0.0.1:"))
+        && trimmed.contains('?')
+    {
+        Some(format!("http://{trimmed}"))
+    } else if trimmed.starts_with('?') || (trimmed.contains("code=") && trimmed.contains('&')) {
+        Some(format!(
+            "http://localhost/callback?{}",
+            trimmed.trim_start_matches('?')
+        ))
+    } else {
+        None
+    };
+
+    if let Some(url_str) = normalized_url_candidate {
+        let parsed = url::Url::parse(&url_str)
+            .map_err(|e| AppError::BadRequest(format!("Invalid redirect URL: {e}")))?;
+
+        let mut code_opt: Option<String> = None;
+        let mut state_opt: Option<String> = None;
+        let mut err_opt: Option<String> = None;
+        let mut err_desc_opt: Option<String> = None;
+
+        for (k, v) in parsed.query_pairs() {
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match k.as_ref() {
+                "code" => code_opt = Some(val.to_string()),
+                "state" => state_opt = Some(val.to_string()),
+                "error" => err_opt = Some(val.to_string()),
+                "error_description" => err_desc_opt = Some(val.to_string()),
+                _ => {}
+            }
+        }
+
+        if let Some(oauth_err) = err_opt {
+            let desc = err_desc_opt.unwrap_or(oauth_err);
+            return Err(AppError::BadRequest(format!(
+                "{provider_label} authorization failed: {desc}"
+            )));
+        }
+
+        let code = code_opt.ok_or_else(|| {
+            AppError::BadRequest(
+                "Pasted redirect URL does not contain an authorization 'code' parameter".into(),
+            )
+        })?;
+        return Ok((code, state_opt));
+    }
+
+    Ok((trimmed.to_string(), None))
+}
+
+pub async fn gmail_oauth_exchange_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<GmailOAuthExchangeRequest>,
+) -> AppResult<Json<GmailOAuthExchangeResponse>> {
+    require_auth(&state, &headers).await?;
+
+    let (code, state_opt) = parse_oauth_code_or_redirect_url(&req.code_or_url)?;
+
+    let candidates = sqlx::query_as::<_, IngestionConnector>(
+        r#"
+        SELECT id, name, connector_type, topic_slug, config, enabled,
+               last_sync_at, last_status, last_error, items_ingested,
+               created_at, updated_at
+        FROM ingestion_connectors
+        WHERE connector_type = 'email_gmail'
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let connector = if let Some(ref provided_state) = state_opt {
+        let matched = candidates
+            .into_iter()
+            .find(|c| {
+                c.config
+                    .get("oauth_state")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|stored| crate::auth::constant_time_eq(stored, provided_state))
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| {
+                AppError::BadRequest(
+                    "Invalid or expired OAuth state in pasted URL; click 'Sign in with Google' to start a fresh session".into(),
+                )
+            })?;
+        if let Some(cid) = req.connector_id {
+            if matched.id != cid {
+                return Err(AppError::BadRequest(
+                    "Pasted redirect URL belongs to a different Gmail connector session".into(),
+                ));
+            }
+        }
+        matched
+    } else {
+        let cid = req.connector_id.ok_or_else(|| {
+            AppError::BadRequest(
+                "connector_id is required when pasting a raw authorization code".into(),
+            )
+        })?;
+        let found = candidates
+            .into_iter()
+            .find(|c| c.id == cid)
+            .ok_or_else(|| AppError::NotFound("Gmail connector not found".into()))?;
+        let has_verifier = found
+            .config
+            .get("code_verifier")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .is_some();
+        if !has_verifier {
+            return Err(AppError::BadRequest(
+                "No pending Google OAuth session found for this connector; click 'Sign in with Google' first".into(),
+            ));
+        }
+        found
+    };
+
+    let account_email = complete_gmail_code_exchange(&state, &connector, &code).await?;
+
+    Ok(Json(GmailOAuthExchangeResponse {
+        status: "connected".into(),
+        connector_id: connector.id,
+        account_email,
+    }))
+}
+
+async fn refresh_gmail_access_token(
+    client: &reqwest::Client,
+    cfg: &mut Value,
+    fallback_client_id: Option<&str>,
+    fallback_client_secret: Option<&str>,
+) -> AppResult<String> {
+    let refresh_token = cfg
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "Gmail connector requires 'access_token' or 'refresh_token'".into(),
+            )
+        })?
+        .to_string();
+    let client_id = cfg
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_client_id.map(str::trim).filter(|s| !s.is_empty()))
+        .ok_or_else(|| AppError::BadRequest("Gmail OAuth2 refresh requires 'client_id'".into()))?
+        .to_string();
+    let client_secret = cfg
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "***")
+        .or_else(|| {
+            fallback_client_secret
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(String::from);
+
+    let token_url = cfg
+        .get("token_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_GMAIL_TOKEN_URL)
+        .to_string();
+    validate_http_url(&token_url, "token_url")?;
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", &client_id),
+        ("refresh_token", &refresh_token),
+        ("grant_type", "refresh_token"),
+    ];
+    if let Some(ref sec) = client_secret {
+        form.push(("client_secret", sec));
+    }
+
+    let resp = client
+        .post(&token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("Gmail OAuth2 token request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "Gmail OAuth2 token exchange failed ({status}): {body}"
+        )));
+    }
+
+    let token_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid Gmail token JSON: {e}")))?;
+    let new_access = token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| AppError::Internal("Gmail OAuth2 response missing access_token".into()))?;
+    let new_refresh = token_json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = token_json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
+
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert("access_token".into(), json!(new_access));
+        if let Some(rt) = new_refresh {
+            obj.insert("refresh_token".into(), json!(rt));
+        }
+        obj.insert("token_expires_at".into(), json!(expires_at));
+    }
+
+    Ok(new_access)
+}
+
+async fn sync_gmail_connector(
+    state: &AppState,
+    connector: &IngestionConnector,
+) -> AppResult<(IngestResponse, Option<Value>)> {
+    let mut cfg = connector.config.clone();
+    let mut cfg_dirty = false;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let has_refresh = cfg
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .is_some();
+
+    let mut refreshed_this_run = false;
+    let mut access_token = if m365_token_needs_refresh(&cfg) && has_refresh {
+        let tok = refresh_gmail_access_token(
+            &client,
+            &mut cfg,
+            state.config.google_client_id.as_deref(),
+            state.config.google_client_secret.as_deref(),
+        )
+        .await?;
+        cfg_dirty = true;
+        refreshed_this_run = true;
+        tok
+    } else if let Some(tok) = cfg
         .get("access_token")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from);
-
-    let access_token = if let Some(tok) = static_token {
+        .map(String::from)
+    {
+        tok
+    } else if has_refresh {
+        let tok = refresh_gmail_access_token(
+            &client,
+            &mut cfg,
+            state.config.google_client_id.as_deref(),
+            state.config.google_client_secret.as_deref(),
+        )
+        .await?;
+        cfg_dirty = true;
+        refreshed_this_run = true;
         tok
     } else {
-        let refresh_token = cfg
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AppError::BadRequest(
-                    "Gmail connector requires 'access_token' or 'refresh_token'".into(),
-                )
-            })?;
-        let client_id = cfg
-            .get("client_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AppError::BadRequest(
-                    "Gmail OAuth2 refresh requires 'client_id'".into(),
-                )
-            })?;
-        let client_secret = cfg
-            .get("client_secret")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AppError::BadRequest(
-                    "Gmail OAuth2 refresh requires 'client_secret'".into(),
-                )
-            })?;
-
-        let token_url = cfg
-            .get("token_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("https://oauth2.googleapis.com/token");
-        validate_http_url(token_url, "token_url")?;
-
-        let resp = client
-            .post(token_url)
-            .form(&[
-                ("client_id", client_id),
-                ("client_secret", client_secret),
-                ("refresh_token", refresh_token),
-                ("grant_type", "refresh_token"),
-            ])
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("Gmail OAuth2 token request failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::Unauthorized(format!(
-                "Gmail OAuth2 token exchange failed ({status}): {body}"
-            )));
-        }
-
-        let token_json: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::Internal(format!("Invalid Gmail token JSON: {e}")))?;
-        token_json
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .ok_or_else(|| {
-                AppError::Internal("Gmail OAuth2 response missing access_token".into())
-            })?
+        return Err(AppError::BadRequest(
+            "Gmail connector requires 'access_token' or 'refresh_token'".into(),
+        ));
     };
 
-    let api_base = cfg
-        .get("api_base")
+    let api_base_raw = cfg
+        .get("api_base_url")
+        .or_else(|| cfg.get("api_base"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("https://gmail.googleapis.com");
-    validate_http_url(api_base, "api_base")?;
-    let api_base = api_base.trim_end_matches('/');
+        .unwrap_or(DEFAULT_GMAIL_API_BASE)
+        .to_string();
+    validate_http_url(&api_base_raw, "api_base")?;
+    let api_base = api_base_raw.trim_end_matches('/');
 
     let max_messages = cfg
         .get("max_messages")
@@ -2191,7 +3476,8 @@ async fn sync_gmail_connector(
         .get("query")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_string();
 
     let mut list_url = format!(
         "{api_base}/gmail/v1/users/me/messages?maxResults={max_messages}"
@@ -2201,12 +3487,31 @@ async fn sync_gmail_connector(
         list_url.push_str(&format!("&q={encoded_q}"));
     }
 
-    let list_resp = client
+    let mut list_resp = client
         .get(&list_url)
         .bearer_auth(&access_token)
         .send()
         .await
         .map_err(|e| AppError::Internal(format!("Gmail list request failed: {e}")))?;
+
+    if list_resp.status() == reqwest::StatusCode::UNAUTHORIZED && has_refresh && !refreshed_this_run
+    {
+        access_token = refresh_gmail_access_token(
+            &client,
+            &mut cfg,
+            state.config.google_client_id.as_deref(),
+            state.config.google_client_secret.as_deref(),
+        )
+        .await?;
+        cfg_dirty = true;
+        list_resp = client
+            .get(&list_url)
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .map_err(|e| AppError::Internal(format!("Gmail retry list request failed: {e}")))?;
+    }
+
     if !list_resp.status().is_success() {
         let status = list_resp.status();
         let body = list_resp.text().await.unwrap_or_default();
@@ -2258,7 +3563,7 @@ async fn sync_gmail_connector(
         }
     }
 
-    ingest_parsed_emails(
+    let res = ingest_parsed_emails(
         state,
         &parsed_emails,
         &connector.topic_slug,
@@ -2266,7 +3571,1649 @@ async fn sync_gmail_connector(
         None,
         None,
     )
+    .await?;
+
+    let updated_cfg = if cfg_dirty { Some(cfg) } else { None };
+    Ok((res, updated_cfg))
+}
+
+// =============================================================================
+// Microsoft 365 Email OAuth 2.0 (PKCE + Device Code) & Microsoft Graph Mail Sync
+// =============================================================================
+
+const DEFAULT_M365_AUTH_BASE: &str = "https://login.microsoftonline.com";
+const DEFAULT_M365_GRAPH_BASE: &str = "https://graph.microsoft.com";
+const DEFAULT_M365_TENANT: &str = "common";
+const M365_OAUTH_SCOPES: &str = "offline_access User.Read Mail.Read";
+
+fn generate_pkce_verifier() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn normalize_email_subject(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let next = if lower.starts_with("re:") {
+            Some(&s[3..])
+        } else if lower.starts_with("fwd:") {
+            Some(&s[4..])
+        } else if lower.starts_with("fw:") {
+            Some(&s[3..])
+        } else {
+            None
+        };
+        match next {
+            Some(rest) => s = rest.trim(),
+            None => break,
+        }
+    }
+    if s.is_empty() {
+        "(No Subject)".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn strip_m365_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut skip_block: Option<&'static str> = None;
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if !in_tag && bytes[i] == b'<' {
+            let rest = &lower[i..];
+            if let Some(end_tag) = skip_block {
+                if rest.starts_with(end_tag) {
+                    skip_block = None;
+                }
+            } else if rest.starts_with("<script") {
+                skip_block = Some("</script");
+            } else if rest.starts_with("<style") {
+                skip_block = Some("</style");
+            } else if rest.starts_with("<head") {
+                skip_block = Some("</head");
+            } else if rest.starts_with("<br")
+                || rest.starts_with("</p")
+                || rest.starts_with("</div")
+                || rest.starts_with("</li")
+                || rest.starts_with("</tr")
+                || rest.starts_with("</h1")
+                || rest.starts_with("</h2")
+                || rest.starts_with("</h3")
+            {
+                out.push('\n');
+            } else if rest.starts_with("<li") {
+                out.push_str("\n- ");
+            }
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            if bytes[i] == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if skip_block.is_none() {
+            let ch = html[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+
+    decode_html_entities(&out)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            if semi <= 12 {
+                let entity = &after[..semi];
+                let decoded = match entity {
+                    "nbsp" | "#160" | "#xa0" | "#xA0" => Some(' '),
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" | "#39" | "#x27" => Some('\''),
+                    "mdash" => Some('—'),
+                    "ndash" => Some('–'),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn html_escape_m365(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}
+
+fn render_m365_oauth_callback_html(
+    ok: bool,
+    connector_id: Option<Uuid>,
+    account_email: Option<&str>,
+    account_name: Option<&str>,
+    error_message: Option<&str>,
+) -> Html<String> {
+    let payload = if ok {
+        json!({
+            "type": "brain_m365_oauth_complete",
+            "ok": true,
+            "connector_id": connector_id,
+            "account_email": account_email,
+            "account_name": account_name,
+        })
+    } else {
+        json!({
+            "type": "brain_m365_oauth_complete",
+            "ok": false,
+            "connector_id": connector_id,
+            "error": error_message.unwrap_or("Authorization failed"),
+        })
+    };
+    let safe_json = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"type\":\"brain_m365_oauth_complete\",\"ok\":false}".into())
+        .replace('<', "\\u003c");
+
+    let (badge_color, heading, detail) = if ok {
+        let acct = match (account_name, account_email) {
+            (Some(n), Some(e)) if !n.is_empty() && n != e => format!("{n} ({e})"),
+            (_, Some(e)) => e.to_string(),
+            (Some(n), None) => n.to_string(),
+            _ => "Microsoft 365 Account".to_string(),
+        };
+        (
+            "#10b981",
+            "Connected — you can close this window",
+            format!(
+                "Microsoft 365 mailbox <strong>{}</strong> is now linked to Brain.",
+                html_escape_m365(&acct)
+            ),
+        )
+    } else {
+        (
+            "#ef4444",
+            "Microsoft 365 authorization did not complete",
+            html_escape_m365(error_message.unwrap_or("Authorization failed or was cancelled.")),
+        )
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Brain — Microsoft 365 Email</title>
+</head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f8fafc;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif;">
+  <div style="width:100%;max-width:440px;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:28px;box-shadow:0 10px 30px rgba(15,23,42,0.08);text-align:center;">
+    <div style="display:inline-block;width:12px;height:12px;border-radius:9999px;background:{badge_color};margin-bottom:10px;"></div>
+    <div style="font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:#4f46e5;font-weight:600;">Brain Email Connector</div>
+    <h1 style="margin:8px 0 10px;font-size:19px;font-weight:600;color:#0f172a;">{heading}</h1>
+    <p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#475569;">{detail}</p>
+    <button onclick="window.close()" style="padding:9px 18px;background:#4f46e5;color:#ffffff;font-weight:600;border:none;border-radius:8px;cursor:pointer;font-size:14px;">
+      Close Window
+    </button>
+  </div>
+  <script>
+    (function() {{
+      var msg = {safe_json};
+      try {{
+        if (window.opener && typeof window.opener.postMessage === "function") {{
+          window.opener.postMessage(msg, "*");
+        }}
+      }} catch (_) {{}}
+    }})();
+  </script>
+</body>
+</html>"#
+    );
+
+    Html(html)
+}
+
+async fn fetch_m365_profile(
+    client: &reqwest::Client,
+    graph_base: &str,
+    access_token: &str,
+) -> AppResult<(String, String)> {
+    let me_url = format!("{}/v1.0/me", graph_base.trim_end_matches('/'));
+    let resp = client
+        .get(&me_url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("Microsoft Graph /v1.0/me failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "Microsoft Graph /v1.0/me returned {status}: {body}"
+        )));
+    }
+
+    let profile: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid Graph /v1.0/me JSON: {e}")))?;
+
+    let email = profile
+        .get("mail")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .get("userPrincipalName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("unknown@microsoft365")
+        .to_string();
+
+    let display_name = profile
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&email)
+        .to_string();
+
+    Ok((email, display_name))
+}
+
+async fn upsert_m365_connector_record(
+    state: &AppState,
+    connector_id: Option<Uuid>,
+    name: Option<&str>,
+    topic_slug: Option<&str>,
+    patch_cfg: Value,
+    status: &str,
+) -> AppResult<IngestionConnector> {
+    if let Some(cid) = connector_id {
+        let existing = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            SELECT id, name, connector_type, topic_slug, config, enabled,
+                   last_sync_at, last_status, last_error, items_ingested,
+                   created_at, updated_at
+            FROM ingestion_connectors
+            WHERE id = $1
+            "#,
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Connector not found".into()))?;
+
+        if existing.connector_type != "email_m365" {
+            return Err(AppError::BadRequest(format!(
+                "Connector {} has type '{}', expected 'email_m365'",
+                cid, existing.connector_type
+            )));
+        }
+
+        let next_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.name)
+            .to_string();
+        let next_topic = topic_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.topic_slug)
+            .to_string();
+        let merged_cfg = merge_config_preserving_secrets(&existing.config, &patch_cfg);
+        validate_connector_config("email_m365", &merged_cfg)?;
+
+        let updated = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            UPDATE ingestion_connectors
+            SET name = $2,
+                topic_slug = $3,
+                config = $4,
+                last_status = $5,
+                last_error = NULL,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, name, connector_type, topic_slug, config, enabled,
+                      last_sync_at, last_status, last_error, items_ingested,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(cid)
+        .bind(&next_name)
+        .bind(&next_topic)
+        .bind(&merged_cfg)
+        .bind(status)
+        .fetch_one(&state.pool)
+        .await?;
+
+        Ok(updated)
+    } else {
+        let final_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Microsoft 365 Email")
+            .to_string();
+        let final_topic = topic_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("m365-email")
+            .to_string();
+        validate_connector_config("email_m365", &patch_cfg)?;
+
+        let created = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            INSERT INTO ingestion_connectors (name, connector_type, topic_slug, config, enabled, last_status)
+            VALUES ($1, 'email_m365', $2, $3, true, $4)
+            RETURNING id, name, connector_type, topic_slug, config, enabled,
+                      last_sync_at, last_status, last_error, items_ingested,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(&final_name)
+        .bind(&final_topic)
+        .bind(&patch_cfg)
+        .bind(status)
+        .fetch_one(&state.pool)
+        .await?;
+
+        Ok(created)
+    }
+}
+
+pub fn resolve_m365_client_id(
+    req_client_id: Option<&str>,
+    existing_cfg: Option<&Value>,
+    default_client_id: &str,
+) -> String {
+    if let Some(explicit) = req_client_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.to_string();
+    }
+    if let Some(stored) = existing_cfg
+        .and_then(|c| c.get("client_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return stored.to_string();
+    }
+    let fallback = default_client_id.trim();
+    if !fallback.is_empty() {
+        fallback.to_string()
+    } else {
+        crate::config::DEFAULT_M365_PUBLIC_CLIENT_ID.to_string()
+    }
+}
+
+pub async fn m365_oauth_start_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<M365OAuthStartRequest>,
+) -> AppResult<Json<M365OAuthStartResponse>> {
+    require_auth(&state, &headers).await?;
+
+    let existing_cfg: Option<Value> = if let Some(cid) = req.connector_id {
+        sqlx::query_scalar(
+            "SELECT config FROM ingestion_connectors WHERE id = $1 AND connector_type = 'email_m365'",
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await?
+    } else {
+        None
+    };
+
+    let client_id = resolve_m365_client_id(
+        req.client_id.as_deref(),
+        existing_cfg.as_ref(),
+        &state.config.m365_client_id,
+    );
+
+    let tenant_id = req
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_TENANT)
+        .to_string();
+
+    let auth_base_url = req
+        .auth_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_AUTH_BASE)
+        .trim_end_matches('/')
+        .to_string();
+    validate_http_url(&auth_base_url, "auth_base_url")?;
+
+    let graph_base_url = req
+        .graph_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_GRAPH_BASE)
+        .trim_end_matches('/')
+        .to_string();
+    validate_http_url(&graph_base_url, "graph_base_url")?;
+
+    let redirect_uri = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!(
+                "{}/api/connectors/m365/oauth/callback",
+                state.config.public_url.trim_end_matches('/')
+            )
+        });
+    validate_http_url(&redirect_uri, "redirect_uri")?;
+
+    let folder = req
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Inbox")
+        .to_string();
+
+    let code_verifier = generate_pkce_verifier();
+    let code_challenge = crate::oauth::pkce_s256(&code_verifier);
+    let oauth_state = crate::auth::random_token("m365_st_", 16);
+
+    let mut authorize_url = url::Url::parse(&format!(
+        "{auth_base_url}/{tenant_id}/oauth2/v2.0/authorize"
+    ))
+    .map_err(|e| AppError::BadRequest(format!("Invalid M365 authorize URL: {e}")))?;
+
+    authorize_url
+        .query_pairs_mut()
+        .append_pair("client_id", &client_id)
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("response_mode", "query")
+        .append_pair("scope", M365_OAUTH_SCOPES)
+        .append_pair("state", &oauth_state)
+        .append_pair("code_challenge", &code_challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("prompt", "select_account");
+
+    let mut cfg = json!({
+        "client_id": client_id,
+        "tenant_id": tenant_id,
+        "redirect_uri": redirect_uri,
+        "folder": folder,
+        "auth_base_url": auth_base_url,
+        "graph_base_url": graph_base_url,
+        "code_verifier": code_verifier,
+        "oauth_state": oauth_state,
+    });
+    if let Some(ref secret) = req.client_secret {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            cfg["client_secret"] = json!(trimmed);
+        }
+    }
+
+    let connector = upsert_m365_connector_record(
+        &state,
+        req.connector_id,
+        req.name.as_deref(),
+        req.topic_slug.as_deref(),
+        cfg,
+        "pending_oauth",
+    )
+    .await?;
+
+    Ok(Json(M365OAuthStartResponse {
+        connector_id: connector.id,
+        auth_url: authorize_url.to_string(),
+        state: oauth_state,
+        redirect_uri,
+    }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct M365OAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+pub async fn m365_oauth_callback_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<M365OAuthCallbackQuery>,
+) -> (StatusCode, Html<String>) {
+    let Some(ref provided_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_m365_oauth_callback_html(
+                false,
+                None,
+                None,
+                None,
+                Some("Missing OAuth state parameter."),
+            ),
+        );
+    };
+
+    let candidates = match sqlx::query_as::<_, IngestionConnector>(
+        r#"
+        SELECT id, name, connector_type, topic_slug, config, enabled,
+               last_sync_at, last_status, last_error, items_ingested,
+               created_at, updated_at
+        FROM ingestion_connectors
+        WHERE connector_type = 'email_m365'
+        "#,
+    )
+    .fetch_all(&state.pool)
     .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                render_m365_oauth_callback_html(
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(&format!("Database error: {e}")),
+                ),
+            );
+        }
+    };
+
+    let matched = candidates.into_iter().find(|c| {
+        c.config
+            .get("oauth_state")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|stored| crate::auth::constant_time_eq(stored, provided_state))
+            .unwrap_or(false)
+    });
+
+    let Some(connector) = matched else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_m365_oauth_callback_html(
+                false,
+                None,
+                None,
+                None,
+                Some("Invalid or expired OAuth state."),
+            ),
+        );
+    };
+
+    if let Some(ref oauth_err) = q.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        let desc = q
+            .error_description
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(oauth_err);
+        let mut next_cfg = connector.config.clone();
+        if let Some(obj) = next_cfg.as_object_mut() {
+            obj.remove("oauth_state");
+            obj.remove("code_verifier");
+        }
+        let _ = sqlx::query(
+            "UPDATE ingestion_connectors SET config = $2, last_status = 'error', last_error = $3, updated_at = now() WHERE id = $1",
+        )
+        .bind(connector.id)
+        .bind(&next_cfg)
+        .bind(desc)
+        .execute(&state.pool)
+        .await;
+
+        return (
+            StatusCode::OK,
+            render_m365_oauth_callback_html(false, Some(connector.id), None, None, Some(desc)),
+        );
+    }
+
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_m365_oauth_callback_html(
+                false,
+                Some(connector.id),
+                None,
+                None,
+                Some("Missing authorization code."),
+            ),
+        );
+    };
+
+    match complete_m365_code_exchange(&state, &connector, code).await {
+        Ok((account_email, account_name)) => (
+            StatusCode::OK,
+            render_m365_oauth_callback_html(
+                true,
+                Some(connector.id),
+                Some(&account_email),
+                Some(&account_name),
+                None,
+            ),
+        ),
+        Err(err) => {
+            let msg = err.to_string();
+            let mut next_cfg = connector.config.clone();
+            if let Some(obj) = next_cfg.as_object_mut() {
+                obj.remove("oauth_state");
+                obj.remove("code_verifier");
+            }
+            let _ = sqlx::query(
+                "UPDATE ingestion_connectors SET config = $2, last_status = 'error', last_error = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(connector.id)
+            .bind(&next_cfg)
+            .bind(&msg)
+            .execute(&state.pool)
+            .await;
+
+            (
+                StatusCode::BAD_GATEWAY,
+                render_m365_oauth_callback_html(false, Some(connector.id), None, None, Some(&msg)),
+            )
+        }
+    }
+}
+
+async fn complete_m365_code_exchange(
+    state: &AppState,
+    connector: &IngestionConnector,
+    code: &str,
+) -> AppResult<(String, String)> {
+    let cfg = &connector.config;
+    let client_id = resolve_m365_client_id(None, Some(cfg), &state.config.m365_client_id);
+    let tenant_id = cfg
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_TENANT);
+    let redirect_uri = cfg
+        .get("redirect_uri")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("Missing redirect_uri on connector".into()))?;
+    let code_verifier = cfg
+        .get("code_verifier")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("Missing PKCE code_verifier on connector".into()))?;
+    let auth_base = cfg
+        .get("auth_base_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_AUTH_BASE)
+        .trim_end_matches('/');
+    let graph_base = cfg
+        .get("graph_base_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_GRAPH_BASE)
+        .trim_end_matches('/');
+    validate_http_url(auth_base, "auth_base_url")?;
+    validate_http_url(graph_base, "graph_base_url")?;
+
+    let token_url = format!("{auth_base}/{tenant_id}/oauth2/v2.0/token");
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", &client_id),
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", code_verifier),
+        ("scope", M365_OAUTH_SCOPES),
+    ];
+    if let Some(sec) = cfg
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "***")
+    {
+        form.push(("client_secret", sec));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let resp = client
+        .post(&token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("M365 token exchange failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "M365 token exchange returned {status}: {body}"
+        )));
+    }
+
+    let token_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid M365 token JSON: {e}")))?;
+
+    let access_token = token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Internal("M365 token response missing access_token".into()))?;
+    let refresh_token = token_json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = token_json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
+
+    let (account_email, account_name) = fetch_m365_profile(&client, graph_base, access_token).await?;
+
+    let mut next_cfg = connector.config.clone();
+    if let Some(obj) = next_cfg.as_object_mut() {
+        obj.remove("oauth_state");
+        obj.remove("code_verifier");
+        obj.insert("access_token".into(), json!(access_token));
+        if let Some(rt) = refresh_token {
+            obj.insert("refresh_token".into(), json!(rt));
+        }
+        obj.insert("token_expires_at".into(), json!(expires_at));
+        obj.insert("account_email".into(), json!(account_email));
+        obj.insert("account_name".into(), json!(account_name));
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE ingestion_connectors
+        SET config = $2,
+            last_status = 'connected',
+            last_error = NULL,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(connector.id)
+    .bind(&next_cfg)
+    .execute(&state.pool)
+    .await?;
+
+    record_and_broadcast(
+        &state.pool,
+        &state.ws,
+        "connector_connected",
+        "email_m365",
+        &format!("Connected Microsoft 365 mailbox '{}'", account_email),
+        json!({
+            "connector_id": connector.id,
+            "account_email": account_email,
+            "account_name": account_name,
+        }),
+    )
+    .await;
+
+    Ok((account_email, account_name))
+}
+
+pub async fn m365_device_start_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<M365DeviceStartRequest>,
+) -> AppResult<Json<M365DeviceStartResponse>> {
+    require_auth(&state, &headers).await?;
+
+    let existing_cfg: Option<Value> = if let Some(cid) = req.connector_id {
+        sqlx::query_scalar(
+            "SELECT config FROM ingestion_connectors WHERE id = $1 AND connector_type = 'email_m365'",
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await?
+    } else {
+        None
+    };
+
+    let client_id = resolve_m365_client_id(
+        req.client_id.as_deref(),
+        existing_cfg.as_ref(),
+        &state.config.m365_client_id,
+    );
+    let tenant_id = req
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_TENANT)
+        .to_string();
+    let auth_base_url = req
+        .auth_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_AUTH_BASE)
+        .trim_end_matches('/')
+        .to_string();
+    validate_http_url(&auth_base_url, "auth_base_url")?;
+
+    let graph_base_url = req
+        .graph_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_GRAPH_BASE)
+        .trim_end_matches('/')
+        .to_string();
+    validate_http_url(&graph_base_url, "graph_base_url")?;
+
+    let folder = req
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Inbox")
+        .to_string();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let dc_url = format!("{auth_base_url}/{tenant_id}/oauth2/v2.0/devicecode");
+    let resp = client
+        .post(&dc_url)
+        .form(&[("client_id", client_id.as_str()), ("scope", M365_OAUTH_SCOPES)])
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("M365 devicecode request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadRequest(format!(
+            "M365 devicecode endpoint returned {status}: {body}"
+        )));
+    }
+
+    let dc_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid M365 devicecode JSON: {e}")))?;
+
+    let device_code = dc_json
+        .get("device_code")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Internal("M365 response missing device_code".into()))?
+        .to_string();
+    let user_code = dc_json
+        .get("user_code")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Internal("M365 response missing user_code".into()))?
+        .to_string();
+    let verification_uri = dc_json
+        .get("verification_uri")
+        .or_else(|| dc_json.get("verification_url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://microsoft.com/devicelogin")
+        .to_string();
+    let verification_uri_complete = dc_json
+        .get("verification_uri_complete")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = dc_json
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(900);
+    let interval = dc_json.get("interval").and_then(|v| v.as_u64()).unwrap_or(5);
+    let message = dc_json
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!("Open {verification_uri} and enter code {user_code} to sign in.")
+        });
+
+    let cfg = json!({
+        "client_id": client_id,
+        "tenant_id": tenant_id,
+        "folder": folder,
+        "auth_base_url": auth_base_url,
+        "graph_base_url": graph_base_url,
+        "device_code": device_code,
+    });
+
+    let connector = upsert_m365_connector_record(
+        &state,
+        req.connector_id,
+        req.name.as_deref(),
+        req.topic_slug.as_deref(),
+        cfg,
+        "pending_device",
+    )
+    .await?;
+
+    Ok(Json(M365DeviceStartResponse {
+        connector_id: connector.id,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_in,
+        interval,
+        message,
+    }))
+}
+
+pub async fn m365_device_poll_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<M365DevicePollRequest>,
+) -> AppResult<Json<M365DevicePollResponse>> {
+    require_auth(&state, &headers).await?;
+
+    let connector = sqlx::query_as::<_, IngestionConnector>(
+        r#"
+        SELECT id, name, connector_type, topic_slug, config, enabled,
+               last_sync_at, last_status, last_error, items_ingested,
+               created_at, updated_at
+        FROM ingestion_connectors
+        WHERE id = $1
+        "#,
+    )
+    .bind(req.connector_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connector not found".into()))?;
+
+    if connector.connector_type != "email_m365" {
+        return Err(AppError::BadRequest(
+            "Connector is not an email_m365 connector".into(),
+        ));
+    }
+
+    let cfg = &connector.config;
+    let Some(device_code) = cfg
+        .get("device_code")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        if cfg
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .is_some()
+        {
+            return Ok(Json(M365DevicePollResponse {
+                status: "connected".into(),
+                connector_id: connector.id,
+                account_email: cfg
+                    .get("account_email")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                account_name: cfg
+                    .get("account_name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            }));
+        }
+        return Err(AppError::BadRequest(
+            "No pending device_code flow found for this connector".into(),
+        ));
+    };
+
+    let client_id = resolve_m365_client_id(None, Some(cfg), &state.config.m365_client_id);
+    let tenant_id = cfg
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_TENANT);
+    let auth_base = cfg
+        .get("auth_base_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_AUTH_BASE)
+        .trim_end_matches('/');
+    let graph_base = cfg
+        .get("graph_base_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_GRAPH_BASE)
+        .trim_end_matches('/');
+    validate_http_url(auth_base, "auth_base_url")?;
+    validate_http_url(graph_base, "graph_base_url")?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let token_url = format!("{auth_base}/{tenant_id}/oauth2/v2.0/token");
+    let resp = client
+        .post(&token_url)
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", client_id.as_str()),
+            ("device_code", device_code),
+        ])
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("M365 device token poll failed: {e}")))?;
+
+    let status = resp.status();
+    let body_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid M365 device poll JSON: {e}")))?;
+
+    if !status.is_success() {
+        let err_code = body_json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown_error");
+        if err_code == "authorization_pending" || err_code == "slow_down" {
+            return Ok(Json(M365DevicePollResponse {
+                status: "pending".into(),
+                connector_id: connector.id,
+                account_email: None,
+                account_name: None,
+            }));
+        }
+
+        let err_desc = body_json
+            .get("error_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or(err_code);
+
+        let mut next_cfg = connector.config.clone();
+        if let Some(obj) = next_cfg.as_object_mut() {
+            obj.remove("device_code");
+        }
+        let _ = sqlx::query(
+            "UPDATE ingestion_connectors SET config = $2, last_status = 'error', last_error = $3, updated_at = now() WHERE id = $1",
+        )
+        .bind(connector.id)
+        .bind(&next_cfg)
+        .bind(err_desc)
+        .execute(&state.pool)
+        .await;
+
+        return Err(AppError::BadRequest(format!(
+            "Microsoft 365 device authorization failed: {err_desc}"
+        )));
+    }
+
+    let access_token = body_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Internal("M365 device poll missing access_token".into()))?;
+    let refresh_token = body_json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = body_json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
+
+    let (account_email, account_name) = fetch_m365_profile(&client, graph_base, access_token).await?;
+
+    let mut next_cfg = connector.config.clone();
+    if let Some(obj) = next_cfg.as_object_mut() {
+        obj.remove("device_code");
+        obj.insert("access_token".into(), json!(access_token));
+        if let Some(rt) = refresh_token {
+            obj.insert("refresh_token".into(), json!(rt));
+        }
+        obj.insert("token_expires_at".into(), json!(expires_at));
+        obj.insert("account_email".into(), json!(account_email));
+        obj.insert("account_name".into(), json!(account_name));
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE ingestion_connectors
+        SET config = $2,
+            last_status = 'connected',
+            last_error = NULL,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(connector.id)
+    .bind(&next_cfg)
+    .execute(&state.pool)
+    .await?;
+
+    record_and_broadcast(
+        &state.pool,
+        &state.ws,
+        "connector_connected",
+        "email_m365",
+        &format!("Connected Microsoft 365 mailbox '{}'", account_email),
+        json!({
+            "connector_id": connector.id,
+            "account_email": account_email,
+            "account_name": account_name,
+        }),
+    )
+    .await;
+
+    Ok(Json(M365DevicePollResponse {
+        status: "connected".into(),
+        connector_id: connector.id,
+        account_email: Some(account_email),
+        account_name: Some(account_name),
+    }))
+}
+
+async fn refresh_m365_access_token(
+    client: &reqwest::Client,
+    cfg: &mut Value,
+    default_client_id: &str,
+) -> AppResult<String> {
+    let auth_base = cfg
+        .get("auth_base_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_AUTH_BASE)
+        .trim_end_matches('/')
+        .to_string();
+    validate_http_url(&auth_base, "auth_base_url")?;
+
+    let tenant_id = cfg
+        .get("tenant_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_M365_TENANT)
+        .to_string();
+    let client_id = resolve_m365_client_id(None, Some(cfg), default_client_id);
+    let refresh_token = cfg
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("M365 connector missing 'refresh_token'".into()))?
+        .to_string();
+    let client_secret = cfg
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "***")
+        .map(String::from);
+
+    let token_url = format!("{auth_base}/{tenant_id}/oauth2/v2.0/token");
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", &client_id),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &refresh_token),
+        ("scope", M365_OAUTH_SCOPES),
+    ];
+    if let Some(ref sec) = client_secret {
+        form.push(("client_secret", sec));
+    }
+
+    let resp = client
+        .post(&token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("M365 token refresh request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "M365 token refresh failed ({status}): {body}"
+        )));
+    }
+
+    let token_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid M365 refresh JSON: {e}")))?;
+
+    let new_access = token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Internal("M365 refresh missing access_token".into()))?
+        .to_string();
+    let new_refresh = token_json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = token_json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
+
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert("access_token".into(), json!(new_access));
+        if let Some(rt) = new_refresh {
+            obj.insert("refresh_token".into(), json!(rt));
+        }
+        obj.insert("token_expires_at".into(), json!(expires_at));
+    }
+
+    Ok(new_access)
+}
+
+fn m365_token_needs_refresh(cfg: &Value) -> bool {
+    let has_access = cfg
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .is_some();
+    if !has_access {
+        return true;
+    }
+    if let Some(exp_str) = cfg.get("token_expires_at").and_then(|v| v.as_str()) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(exp_str) {
+            return dt.with_timezone(&Utc) <= Utc::now() + chrono::Duration::seconds(120);
+        }
+    }
+    false
+}
+
+fn parse_m365_recipient(item: &Value) -> Option<EmailParticipant> {
+    let ea = item.get("emailAddress").unwrap_or(item);
+    let address = ea
+        .get("address")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_ascii_lowercase();
+    let name = ea
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some(EmailParticipant { name, address })
+}
+
+pub fn m365_graph_message_to_store_input(
+    msg: &Value,
+    topic: &str,
+    folder: &str,
+    connector_id: Option<Uuid>,
+    existing_thread_id: Option<Uuid>,
+) -> AppResult<(StoreTurnInput, Option<String>)> {
+    let graph_id = msg
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let internet_msg_id = clean_message_id(msg.get("internetMessageId").and_then(|v| v.as_str()));
+    let external_id = internet_msg_id
+        .clone()
+        .or_else(|| (!graph_id.is_empty()).then(|| graph_id.to_string()))
+        .ok_or_else(|| AppError::BadRequest("Graph message missing id and internetMessageId".into()))?;
+
+    let raw_subject = msg
+        .get("subject")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(No Subject)");
+    let normalized_subject = normalize_email_subject(raw_subject);
+
+    let conversation_id = msg
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let web_link = msg
+        .get("webLink")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let from_vec: Vec<EmailParticipant> = msg
+        .get("from")
+        .and_then(parse_m365_recipient)
+        .into_iter()
+        .collect();
+    let to_vec: Vec<EmailParticipant> = msg
+        .get("toRecipients")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(parse_m365_recipient).collect())
+        .unwrap_or_default();
+
+    let (date_iso, date_bucket) =
+        parse_email_date(msg.get("receivedDateTime").and_then(|v| v.as_str()));
+
+    let body_preview = msg
+        .get("bodyPreview")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let body_text = if let Some(body_obj) = msg.get("body").and_then(|v| v.as_object()) {
+        let ct = body_obj
+            .get("contentType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("text")
+            .trim()
+            .to_ascii_lowercase();
+        let raw_content = body_obj
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let extracted = if ct == "html" {
+            strip_m365_html(raw_content)
+        } else {
+            raw_content.trim().to_string()
+        };
+        if extracted.is_empty() {
+            body_preview.to_string()
+        } else {
+            extracted
+        }
+    } else {
+        body_preview.to_string()
+    };
+
+    let parsed = ParsedEmail {
+        message_id: external_id.clone(),
+        in_reply_to: None,
+        subject: raw_subject.to_string(),
+        from: from_vec,
+        to: to_vec,
+        cc: Vec::new(),
+        date_iso: date_iso.clone(),
+        date_bucket,
+        body_text,
+    };
+
+    let mut input = parsed_email_to_store_input(&parsed, topic, connector_id, None, None);
+    input.source_agent = "m365-email".to_string();
+    input.thread_id = existing_thread_id;
+    input.thread_title = Some(normalized_subject);
+    input.tags = vec!["email".to_string(), "m365".to_string()];
+    if let Some(meta_obj) = input.metadata.as_mut().and_then(|v| v.as_object_mut()) {
+        meta_obj.insert("provider".into(), json!("email_m365"));
+        meta_obj.insert("folder".into(), json!(folder));
+        if !graph_id.is_empty() {
+            meta_obj.insert("graph_message_id".into(), json!(graph_id));
+        }
+        if let Some(ref cid) = conversation_id {
+            meta_obj.insert("conversation_id".into(), json!(cid));
+        }
+        if let Some(ref wl) = web_link {
+            meta_obj.insert("web_link".into(), json!(wl));
+        }
+    }
+
+    Ok((input, conversation_id))
+}
+
+async fn sync_m365_connector(
+    state: &AppState,
+    connector: &IngestionConnector,
+) -> AppResult<(IngestResponse, Option<Value>)> {
+    let mut cfg = connector.config.clone();
+    let mut cfg_dirty = false;
+
+    let graph_base = cfg
+        .get("graph_base_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_M365_GRAPH_BASE)
+        .trim_end_matches('/')
+        .to_string();
+    validate_http_url(&graph_base, "graph_base_url")?;
+
+    let folder = cfg
+        .get("folder")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Inbox")
+        .to_string();
+    let max_messages = cfg
+        .get("max_messages")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200);
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let has_refresh = cfg
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .is_some();
+
+    let mut refreshed_this_run = false;
+    let mut access_token = if m365_token_needs_refresh(&cfg) && has_refresh {
+        let tok =
+            refresh_m365_access_token(&client, &mut cfg, &state.config.m365_client_id).await?;
+        cfg_dirty = true;
+        refreshed_this_run = true;
+        tok
+    } else {
+        cfg.get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .ok_or_else(|| {
+                AppError::BadRequest(
+                    "Microsoft 365 connector is not authorized yet (missing access_token / refresh_token)".into(),
+                )
+            })?
+    };
+
+    let encoded_folder: String =
+        url::form_urlencoded::byte_serialize(folder.as_bytes()).collect();
+    let messages_url = format!(
+        "{graph_base}/v1.0/me/mailFolders/{encoded_folder}/messages?$top={max_messages}&$orderby=receivedDateTime%20desc&$select=id,internetMessageId,conversationId,subject,bodyPreview,body,from,toRecipients,receivedDateTime,webLink"
+    );
+
+    let mut resp = client
+        .get(&messages_url)
+        .bearer_auth(&access_token)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("Microsoft Graph mail fetch failed: {e}")))?;
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && has_refresh && !refreshed_this_run {
+        access_token =
+            refresh_m365_access_token(&client, &mut cfg, &state.config.m365_client_id).await?;
+        cfg_dirty = true;
+        resp = client
+            .get(&messages_url)
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .map_err(|e| {
+                AppError::Internal(format!("Microsoft Graph mail retry fetch failed: {e}"))
+            })?;
+    }
+
+    if cfg_dirty {
+        let _ = sqlx::query(
+            "UPDATE ingestion_connectors SET config = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(connector.id)
+        .bind(&cfg)
+        .execute(&state.pool)
+        .await;
+    }
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Internal(format!(
+            "Microsoft Graph mailFolders/{folder}/messages returned {status}: {body}"
+        )));
+    }
+
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid Microsoft Graph messages JSON: {e}")))?;
+
+    let mut raw_messages = payload
+        .get("value")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    // Process oldest-first within the fetched batch so conversation threads read chronologically
+    raw_messages.reverse();
+
+    let mut items_processed = 0usize;
+    let mut memories_created = 0usize;
+    let mut memories_skipped = 0usize;
+    let mut nodes_created = 0usize;
+    let mut edges_created = 0usize;
+    let mut memory_ids = Vec::new();
+    let mut conv_thread_cache: std::collections::HashMap<String, Uuid> =
+        std::collections::HashMap::new();
+
+    for msg in &raw_messages {
+        let conv_id_opt = msg
+            .get("conversationId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let existing_tid = if let Some(ref cid) = conv_id_opt {
+            if let Some(&cached) = conv_thread_cache.get(cid) {
+                Some(cached)
+            } else {
+                let db_tid: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM threads WHERE metadata->>'m365_conversation_id' = $1 ORDER BY updated_at DESC LIMIT 1",
+                )
+                .bind(cid)
+                .fetch_optional(&state.pool)
+                .await?;
+                if let Some(tid) = db_tid {
+                    conv_thread_cache.insert(cid.clone(), tid);
+                }
+                db_tid
+            }
+        } else {
+            None
+        };
+
+        let (input, conv_id) = m365_graph_message_to_store_input(
+            msg,
+            &connector.topic_slug,
+            &folder,
+            Some(connector.id),
+            existing_tid,
+        )?;
+        items_processed += 1;
+        let res = store_turn(state, input).await?;
+
+        if let Some(cid) = conv_id {
+            conv_thread_cache.insert(cid.clone(), res.thread_id);
+            if existing_tid.is_none() {
+                let _ = sqlx::query(
+                    "UPDATE threads SET metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('m365_conversation_id', $2::text) WHERE id = $1",
+                )
+                .bind(res.thread_id)
+                .bind(&cid)
+                .execute(&state.pool)
+                .await;
+            }
+        }
+
+        if res.skipped {
+            memories_skipped += 1;
+        } else {
+            memories_created += res.memory_ids.len();
+            nodes_created += res.graph_nodes_upserted;
+            edges_created += res.graph_edges_upserted;
+            memory_ids.extend(res.memory_ids);
+        }
+    }
+
+    Ok((
+        IngestResponse {
+            items_processed,
+            memories_created,
+            memories_skipped,
+            nodes_created,
+            edges_created,
+            memory_ids,
+        },
+        cfg_dirty.then_some(cfg),
+    ))
 }
 
 // =============================================================================
@@ -2380,6 +5327,144 @@ fn extract_string_list(val: Option<&Value>) -> Vec<String> {
     }
 }
 
+pub const DEFAULT_PLAUD_MCP_URL: &str = "https://mcp.plaud.ai/mcp";
+
+fn is_generic_speaker_label(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "unknown" || lower == "speaker" || lower == "narrator" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("speaker") {
+        let suffix = rest.trim().trim_start_matches(['_', '-', '#']).trim();
+        if suffix.is_empty()
+            || suffix.chars().all(|c| c.is_ascii_digit())
+            || (suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_alphabetic()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn extract_markdown_section_bullets(md: &str, headings: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    let mut section_level = 0usize;
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+            let title = trimmed[hashes..]
+                .trim()
+                .trim_end_matches(':')
+                .to_ascii_lowercase();
+            if headings.iter().any(|h| title == *h || title.contains(h)) {
+                in_section = true;
+                section_level = hashes;
+                continue;
+            } else if in_section && hashes <= section_level {
+                in_section = false;
+            }
+        }
+
+        if in_section {
+            let bullet = trimmed
+                .strip_prefix("- [ ] ")
+                .or_else(|| trimmed.strip_prefix("* [ ] "))
+                .or_else(|| trimmed.strip_prefix("- [x] "))
+                .or_else(|| trimmed.strip_prefix("* [x] "))
+                .or_else(|| trimmed.strip_prefix("- "))
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("• "));
+            if let Some(item) = bullet.map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|existing| existing == item) {
+                    out.push(item.to_string());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub fn extract_markdown_action_items(md: &str) -> Vec<String> {
+    let mut items = extract_markdown_section_bullets(
+        md,
+        &[
+            "action items",
+            "action item",
+            "next steps",
+            "to-do",
+            "todo",
+            "tasks",
+            "follow-ups",
+            "follow ups",
+        ],
+    );
+
+    // Also capture explicit unchecked Markdown task checkboxes anywhere in the note
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(task) = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("* [ ] "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !items.iter().any(|existing| existing == task) {
+                items.push(task.to_string());
+            }
+        }
+    }
+    items
+}
+
+fn format_epoch_ms_rfc3339(ms: i64) -> Option<String> {
+    if ms <= 0 {
+        return None;
+    }
+    DateTime::<Utc>::from_timestamp_millis(ms).map(|dt| dt.to_rfc3339())
+}
+
+pub fn format_plaud_utterance_array(arr: &[Value]) -> (String, Vec<String>) {
+    let mut lines = Vec::with_capacity(arr.len());
+    let mut named_speakers = Vec::new();
+    for seg in arr {
+        if let Some(s) = seg.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(s.to_string());
+            continue;
+        }
+        let spk = seg
+            .get("speaker")
+            .or_else(|| seg.get("speaker_name"))
+            .or_else(|| seg.get("original_speaker"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let txt = seg
+            .get("text")
+            .or_else(|| seg.get("content"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(text_body) = txt else {
+            continue;
+        };
+        if let Some(speaker_label) = spk {
+            if !is_generic_speaker_label(speaker_label)
+                && !named_speakers.iter().any(|existing| existing == speaker_label)
+            {
+                named_speakers.push(speaker_label.to_string());
+            }
+            lines.push(format!("{speaker_label}: {text_body}"));
+        } else {
+            lines.push(text_body.to_string());
+        }
+    }
+    (lines.join("\n"), named_speakers)
+}
+
 pub fn normalize_plaud_recording(val: &Value) -> AppResult<NormalizedPlaudRecording> {
     let obj = val
         .as_object()
@@ -2388,35 +5473,38 @@ pub fn normalize_plaud_recording(val: &Value) -> AppResult<NormalizedPlaudRecord
     let title = obj
         .get("title")
         .or_else(|| obj.get("name"))
+        .or_else(|| obj.get("filename"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Plaud Recording")
         .to_string();
 
+    let mut inferred_speakers = Vec::new();
     let transcript = obj
         .get("transcript")
         .or_else(|| obj.get("content"))
         .or_else(|| obj.get("text"))
         .and_then(|v| {
-            v.as_str().map(String::from).or_else(|| {
-                v.as_array().map(|arr| {
-                    arr.iter()
-                        .filter_map(|seg| {
-                            let spk = seg.get("speaker").and_then(|s| s.as_str());
-                            let txt = seg
-                                .get("text")
-                                .or_else(|| seg.get("content"))
-                                .and_then(|s| s.as_str())?;
-                            Some(match spk {
-                                Some(s) if !s.trim().is_empty() => format!("{}: {}", s.trim(), txt.trim()),
-                                _ => txt.trim().to_string(),
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-            })
+            if let Some(s) = v.as_str() {
+                let trimmed = s.trim();
+                if trimmed.starts_with('[') {
+                    if let Ok(parsed_arr) = serde_json::from_str::<Vec<Value>>(trimmed) {
+                        let (formatted, spks) = format_plaud_utterance_array(&parsed_arr);
+                        if !formatted.is_empty() {
+                            inferred_speakers = spks;
+                            return Some(formatted);
+                        }
+                    }
+                }
+                Some(s.to_string())
+            } else if let Some(arr) = v.as_array() {
+                let (formatted, spks) = format_plaud_utterance_array(arr);
+                inferred_speakers = spks;
+                Some(formatted)
+            } else {
+                None
+            }
         })
         .unwrap_or_default()
         .trim()
@@ -2429,9 +5517,23 @@ pub fn normalize_plaud_recording(val: &Value) -> AppResult<NormalizedPlaudRecord
         .unwrap_or("")
         .to_string();
 
-    let highlights = extract_string_list(obj.get("highlights"));
-    let action_items = extract_string_list(obj.get("action_items"));
-    let speakers = extract_string_list(obj.get("speakers"));
+    let mut highlights = extract_string_list(obj.get("highlights"));
+    if highlights.is_empty() && !summary.is_empty() {
+        highlights = extract_markdown_section_bullets(
+            &summary,
+            &["highlights", "key points", "key takeaways"],
+        );
+    }
+
+    let mut action_items = extract_string_list(obj.get("action_items"));
+    if action_items.is_empty() && !summary.is_empty() {
+        action_items = extract_markdown_action_items(&summary);
+    }
+
+    let mut speakers = extract_string_list(obj.get("speakers"));
+    if speakers.is_empty() {
+        speakers = inferred_speakers;
+    }
 
     if transcript.is_empty() && summary.is_empty() && highlights.is_empty() {
         return Err(AppError::BadRequest(
@@ -2439,14 +5541,30 @@ pub fn normalize_plaud_recording(val: &Value) -> AppResult<NormalizedPlaudRecord
         ));
     }
 
-    let duration_seconds = obj.get("duration_seconds").and_then(|v| v.as_u64());
+    let duration_seconds = obj
+        .get("duration_seconds")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            obj.get("duration_ms")
+                .or_else(|| obj.get("duration"))
+                .and_then(|v| v.as_u64())
+                .map(|ms| ms / 1000)
+        });
+
     let recorded_at = obj
         .get("recorded_at")
+        .or_else(|| obj.get("start_at"))
         .or_else(|| obj.get("created_at"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from);
+        .map(String::from)
+        .or_else(|| {
+            obj.get("start_at_ms")
+                .or_else(|| obj.get("created_at_ms"))
+                .and_then(|v| v.as_i64())
+                .and_then(format_epoch_ms_rfc3339)
+        });
 
     let date_bucket = recorded_at.as_deref().and_then(|s| {
         DateTime::parse_from_rfc3339(s)
@@ -2461,6 +5579,7 @@ pub fn normalize_plaud_recording(val: &Value) -> AppResult<NormalizedPlaudRecord
 
     let audio_url = obj
         .get("audio_url")
+        .or_else(|| obj.get("presigned_url"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2468,6 +5587,7 @@ pub fn normalize_plaud_recording(val: &Value) -> AppResult<NormalizedPlaudRecord
 
     let external_id = obj
         .get("recording_id")
+        .or_else(|| obj.get("file_id"))
         .or_else(|| obj.get("external_id"))
         .or_else(|| obj.get("id"))
         .and_then(|v| v.as_str())
@@ -2485,7 +5605,10 @@ pub fn normalize_plaud_recording(val: &Value) -> AppResult<NormalizedPlaudRecord
         });
 
     let raw_metadata = json!({
-        "recording_id": obj.get("recording_id").or_else(|| obj.get("id")),
+        "recording_id": obj
+            .get("recording_id")
+            .or_else(|| obj.get("file_id"))
+            .or_else(|| obj.get("id")),
         "duration_seconds": duration_seconds,
         "recorded_at": recorded_at,
         "audio_url": audio_url,
@@ -2708,98 +5831,2538 @@ async fn ingest_plaud_inner(state: &AppState, req: IngestPlaudRequest) -> AppRes
     })
 }
 
-async fn sync_plaud_connector(
+// =============================================================================
+// Plaud MCP OAuth 2.1 (RFC 9728 / RFC 8414 / RFC 7591 DCR + PKCE) & MCP Protocol Sync
+// =============================================================================
+
+pub fn strip_plaud_untrusted_wrapper(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(first_idx) = trimmed.find("<untrusted-user-data-") {
+        let after_prefix = &trimmed[first_idx + "<untrusted-user-data-".len()..];
+        let suffix_len = after_prefix
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(0);
+        if suffix_len > 0 {
+            let tag_name = format!("untrusted-user-data-{}", &after_prefix[..suffix_len]);
+            let close_tag = format!("</{tag_name}>");
+            if let Some(close_idx) = trimmed.rfind(&close_tag) {
+                let open_prefix = format!("<{tag_name}");
+                if let Some(last_open_idx) = trimmed[..close_idx].rfind(&open_prefix) {
+                    if let Some(gt_rel) = trimmed[last_open_idx..close_idx].find('>') {
+                        let body_start = last_open_idx + gt_rel + 1;
+                        return trimmed[body_start..close_idx].trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaudMcpToolError {
+    pub code: String,
+    pub message: String,
+    pub alternative_tool: Option<String>,
+}
+
+impl std::fmt::Display for PlaudMcpToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.code.is_empty() {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "{}: {}", self.code, self.message)
+        }
+    }
+}
+
+pub fn unwrap_plaud_mcp_tool_result(tool_res: &Value) -> Result<Value, PlaudMcpToolError> {
+    let is_error = tool_res
+        .get("isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if let Some(sc) = tool_res.get("structuredContent").filter(|v| !v.is_null()) {
+        if let Some(err_obj) = sc.get("error").and_then(|e| e.as_object()) {
+            let code = err_obj
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("TOOL_ERROR")
+                .to_string();
+            let message = err_obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Plaud MCP tool returned an error")
+                .to_string();
+            let alternative_tool = err_obj
+                .get("alternative_tool")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            return Err(PlaudMcpToolError {
+                code,
+                message,
+                alternative_tool,
+            });
+        }
+        if !is_error {
+            return Ok(sc.clone());
+        }
+    }
+
+    let raw_text = tool_res
+        .get("content")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    let cleaned = strip_plaud_untrusted_wrapper(&raw_text);
+    if is_error {
+        if let Ok(parsed_err) = serde_json::from_str::<Value>(&cleaned) {
+            if let Some(err_obj) = parsed_err.get("error").and_then(|e| e.as_object()) {
+                return Err(PlaudMcpToolError {
+                    code: err_obj
+                        .get("code")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("TOOL_ERROR")
+                        .to_string(),
+                    message: err_obj
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&cleaned)
+                        .to_string(),
+                    alternative_tool: err_obj
+                        .get("alternative_tool")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                });
+            }
+        }
+        return Err(PlaudMcpToolError {
+            code: "TOOL_ERROR".to_string(),
+            message: if cleaned.is_empty() {
+                "Plaud MCP tool call failed".to_string()
+            } else {
+                cleaned
+            },
+            alternative_tool: None,
+        });
+    }
+
+    if cleaned.is_empty() {
+        return Ok(Value::Null);
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(&cleaned) {
+        return Ok(parsed);
+    }
+    Ok(Value::String(cleaned))
+}
+
+#[derive(Debug)]
+enum PlaudMcpCallError {
+    Unauthorized(String),
+    Tool(PlaudMcpToolError),
+    Transport(AppError),
+}
+
+impl PlaudMcpCallError {
+    fn into_app_error(self) -> AppError {
+        match self {
+            PlaudMcpCallError::Unauthorized(msg) => AppError::BadGateway(format!(
+                "Plaud MCP authorization expired or was rejected ({msg}). Click Re-authenticate on your Plaud connector to sign in again."
+            )),
+            PlaudMcpCallError::Tool(te) => AppError::BadGateway(format!("Plaud MCP tool error: {te}")),
+            PlaudMcpCallError::Transport(ae) => ae,
+        }
+    }
+}
+
+async fn post_plaud_mcp_rpc(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    session_id: &mut Option<String>,
+    payload: Value,
+) -> Result<Option<Value>, PlaudMcpCallError> {
+    let mut req = client
+        .post(mcp_url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .json(&payload);
+
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    if let Some(ref sid) = session_id {
+        req = req.header("mcp-session-id", sid.as_str());
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        PlaudMcpCallError::Transport(AppError::BadGateway(format!(
+            "Plaud MCP request to {mcp_url} failed: {e}"
+        )))
+    })?;
+
+    if let Some(hdr) = resp.headers().get("mcp-session-id") {
+        if let Ok(s) = hdr.to_str() {
+            if !s.trim().is_empty() {
+                *session_id = Some(s.trim().to_string());
+            }
+        }
+    }
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = resp.text().await.unwrap_or_default();
+
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(PlaudMcpCallError::Unauthorized(if body.trim().is_empty() {
+            "HTTP 401 Unauthorized".to_string()
+        } else {
+            body
+        }));
+    }
+    if !status.is_success() {
+        return Err(PlaudMcpCallError::Transport(AppError::BadGateway(format!(
+            "Plaud MCP server {mcp_url} returned HTTP {status}: {body}"
+        ))));
+    }
+    if status == reqwest::StatusCode::ACCEPTED || body.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let rpc_val = parse_mcp_jsonrpc_body(&content_type, &body).map_err(PlaudMcpCallError::Transport)?;
+    if let Some(err_obj) = rpc_val.get("error").filter(|e| !e.is_null()) {
+        let msg = err_obj
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Unknown MCP JSON-RPC error");
+        return Err(PlaudMcpCallError::Transport(AppError::BadGateway(format!(
+            "Plaud MCP JSON-RPC error: {msg}"
+        ))));
+    }
+
+    Ok(rpc_val.get("result").cloned().or(Some(rpc_val)))
+}
+
+async fn call_plaud_mcp_tool(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    session_id: &mut Option<String>,
+    rpc_id: &mut i64,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, PlaudMcpCallError> {
+    let cur_id = *rpc_id;
+    *rpc_id += 1;
+    let res_opt = post_plaud_mcp_rpc(
+        client,
+        mcp_url,
+        bearer_token,
+        session_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": cur_id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        }),
+    )
+    .await?;
+
+    let Some(tool_res) = res_opt else {
+        return Ok(Value::Null);
+    };
+    unwrap_plaud_mcp_tool_result(&tool_res).map_err(PlaudMcpCallError::Tool)
+}
+
+fn render_plaud_oauth_callback_html(
+    ok: bool,
+    connector_id: Option<Uuid>,
+    account_email: Option<&str>,
+    account_name: Option<&str>,
+    error_message: Option<&str>,
+) -> Html<String> {
+    let payload = if ok {
+        json!({
+            "type": "brain_plaud_oauth_complete",
+            "ok": true,
+            "connector_id": connector_id,
+            "account_email": account_email,
+            "account_name": account_name,
+        })
+    } else {
+        json!({
+            "type": "brain_plaud_oauth_complete",
+            "ok": false,
+            "connector_id": connector_id,
+            "error": error_message.unwrap_or("Authorization failed"),
+        })
+    };
+    let safe_json = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"type\":\"brain_plaud_oauth_complete\",\"ok\":false}".into())
+        .replace('<', "\\u003c");
+
+    let (badge_color, heading, detail) = if ok {
+        let acct = account_email.unwrap_or("Plaud Account");
+        (
+            "#10b981",
+            "Connected — you can close this window",
+            format!(
+                "Plaud account <strong>{}</strong> is now linked to Brain over MCP.",
+                html_escape_m365(acct)
+            ),
+        )
+    } else {
+        (
+            "#ef4444",
+            "Plaud MCP authorization did not complete",
+            html_escape_m365(error_message.unwrap_or("Authorization failed or was cancelled.")),
+        )
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Brain — Plaud MCP</title>
+</head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f8fafc;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,sans-serif;">
+  <div style="width:100%;max-width:440px;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:28px;box-shadow:0 10px 30px rgba(15,23,42,0.08);text-align:center;">
+    <div style="display:inline-block;width:12px;height:12px;border-radius:9999px;background:{badge_color};margin-bottom:10px;"></div>
+    <div style="font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:#a21caf;font-weight:600;">Brain Plaud MCP Connector</div>
+    <h1 style="margin:8px 0 10px;font-size:19px;font-weight:600;color:#0f172a;">{heading}</h1>
+    <p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#475569;">{detail}</p>
+    <button onclick="window.close()" style="padding:9px 18px;background:#9333ea;color:#ffffff;font-weight:600;border:none;border-radius:8px;cursor:pointer;font-size:14px;">
+      Close Window
+    </button>
+  </div>
+  <script>
+    (function() {{
+      var msg = {safe_json};
+      try {{
+        if (window.opener && typeof window.opener.postMessage === "function") {{
+          window.opener.postMessage(msg, "*");
+        }}
+      }} catch (_) {{}}
+    }})();
+  </script>
+</body>
+</html>"#
+    );
+
+    Html(html)
+}
+
+async fn discover_mcp_oauth_endpoints(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    auth_override: Option<&str>,
+    token_override: Option<&str>,
+    reg_override: Option<&str>,
+) -> AppResult<(String, String, Option<String>)> {
+    let parsed_mcp = validate_http_url(mcp_url, "mcp_url")?;
+    let origin = parsed_mcp.origin().ascii_serialization();
+    if origin == "null" {
+        return Err(AppError::BadRequest(format!(
+            "Invalid mcp_url '{mcp_url}': missing HTTP origin"
+        )));
+    }
+
+    let explicit_auth = auth_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let explicit_token = token_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let explicit_reg = reg_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if let (Some(a), Some(t)) = (explicit_auth.as_ref(), explicit_token.as_ref()) {
+        validate_http_url(a, "auth_base_url")?;
+        validate_http_url(t, "token_url")?;
+        if let Some(ref r) = explicit_reg {
+            validate_http_url(r, "registration_url")?;
+        }
+        return Ok((a.clone(), t.clone(), explicit_reg));
+    }
+
+    // RFC 9728 Protected Resource Metadata -> Authorization Server origin
+    let mut auth_server_base = origin.clone();
+    let prm_url = format!("{}/.well-known/oauth-protected-resource", origin.trim_end_matches('/'));
+    if let Ok(resp) = client.get(&prm_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(prm_json) = resp.json::<Value>().await {
+                if let Some(as_url) = prm_json
+                    .get("authorization_servers")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if validate_http_url(as_url, "authorization_server").is_ok() {
+                        auth_server_base = as_url.trim_end_matches('/').to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // RFC 8414 Authorization Server Metadata
+    let mut discovered_auth: Option<String> = None;
+    let mut discovered_token: Option<String> = None;
+    let mut discovered_reg: Option<String> = None;
+    let asm_url = format!(
+        "{}/.well-known/oauth-authorization-server",
+        auth_server_base.trim_end_matches('/')
+    );
+    if let Ok(resp) = client.get(&asm_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(asm_json) = resp.json::<Value>().await {
+                discovered_auth = asm_json
+                    .get("authorization_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                discovered_token = asm_json
+                    .get("token_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                discovered_reg = asm_json
+                    .get("registration_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+            }
+        }
+    }
+
+    let base_trimmed = auth_server_base.trim_end_matches('/');
+    let final_auth = explicit_auth
+        .or(discovered_auth)
+        .unwrap_or_else(|| format!("{base_trimmed}/authorize"));
+    let final_token = explicit_token
+        .or(discovered_token)
+        .unwrap_or_else(|| format!("{base_trimmed}/token"));
+    let final_reg = explicit_reg
+        .or(discovered_reg)
+        .or_else(|| Some(format!("{base_trimmed}/register")));
+
+    validate_http_url(&final_auth, "auth_base_url")?;
+    validate_http_url(&final_token, "token_url")?;
+    if let Some(ref r) = final_reg {
+        validate_http_url(r, "registration_url")?;
+    }
+
+    Ok((final_auth, final_token, final_reg))
+}
+
+async fn register_plaud_mcp_oauth_client(
+    client: &reqwest::Client,
+    registration_url: &str,
+    redirect_uri: &str,
+) -> AppResult<(String, Option<String>)> {
+    validate_http_url(registration_url, "registration_url")?;
+    let resp = client
+        .post(registration_url)
+        .json(&json!({
+            "client_name": "Brain Neural Workbench",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::BadGateway(format!(
+                "Plaud MCP Dynamic Client Registration failed ({registration_url}): {e}"
+            ))
+        })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "Plaud MCP Dynamic Client Registration returned {status}: {body}"
+        )));
+    }
+
+    let reg_json: Value = resp.json().await.map_err(|e| {
+        AppError::BadGateway(format!(
+            "Invalid JSON from Plaud MCP Dynamic Client Registration: {e}"
+        ))
+    })?;
+
+    let client_id = reg_json
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadGateway(
+                "Plaud MCP Dynamic Client Registration response missing client_id".into(),
+            )
+        })?
+        .to_string();
+
+    let client_secret = reg_json
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    Ok((client_id, client_secret))
+}
+
+async fn upsert_plaud_connector_record(
+    state: &AppState,
+    connector_id: Option<Uuid>,
+    name: Option<&str>,
+    topic_slug: Option<&str>,
+    patch_cfg: Value,
+    status: &str,
+) -> AppResult<IngestionConnector> {
+    if let Some(cid) = connector_id {
+        let existing = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            SELECT id, name, connector_type, topic_slug, config, enabled,
+                   last_sync_at, last_status, last_error, items_ingested,
+                   created_at, updated_at
+            FROM ingestion_connectors
+            WHERE id = $1
+            "#,
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Connector not found".into()))?;
+
+        if existing.connector_type != "plaud" {
+            return Err(AppError::BadRequest(format!(
+                "Connector {} has type '{}', expected 'plaud'",
+                cid, existing.connector_type
+            )));
+        }
+
+        let next_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.name)
+            .to_string();
+        let next_topic = topic_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.topic_slug)
+            .to_string();
+
+        let mut base_cfg = existing.config.clone();
+        if let Some(obj) = base_cfg.as_object_mut() {
+            // Migrate legacy REST placeholder URL away when connecting over MCP
+            obj.remove("api_url");
+        }
+        let merged_cfg = merge_config_preserving_secrets(&base_cfg, &patch_cfg);
+        validate_connector_config("plaud", &merged_cfg)?;
+
+        let updated = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            UPDATE ingestion_connectors
+            SET name = $2,
+                topic_slug = $3,
+                config = $4,
+                last_status = $5,
+                last_error = NULL,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, name, connector_type, topic_slug, config, enabled,
+                      last_sync_at, last_status, last_error, items_ingested,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(cid)
+        .bind(&next_name)
+        .bind(&next_topic)
+        .bind(&merged_cfg)
+        .bind(status)
+        .fetch_one(&state.pool)
+        .await?;
+
+        Ok(updated)
+    } else {
+        let final_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Plaud Voice Notes")
+            .to_string();
+        let final_topic = topic_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("plaud-notes")
+            .to_string();
+        validate_connector_config("plaud", &patch_cfg)?;
+
+        let created = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            INSERT INTO ingestion_connectors (name, connector_type, topic_slug, config, enabled, last_status)
+            VALUES ($1, 'plaud', $2, $3, true, $4)
+            RETURNING id, name, connector_type, topic_slug, config, enabled,
+                      last_sync_at, last_status, last_error, items_ingested,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(&final_name)
+        .bind(&final_topic)
+        .bind(&patch_cfg)
+        .bind(status)
+        .fetch_one(&state.pool)
+        .await?;
+
+        Ok(created)
+    }
+}
+
+pub async fn plaud_oauth_start_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PlaudOAuthStartRequest>,
+) -> AppResult<Json<PlaudOAuthStartResponse>> {
+    require_admin(&state, &headers).await?;
+
+    let existing_connector = if let Some(cid) = req.connector_id {
+        let row = sqlx::query_as::<_, IngestionConnector>(
+            r#"
+            SELECT id, name, connector_type, topic_slug, config, enabled,
+                   last_sync_at, last_status, last_error, items_ingested,
+                   created_at, updated_at
+            FROM ingestion_connectors
+            WHERE id = $1
+            "#,
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Connector not found".into()))?;
+        if row.connector_type != "plaud" {
+            return Err(AppError::BadRequest(format!(
+                "Connector {} has type '{}', expected 'plaud'",
+                cid, row.connector_type
+            )));
+        }
+        Some(row)
+    } else {
+        None
+    };
+    let existing_cfg = existing_connector.as_ref().map(|c| &c.config);
+
+    let mcp_url = req
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            existing_cfg
+                .and_then(|c| c.get("mcp_url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_PLAUD_MCP_URL)
+        .to_string();
+    validate_http_url(&mcp_url, "mcp_url")?;
+
+    let redirect_uri = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!(
+                "{}/api/connectors/plaud/oauth/callback",
+                state.config.public_url.trim_end_matches('/')
+            )
+        });
+    validate_http_url(&redirect_uri, "redirect_uri")?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let auth_override = req.auth_base_url.as_deref().or_else(|| {
+        existing_cfg
+            .and_then(|c| c.get("auth_base_url"))
+            .and_then(|v| v.as_str())
+    });
+    let token_override = req.token_url.as_deref().or_else(|| {
+        existing_cfg
+            .and_then(|c| c.get("token_url"))
+            .and_then(|v| v.as_str())
+    });
+    let reg_override = req.registration_url.as_deref().or_else(|| {
+        existing_cfg
+            .and_then(|c| c.get("registration_url"))
+            .and_then(|v| v.as_str())
+    });
+
+    let (auth_base_url, token_url, registration_url) = discover_mcp_oauth_endpoints(
+        &client,
+        &mcp_url,
+        auth_override,
+        token_override,
+        reg_override,
+    )
+    .await?;
+
+    let explicit_secret = req
+        .client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "***")
+        .map(String::from);
+
+    // Use explicit client_id if supplied; otherwise perform RFC 7591 Dynamic Client Registration
+    // bound to the exact redirect_uri host (as required by Plaud MCP v2 signed DCR client IDs).
+    let (client_id, client_secret) = if let Some(cid_str) = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (cid_str.to_string(), explicit_secret)
+    } else if let Some(ref reg_url) = registration_url {
+        let (dcr_id, dcr_sec) =
+            register_plaud_mcp_oauth_client(&client, reg_url, &redirect_uri).await?;
+        (dcr_id, explicit_secret.or(dcr_sec))
+    } else {
+        return Err(AppError::BadRequest(
+            "Plaud MCP server did not advertise a registration_endpoint and no client_id was provided".into(),
+        ));
+    };
+
+    let code_verifier = generate_pkce_verifier();
+    let code_challenge = crate::oauth::pkce_s256(&code_verifier);
+    let oauth_state = crate::auth::random_token("plaud_st_", 16);
+
+    let mut authorize_url = validate_http_url(&auth_base_url, "auth_base_url")?;
+    authorize_url
+        .query_pairs_mut()
+        .append_pair("client_id", &client_id)
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("state", &oauth_state)
+        .append_pair("code_challenge", &code_challenge)
+        .append_pair("code_challenge_method", "S256");
+
+    let max_items = req
+        .max_items
+        .or_else(|| existing_cfg.and_then(|c| c.get("max_items")).and_then(|v| v.as_u64()))
+        .unwrap_or(50)
+        .clamp(1, 200);
+
+    let mut cfg = json!({
+        "mcp_url": mcp_url,
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "auth_base_url": auth_base_url,
+        "token_url": token_url,
+        "max_items": max_items,
+        "code_verifier": code_verifier,
+        "oauth_state": oauth_state,
+    });
+    if let Some(reg_url) = registration_url {
+        cfg["registration_url"] = json!(reg_url);
+    }
+    if let Some(sec) = client_secret {
+        cfg["client_secret"] = json!(sec);
+    }
+
+    let connector = upsert_plaud_connector_record(
+        &state,
+        req.connector_id,
+        req.name.as_deref(),
+        req.topic_slug.as_deref(),
+        cfg,
+        "pending_oauth",
+    )
+    .await?;
+
+    Ok(Json(PlaudOAuthStartResponse {
+        connector_id: connector.id,
+        auth_url: authorize_url.to_string(),
+        state: oauth_state,
+        redirect_uri,
+        mcp_url,
+    }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct PlaudOAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+pub async fn plaud_oauth_callback_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PlaudOAuthCallbackQuery>,
+) -> (StatusCode, Html<String>) {
+    let Some(provided_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_plaud_oauth_callback_html(
+                false,
+                None,
+                None,
+                None,
+                Some("Missing OAuth state parameter."),
+            ),
+        );
+    };
+
+    let candidates = match sqlx::query_as::<_, IngestionConnector>(
+        r#"
+        SELECT id, name, connector_type, topic_slug, config, enabled,
+               last_sync_at, last_status, last_error, items_ingested,
+               created_at, updated_at
+        FROM ingestion_connectors
+        WHERE connector_type = 'plaud'
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                render_plaud_oauth_callback_html(
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(&format!("Database error: {e}")),
+                ),
+            );
+        }
+    };
+
+    let matched = candidates.into_iter().find(|c| {
+        c.config
+            .get("oauth_state")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|stored| crate::auth::constant_time_eq(stored, provided_state))
+            .unwrap_or(false)
+    });
+
+    let Some(connector) = matched else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_plaud_oauth_callback_html(
+                false,
+                None,
+                None,
+                None,
+                Some("Invalid or expired Plaud OAuth state."),
+            ),
+        );
+    };
+
+    if let Some(oauth_err) = q.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        let desc = q
+            .error_description
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(oauth_err);
+        let mut next_cfg = connector.config.clone();
+        if let Some(obj) = next_cfg.as_object_mut() {
+            obj.remove("oauth_state");
+            obj.remove("code_verifier");
+        }
+        let _ = sqlx::query(
+            "UPDATE ingestion_connectors SET config = $2, last_status = 'error', last_error = $3, updated_at = now() WHERE id = $1",
+        )
+        .bind(connector.id)
+        .bind(&next_cfg)
+        .bind(desc)
+        .execute(&state.pool)
+        .await;
+
+        return (
+            StatusCode::OK,
+            render_plaud_oauth_callback_html(false, Some(connector.id), None, None, Some(desc)),
+        );
+    }
+
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            render_plaud_oauth_callback_html(
+                false,
+                Some(connector.id),
+                None,
+                None,
+                Some("Missing authorization code."),
+            ),
+        );
+    };
+
+    match complete_plaud_code_exchange(&state, &connector, code).await {
+        Ok((account_email, account_name)) => (
+            StatusCode::OK,
+            render_plaud_oauth_callback_html(
+                true,
+                Some(connector.id),
+                Some(&account_email),
+                account_name.as_deref(),
+                None,
+            ),
+        ),
+        Err(err) => {
+            let msg = err.to_string();
+            let mut next_cfg = connector.config.clone();
+            if let Some(obj) = next_cfg.as_object_mut() {
+                obj.remove("oauth_state");
+                obj.remove("code_verifier");
+            }
+            let _ = sqlx::query(
+                "UPDATE ingestion_connectors SET config = $2, last_status = 'error', last_error = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(connector.id)
+            .bind(&next_cfg)
+            .bind(&msg)
+            .execute(&state.pool)
+            .await;
+
+            (
+                StatusCode::BAD_GATEWAY,
+                render_plaud_oauth_callback_html(false, Some(connector.id), None, None, Some(&msg)),
+            )
+        }
+    }
+}
+
+pub async fn plaud_oauth_exchange_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PlaudOAuthExchangeRequest>,
+) -> AppResult<Json<PlaudOAuthExchangeResponse>> {
+    require_admin(&state, &headers).await?;
+
+    let (code, state_opt) = parse_oauth_code_or_redirect_url_for(&req.code_or_url, "Plaud")?;
+
+    let candidates = sqlx::query_as::<_, IngestionConnector>(
+        r#"
+        SELECT id, name, connector_type, topic_slug, config, enabled,
+               last_sync_at, last_status, last_error, items_ingested,
+               created_at, updated_at
+        FROM ingestion_connectors
+        WHERE connector_type = 'plaud'
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let connector = if let Some(ref provided_state) = state_opt {
+        let matched = candidates
+            .into_iter()
+            .find(|c| {
+                c.config
+                    .get("oauth_state")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|stored| crate::auth::constant_time_eq(stored, provided_state))
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| {
+                AppError::BadRequest(
+                    "Invalid or expired OAuth state in pasted URL; click 'Sign in with Plaud' to start a fresh session".into(),
+                )
+            })?;
+        if let Some(cid) = req.connector_id {
+            if matched.id != cid {
+                return Err(AppError::BadRequest(
+                    "Pasted redirect URL belongs to a different Plaud connector session".into(),
+                ));
+            }
+        }
+        matched
+    } else {
+        let cid = req.connector_id.ok_or_else(|| {
+            AppError::BadRequest(
+                "connector_id is required when pasting a raw authorization code".into(),
+            )
+        })?;
+        let found = candidates
+            .into_iter()
+            .find(|c| c.id == cid)
+            .ok_or_else(|| AppError::NotFound("Plaud connector not found".into()))?;
+        let has_verifier = found
+            .config
+            .get("code_verifier")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .is_some();
+        if !has_verifier {
+            return Err(AppError::BadRequest(
+                "No pending Plaud OAuth session found for this connector; click 'Sign in with Plaud' first".into(),
+            ));
+        }
+        found
+    };
+
+    let (account_email, account_name) =
+        complete_plaud_code_exchange(&state, &connector, &code).await?;
+
+    Ok(Json(PlaudOAuthExchangeResponse {
+        status: "connected".into(),
+        connector_id: connector.id,
+        account_email,
+        account_name,
+    }))
+}
+
+async fn fetch_plaud_mcp_account_identity(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    access_token: &str,
+) -> Option<(String, Option<String>)> {
+    let mut session_id: Option<String> = None;
+    let mut rpc_id: i64 = 1;
+
+    post_plaud_mcp_rpc(
+        client,
+        mcp_url,
+        Some(access_token),
+        &mut session_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "brain-plaud-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+    )
+    .await
+    .ok()?;
+    rpc_id += 1;
+
+    let _ = post_plaud_mcp_rpc(
+        client,
+        mcp_url,
+        Some(access_token),
+        &mut session_id,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        }),
+    )
+    .await;
+
+    let user_val = call_plaud_mcp_tool(
+        client,
+        mcp_url,
+        Some(access_token),
+        &mut session_id,
+        &mut rpc_id,
+        "get_current_user",
+        json!({}),
+    )
+    .await
+    .ok()?;
+
+    extract_plaud_user_labels(&user_val)
+}
+
+fn extract_plaud_user_labels(user_val: &Value) -> Option<(String, Option<String>)> {
+    let obj = user_val.as_object()?;
+    let email = obj
+        .get("email")
+        .or_else(|| obj.get("user_email"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let name = obj
+        .get("nickname")
+        .or_else(|| obj.get("name"))
+        .or_else(|| obj.get("user_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let fallback_id = obj
+        .get("id")
+        .or_else(|| obj.get("user_id"))
+        .or_else(|| obj.get("member_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("plaud:{id}"));
+
+    let primary = email.or_else(|| name.clone()).or(fallback_id)?;
+    Some((primary, name))
+}
+
+async fn complete_plaud_code_exchange(
     state: &AppState,
     connector: &IngestionConnector,
-) -> AppResult<IngestResponse> {
+    code: &str,
+) -> AppResult<(String, Option<String>)> {
     let cfg = &connector.config;
-    if let Some(api_url) = cfg
-        .get("api_url")
+    let client_id = cfg
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("Missing client_id on Plaud connector".into()))?;
+    let redirect_uri = cfg
+        .get("redirect_uri")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("Missing redirect_uri on Plaud connector".into()))?;
+    let code_verifier = cfg
+        .get("code_verifier")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest("Missing PKCE code_verifier on Plaud connector".into())
+        })?;
+    let mcp_url = cfg
+        .get("mcp_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PLAUD_MCP_URL);
+    validate_http_url(mcp_url, "mcp_url")?;
+
+    let token_url = cfg
+        .get("token_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://mcp.plaud.ai/token");
+    validate_http_url(token_url, "token_url")?;
+
+    let client_secret = cfg
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "***");
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", code_verifier),
+    ];
+    if let Some(sec) = client_secret {
+        form.push(("client_secret", sec));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let resp = client
+        .post(token_url)
+        .header("Accept", "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| AppError::BadGateway(format!("Plaud OAuth token exchange failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "Plaud OAuth token exchange returned {status}: {body}"
+        )));
+    }
+
+    let token_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::BadGateway(format!("Invalid Plaud token JSON: {e}")))?;
+
+    let access_token = token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadGateway("Plaud token response missing access_token".into()))?;
+    let refresh_token = token_json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = token_json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
+
+    let (account_email, account_name) =
+        fetch_plaud_mcp_account_identity(&client, mcp_url, access_token)
+            .await
+            .unwrap_or_else(|| ("Plaud Account".to_string(), None));
+
+    let mut next_cfg = connector.config.clone();
+    if let Some(obj) = next_cfg.as_object_mut() {
+        obj.remove("oauth_state");
+        obj.remove("code_verifier");
+        obj.remove("api_url");
+        obj.insert("mcp_url".into(), json!(mcp_url));
+        obj.insert("access_token".into(), json!(access_token));
+        if let Some(rt) = refresh_token {
+            obj.insert("refresh_token".into(), json!(rt));
+        }
+        obj.insert("token_expires_at".into(), json!(expires_at));
+        obj.insert("account_email".into(), json!(account_email));
+        if let Some(ref aname) = account_name {
+            obj.insert("account_name".into(), json!(aname));
+        }
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE ingestion_connectors
+        SET config = $2,
+            last_status = 'connected',
+            last_error = NULL,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(connector.id)
+    .bind(&next_cfg)
+    .execute(&state.pool)
+    .await?;
+
+    record_and_broadcast(
+        &state.pool,
+        &state.ws,
+        "connector_connected",
+        "plaud",
+        &format!("Connected Plaud MCP account '{}'", account_email),
+        json!({
+            "connector_id": connector.id,
+            "account_email": account_email,
+            "mcp_url": mcp_url,
+        }),
+    )
+    .await;
+
+    Ok((account_email, account_name))
+}
+
+async fn refresh_plaud_access_token(
+    client: &reqwest::Client,
+    cfg: &mut Value,
+) -> AppResult<String> {
+    let refresh_token = cfg
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "Plaud MCP connector requires OAuth sign-in ('access_token' / 'refresh_token') or 'bearer_token'".into(),
+            )
+        })?
+        .to_string();
+
+    let client_id = cfg
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest("Plaud MCP OAuth refresh requires 'client_id'".into())
+        })?
+        .to_string();
+
+    let client_secret = cfg
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "***")
+        .map(String::from);
+
+    let mcp_url = cfg
+        .get("mcp_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PLAUD_MCP_URL)
+        .to_string();
+
+    let token_url = if let Some(tu) = cfg
+        .get("token_url")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        validate_http_url(api_url, "api_url")?;
-        let api_key = cfg
-            .get("api_key")
-            .or_else(|| cfg.get("bearer_token"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        tu.to_string()
+    } else {
+        let (_, discovered_token, _) =
+            discover_mcp_oauth_endpoints(client, &mcp_url, None, None, None).await?;
+        discovered_token
+    };
+    validate_http_url(&token_url, "token_url")?;
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "refresh_token"),
+        ("client_id", &client_id),
+        ("refresh_token", &refresh_token),
+    ];
+    if let Some(ref sec) = client_secret {
+        form.push(("client_secret", sec));
+    }
 
-        let mut req_builder = client.get(api_url);
-        if let Some(key) = api_key {
-            req_builder = req_builder
-                .bearer_auth(key)
-                .header("x-api-key", key);
+    let resp = client
+        .post(&token_url)
+        .header("Accept", "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| AppError::BadGateway(format!("Plaud OAuth token refresh failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::BadGateway(format!(
+            "Plaud OAuth token refresh returned {status}: {body}"
+        )));
+    }
+
+    let token_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::BadGateway(format!("Invalid Plaud refresh JSON: {e}")))?;
+
+    let new_access = token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| AppError::BadGateway("Plaud refresh response missing access_token".into()))?;
+    let new_refresh = token_json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = token_json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
+
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert("access_token".into(), json!(new_access));
+        if let Some(rt) = new_refresh {
+            obj.insert("refresh_token".into(), json!(rt));
+        }
+        obj.insert("token_expires_at".into(), json!(expires_at));
+        obj.insert("token_url".into(), json!(token_url));
+    }
+
+    Ok(new_access)
+}
+
+async fn read_plaud_v2_content_pages(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    session_id: &mut Option<String>,
+    rpc_id: &mut i64,
+    file_id: &str,
+    content_id: &str,
+    max_pages: usize,
+) -> Option<(String, Vec<Value>)> {
+    let mut text_chunks = Vec::new();
+    let mut all_items = Vec::new();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..max_pages {
+        let mut args = json!({
+            "file_id": file_id,
+            "content_id": content_id,
+        });
+        if let Some(ref cur) = cursor {
+            args["cursor"] = json!(cur);
         }
 
-        let resp = req_builder
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("Plaud API request failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::Internal(format!(
-                "Plaud API returned {status}: {body}"
-            )));
-        }
-
-        let body_json: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::Internal(format!("Invalid Plaud API JSON: {e}")))?;
-        let recordings = if let Some(arr) = body_json.as_array() {
-            arr.clone()
-        } else if let Some(arr) = body_json
-            .get("recordings")
-            .or_else(|| body_json.get("data"))
-            .or_else(|| body_json.get("items"))
-            .and_then(|v| v.as_array())
+        let page = match call_plaud_mcp_tool(
+            client,
+            mcp_url,
+            bearer_token,
+            session_id,
+            rpc_id,
+            "read_content",
+            args,
+        )
+        .await
         {
-            arr.clone()
-        } else {
-            vec![body_json]
+            Ok(v) => v,
+            Err(_) => break,
         };
 
-        return ingest_plaud_inner(
-            state,
-            IngestPlaudRequest {
-                recordings: Some(recordings),
-                recording: None,
-                topic: Some(connector.topic_slug.clone()),
-                connector_id: Some(connector.id),
-                project_id: None,
-                workspace_id: None,
-            },
-        )
-        .await;
+        if let Some(s) = page.as_str() {
+            if !s.trim().is_empty() {
+                text_chunks.push(s.to_string());
+            }
+            break;
+        }
+
+        if let Some(txt) = page.get("text").and_then(|v| v.as_str()) {
+            if !txt.is_empty() {
+                text_chunks.push(txt.to_string());
+            }
+        }
+        if let Some(items) = page.get("items").and_then(|v| v.as_array()) {
+            all_items.extend(items.iter().cloned());
+        }
+
+        let complete = page
+            .get("complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let next_cur = page
+            .get("next_cursor")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                page.get("next")
+                    .and_then(|n| n.get("cursor"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+
+        if complete || next_cur.is_none() {
+            break;
+        }
+        cursor = next_cur;
     }
 
-    if let Some(arr) = cfg.get("recordings").and_then(|v| v.as_array()) {
-        return ingest_plaud_inner(
-            state,
-            IngestPlaudRequest {
-                recordings: Some(arr.clone()),
-                recording: None,
-                topic: Some(connector.topic_slug.clone()),
-                connector_id: Some(connector.id),
-                project_id: None,
-                workspace_id: None,
-            },
+    let joined_text = text_chunks.join("");
+    if joined_text.trim().is_empty() && all_items.is_empty() {
+        None
+    } else {
+        Some((joined_text, all_items))
+    }
+}
+
+async fn fetch_plaud_v2_recordings(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    session_id: &mut Option<String>,
+    rpc_id: &mut i64,
+    exposed_tools: &HashSet<String>,
+    max_items: usize,
+) -> Result<Vec<Value>, PlaudMcpCallError> {
+    let mut listed: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let page_limit = max_items.clamp(1, 50);
+
+    while listed.len() < max_items {
+        let mut args = json!({ "limit": page_limit });
+        if let Some(ref cur) = cursor {
+            args["cursor"] = json!(cur);
+        }
+
+        let page = call_plaud_mcp_tool(
+            client,
+            mcp_url,
+            bearer_token,
+            session_id,
+            rpc_id,
+            "list_recordings",
+            args,
         )
-        .await;
+        .await?;
+
+        let rows = page
+            .get("recordings")
+            .or_else(|| page.get("items"))
+            .or_else(|| page.get("data"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .or_else(|| page.as_array().cloned())
+            .unwrap_or_default();
+
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            if listed.len() >= max_items {
+                break;
+            }
+            listed.push(row);
+        }
+
+        let next_cur = page
+            .get("next_cursor")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if next_cur.is_none() {
+            break;
+        }
+        cursor = next_cur;
     }
 
-    Err(AppError::BadRequest(
-        "Plaud connector requires 'api_url' (or embedded 'recordings')".into(),
-    ))
+    let has_get_recording =
+        exposed_tools.is_empty() || exposed_tools.contains("get_recording");
+    let has_read_content =
+        exposed_tools.is_empty() || exposed_tools.contains("read_content");
+    let has_get_recording_transcript = exposed_tools.contains("get_recording_transcript");
+
+    let mut assembled = Vec::with_capacity(listed.len());
+    for entry in listed {
+        let Some(file_id) = entry
+            .get("file_id")
+            .or_else(|| entry.get("recording_id"))
+            .or_else(|| entry.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            continue;
+        };
+
+        let mut rec_obj = Map::new();
+        rec_obj.insert("recording_id".into(), json!(file_id));
+
+        if let Some(name) = entry
+            .get("name")
+            .or_else(|| entry.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rec_obj.insert("title".into(), json!(name));
+        }
+        for ts_field in ["start_at_ms", "created_at_ms", "start_at", "created_at", "recorded_at"] {
+            if let Some(v) = entry.get(ts_field).filter(|v| !v.is_null()) {
+                rec_obj.insert(ts_field.into(), v.clone());
+            }
+        }
+        for dur_field in ["duration_seconds", "duration_ms", "duration"] {
+            if let Some(v) = entry.get(dur_field).filter(|v| !v.is_null()) {
+                rec_obj.insert(dur_field.into(), v.clone());
+            }
+        }
+
+        let mut summary_parts: Vec<String> = Vec::new();
+        let mut highlight_items: Vec<String> = extract_string_list(entry.get("highlights"));
+        let mut action_items: Vec<String> = extract_string_list(entry.get("action_items"));
+        let mut transcript_val: Option<Value> = entry.get("transcript").cloned();
+
+        if let Some(inline_sum) = entry
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            summary_parts.push(inline_sum.to_string());
+        }
+
+        if has_get_recording {
+            if let Ok(detail) = call_plaud_mcp_tool(
+                client,
+                mcp_url,
+                bearer_token,
+                session_id,
+                rpc_id,
+                "get_recording",
+                json!({ "file_id": file_id }),
+            )
+            .await
+            {
+                let meta = detail.get("metadata").unwrap_or(&detail);
+                if let Some(name) = meta
+                    .get("name")
+                    .or_else(|| meta.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    rec_obj.insert("title".into(), json!(name));
+                }
+                for ts_field in [
+                    "start_at_ms",
+                    "created_at_ms",
+                    "start_at",
+                    "created_at",
+                    "recorded_at",
+                ] {
+                    if let Some(v) = meta.get(ts_field).filter(|v| !v.is_null()) {
+                        rec_obj.insert(ts_field.into(), v.clone());
+                    }
+                }
+                for dur_field in ["duration_seconds", "duration_ms", "duration"] {
+                    if let Some(v) = meta.get(dur_field).filter(|v| !v.is_null()) {
+                        rec_obj.insert(dur_field.into(), v.clone());
+                    }
+                }
+
+                // Direct summary/transcript/highlights/action_items if returned inline by get_recording
+                if let Some(sum) = detail
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if summary_parts.is_empty() {
+                        summary_parts.push(sum.to_string());
+                    }
+                }
+                if transcript_val.is_none() {
+                    if let Some(tr) = detail.get("transcript").filter(|v| !v.is_null()) {
+                        transcript_val = Some(tr.clone());
+                    }
+                }
+                if highlight_items.is_empty() {
+                    highlight_items = extract_string_list(detail.get("highlights"));
+                }
+                if action_items.is_empty() {
+                    action_items = extract_string_list(detail.get("action_items"));
+                }
+                if let Some(spks) = detail.get("speakers").filter(|v| !v.is_null()) {
+                    rec_obj.insert("speakers".into(), spks.clone());
+                }
+
+                // Standard Plaud MCP V2 inventory (`contents` array read via `read_content`)
+                if has_read_content {
+                    if let Some(contents) = detail.get("contents").and_then(|v| v.as_array()) {
+                        let readable: Vec<&Value> = contents
+                            .iter()
+                            .filter(|c| {
+                                let avail = c
+                                    .get("availability")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("available");
+                                avail == "available" || avail == "readable"
+                            })
+                            .collect();
+
+                        // Prefer POLISHED_TRANSCRIPT over raw TRANSCRIPT when both are available
+                        let has_polished = readable.iter().any(|c| {
+                            c.get("content_type")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.eq_ignore_ascii_case("POLISHED_TRANSCRIPT"))
+                                .unwrap_or(false)
+                        });
+
+                        let mut transcript_segments: Vec<Value> = Vec::new();
+                        let mut transcript_texts: Vec<String> = Vec::new();
+
+                        for item in readable {
+                            let ctype = item
+                                .get("content_type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_ascii_uppercase();
+                            let Some(cid) = item
+                                .get("content_id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    item.get("object_id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                })
+                            else {
+                                continue;
+                            };
+
+                            match ctype.as_str() {
+                                "SUMMARY" | "MARKDOWN" | "MD" => {
+                                    if let Some((txt, items)) = read_plaud_v2_content_pages(
+                                        client,
+                                        mcp_url,
+                                        bearer_token,
+                                        session_id,
+                                        rpc_id,
+                                        &file_id,
+                                        cid,
+                                        10,
+                                    )
+                                    .await
+                                    {
+                                        if !txt.trim().is_empty() {
+                                            summary_parts.push(txt.trim().to_string());
+                                        } else if !items.is_empty() {
+                                            let (joined, _) = format_plaud_utterance_array(&items);
+                                            if !joined.is_empty() {
+                                                summary_parts.push(joined);
+                                            }
+                                        }
+                                    }
+                                }
+                                "HIGHLIGHTS" | "MARK_MEMO" | "OUTLINE" => {
+                                    if let Some((txt, items)) = read_plaud_v2_content_pages(
+                                        client,
+                                        mcp_url,
+                                        bearer_token,
+                                        session_id,
+                                        rpc_id,
+                                        &file_id,
+                                        cid,
+                                        6,
+                                    )
+                                    .await
+                                    {
+                                        if !items.is_empty() {
+                                            for hi in extract_string_list(Some(&Value::Array(items)))
+                                            {
+                                                if !highlight_items.contains(&hi) {
+                                                    highlight_items.push(hi);
+                                                }
+                                            }
+                                        } else if !txt.trim().is_empty() {
+                                            for hi in
+                                                extract_string_list(Some(&Value::String(txt)))
+                                            {
+                                                if !highlight_items.contains(&hi) {
+                                                    highlight_items.push(hi);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                "POLISHED_TRANSCRIPT" => {
+                                    if let Some((txt, items)) = read_plaud_v2_content_pages(
+                                        client,
+                                        mcp_url,
+                                        bearer_token,
+                                        session_id,
+                                        rpc_id,
+                                        &file_id,
+                                        cid,
+                                        20,
+                                    )
+                                    .await
+                                    {
+                                        if !items.is_empty() {
+                                            transcript_segments.extend(items);
+                                        } else if !txt.trim().is_empty() {
+                                            transcript_texts.push(txt.trim().to_string());
+                                        }
+                                    }
+                                }
+                                "TRANSCRIPT" if !has_polished => {
+                                    if let Some((txt, items)) = read_plaud_v2_content_pages(
+                                        client,
+                                        mcp_url,
+                                        bearer_token,
+                                        session_id,
+                                        rpc_id,
+                                        &file_id,
+                                        cid,
+                                        20,
+                                    )
+                                    .await
+                                    {
+                                        if !items.is_empty() {
+                                            transcript_segments.extend(items);
+                                        } else if !txt.trim().is_empty() {
+                                            transcript_texts.push(txt.trim().to_string());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        if !transcript_segments.is_empty() {
+                            transcript_val = Some(Value::Array(transcript_segments));
+                        } else if !transcript_texts.is_empty() {
+                            transcript_val = Some(Value::String(transcript_texts.join("\n\n")));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback to `get_recording_transcript` for older / custom Plaud MCP servers
+        if transcript_val.is_none() && has_get_recording_transcript {
+            if let Ok(tr_res) = call_plaud_mcp_tool(
+                client,
+                mcp_url,
+                bearer_token,
+                session_id,
+                rpc_id,
+                "get_recording_transcript",
+                json!({ "file_id": file_id }),
+            )
+            .await
+            {
+                if let Some(s) = tr_res.as_str() {
+                    if !s.trim().is_empty() {
+                        transcript_val = Some(Value::String(s.to_string()));
+                    }
+                } else if tr_res.is_array() {
+                    transcript_val = Some(tr_res);
+                } else if let Some(seg) = tr_res
+                    .get("transcript")
+                    .or_else(|| tr_res.get("segments"))
+                    .or_else(|| tr_res.get("items"))
+                    .or_else(|| tr_res.get("text"))
+                {
+                    transcript_val = Some(seg.clone());
+                }
+            }
+        }
+
+        if !summary_parts.is_empty() {
+            rec_obj.insert("summary".into(), json!(summary_parts.join("\n\n")));
+        }
+        if !highlight_items.is_empty() {
+            rec_obj.insert("highlights".into(), json!(highlight_items));
+        }
+        if !action_items.is_empty() {
+            rec_obj.insert("action_items".into(), json!(action_items));
+        }
+        if let Some(tr) = transcript_val {
+            rec_obj.insert("transcript".into(), tr);
+        }
+
+        assembled.push(Value::Object(rec_obj));
+    }
+
+    Ok(assembled)
+}
+
+async fn fetch_plaud_legacy_recordings(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    session_id: &mut Option<String>,
+    rpc_id: &mut i64,
+    exposed_tools: &HashSet<String>,
+    max_items: usize,
+) -> Result<Vec<Value>, PlaudMcpCallError> {
+    let mut listed: Vec<Value> = Vec::new();
+    let page_size = max_items.clamp(10, 50);
+    let mut page_num = 1usize;
+
+    while listed.len() < max_items && page_num <= 10 {
+        let page = call_plaud_mcp_tool(
+            client,
+            mcp_url,
+            bearer_token,
+            session_id,
+            rpc_id,
+            "list_files",
+            json!({
+                "page": page_num,
+                "page_size": page_size
+            }),
+        )
+        .await?;
+
+        let rows = page
+            .get("data")
+            .or_else(|| page.get("files"))
+            .or_else(|| page.get("recordings"))
+            .or_else(|| page.get("items"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .or_else(|| page.as_array().cloned())
+            .unwrap_or_default();
+
+        let row_count = rows.len();
+        if row_count == 0 {
+            break;
+        }
+        for row in rows {
+            if listed.len() >= max_items {
+                break;
+            }
+            listed.push(row);
+        }
+        if row_count < page_size {
+            break;
+        }
+        page_num += 1;
+    }
+
+    let has_get_file = exposed_tools.is_empty() || exposed_tools.contains("get_file");
+    let has_get_note = exposed_tools.is_empty() || exposed_tools.contains("get_note");
+    let has_get_transcript =
+        exposed_tools.is_empty() || exposed_tools.contains("get_transcript");
+
+    let mut assembled = Vec::with_capacity(listed.len());
+    for entry in listed {
+        let Some(file_id) = entry
+            .get("id")
+            .or_else(|| entry.get("file_id"))
+            .or_else(|| entry.get("recording_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            continue;
+        };
+
+        let mut rec_obj = Map::new();
+        rec_obj.insert("recording_id".into(), json!(file_id));
+
+        if let Some(name) = entry
+            .get("name")
+            .or_else(|| entry.get("filename"))
+            .or_else(|| entry.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rec_obj.insert("title".into(), json!(name));
+        }
+        for ts_field in ["start_at", "created_at", "start_at_ms", "created_at_ms"] {
+            if let Some(v) = entry.get(ts_field).filter(|v| !v.is_null()) {
+                rec_obj.insert(ts_field.into(), v.clone());
+            }
+        }
+        for dur_field in ["duration_seconds", "duration_ms", "duration"] {
+            if let Some(v) = entry.get(dur_field).filter(|v| !v.is_null()) {
+                rec_obj.insert(dur_field.into(), v.clone());
+            }
+        }
+
+        let mut summary_parts: Vec<String> = Vec::new();
+        let mut highlight_items: Vec<String> = Vec::new();
+        let mut transcript_segments: Vec<Value> = Vec::new();
+        let mut transcript_texts: Vec<String> = Vec::new();
+
+        if has_get_file {
+            if let Ok(file_detail) = call_plaud_mcp_tool(
+                client,
+                mcp_url,
+                bearer_token,
+                session_id,
+                rpc_id,
+                "get_file",
+                json!({ "file_id": file_id }),
+            )
+            .await
+            {
+                if let Some(name) = file_detail
+                    .get("name")
+                    .or_else(|| file_detail.get("filename"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    rec_obj.insert("title".into(), json!(name));
+                }
+                for ts_field in ["start_at", "created_at", "start_at_ms", "created_at_ms"] {
+                    if let Some(v) = file_detail.get(ts_field).filter(|v| !v.is_null()) {
+                        rec_obj.insert(ts_field.into(), v.clone());
+                    }
+                }
+                for dur_field in ["duration_seconds", "duration_ms", "duration"] {
+                    if let Some(v) = file_detail.get(dur_field).filter(|v| !v.is_null()) {
+                        rec_obj.insert(dur_field.into(), v.clone());
+                    }
+                }
+            }
+        }
+
+        if has_get_note {
+            if let Ok(note_res) = call_plaud_mcp_tool(
+                client,
+                mcp_url,
+                bearer_token,
+                session_id,
+                rpc_id,
+                "get_note",
+                json!({ "file_id": file_id }),
+            )
+            .await
+            {
+                let notes_arr = note_res
+                    .get("notes")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .or_else(|| note_res.as_array().cloned())
+                    .unwrap_or_default();
+                for note in notes_arr {
+                    let dtype = note
+                        .get("data_type")
+                        .or_else(|| note.get("content_type"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let body = note
+                        .get("data_content")
+                        .or_else(|| note.get("content"))
+                        .or_else(|| note.get("text"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(b) = body {
+                        if dtype.contains("highlight") {
+                            highlight_items.extend(extract_string_list(Some(&Value::String(
+                                b.to_string(),
+                            ))));
+                        } else {
+                            summary_parts.push(b.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_get_transcript {
+            let mut cur: Option<String> = None;
+            for _ in 0..20 {
+                let mut args = json!({
+                    "file_id": file_id,
+                    "block": "transaction"
+                });
+                if let Some(ref c) = cur {
+                    args["cursor"] = json!(c);
+                }
+                let tr_page = match call_plaud_mcp_tool(
+                    client,
+                    mcp_url,
+                    bearer_token,
+                    session_id,
+                    rpc_id,
+                    "get_transcript",
+                    args,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+
+                if let Some(s) = tr_page.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("Block \"")
+                        && !trimmed.contains("returned no content")
+                    {
+                        transcript_texts.push(trimmed.to_string());
+                    }
+                    break;
+                }
+
+                if let Some(segs) = tr_page
+                    .get("segments")
+                    .or_else(|| tr_page.get("items"))
+                    .and_then(|v| v.as_array())
+                {
+                    transcript_segments.extend(segs.iter().cloned());
+                } else if let Some(txt) = tr_page.get("text").and_then(|v| v.as_str()) {
+                    if !txt.trim().is_empty() {
+                        transcript_texts.push(txt.trim().to_string());
+                    }
+                }
+
+                let complete = tr_page
+                    .get("complete")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let next_cur = tr_page
+                    .get("next_cursor")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if complete || next_cur.is_none() {
+                    break;
+                }
+                cur = next_cur;
+            }
+        }
+
+        if !summary_parts.is_empty() {
+            rec_obj.insert("summary".into(), json!(summary_parts.join("\n\n")));
+        }
+        if !highlight_items.is_empty() {
+            rec_obj.insert("highlights".into(), json!(highlight_items));
+        }
+        if !transcript_segments.is_empty() {
+            rec_obj.insert("transcript".into(), Value::Array(transcript_segments));
+        } else if !transcript_texts.is_empty() {
+            rec_obj.insert(
+                "transcript".into(),
+                Value::String(transcript_texts.join("\n\n")),
+            );
+        }
+
+        assembled.push(Value::Object(rec_obj));
+    }
+
+    Ok(assembled)
+}
+
+async fn fetch_plaud_recordings_via_mcp_once(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    max_items: usize,
+) -> Result<(Vec<Value>, Option<(String, Option<String>)>), PlaudMcpCallError> {
+    let mut session_id: Option<String> = None;
+    let mut rpc_id: i64 = 1;
+
+    // 1. MCP Streamable HTTP initialize
+    post_plaud_mcp_rpc(
+        client,
+        mcp_url,
+        bearer_token,
+        &mut session_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "brain-plaud-mcp-connector",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+    )
+    .await?;
+    rpc_id += 1;
+
+    // 2. notifications/initialized
+    let _ = post_plaud_mcp_rpc(
+        client,
+        mcp_url,
+        bearer_token,
+        &mut session_id,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        }),
+    )
+    .await?;
+
+    // 3. tools/list discovery
+    let mut exposed_tools: HashSet<String> = HashSet::new();
+    if let Ok(Some(tools_res)) = post_plaud_mcp_rpc(
+        client,
+        mcp_url,
+        bearer_token,
+        &mut session_id,
+        json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )
+    .await
+    {
+        rpc_id += 1;
+        if let Some(arr) = tools_res.get("tools").and_then(|v| v.as_array()) {
+            for t in arr {
+                if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                    exposed_tools.insert(name.trim().to_string());
+                }
+            }
+        }
+    } else {
+        rpc_id += 1;
+    }
+
+    // 4. Optional get_current_user for account label & usable tool subset (`available_tools`)
+    let mut discovered_identity: Option<(String, Option<String>)> = None;
+    let mut available_subset: Option<HashSet<String>> = None;
+    if exposed_tools.is_empty() || exposed_tools.contains("get_current_user") {
+        if let Ok(user_val) = call_plaud_mcp_tool(
+            client,
+            mcp_url,
+            bearer_token,
+            &mut session_id,
+            &mut rpc_id,
+            "get_current_user",
+            json!({}),
+        )
+        .await
+        {
+            discovered_identity = extract_plaud_user_labels(&user_val);
+            if let Some(avail) = user_val.get("available_tools").and_then(|v| v.as_array()) {
+                let set: HashSet<String> = avail
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .collect();
+                if !set.is_empty() {
+                    available_subset = Some(set);
+                }
+            }
+        }
+    }
+
+    let can_try_v2 = (exposed_tools.is_empty() || exposed_tools.contains("list_recordings"))
+        && available_subset
+            .as_ref()
+            .map(|s| s.contains("list_recordings"))
+            .unwrap_or(true);
+    let can_try_legacy = exposed_tools.is_empty() || exposed_tools.contains("list_files");
+
+    if can_try_v2 {
+        match fetch_plaud_v2_recordings(
+            client,
+            mcp_url,
+            bearer_token,
+            &mut session_id,
+            &mut rpc_id,
+            &exposed_tools,
+            max_items,
+        )
+        .await
+        {
+            Ok(recs) => return Ok((recs, discovered_identity)),
+            Err(PlaudMcpCallError::Tool(ref te))
+                if can_try_legacy
+                    && (te.alternative_tool.as_deref() == Some("list_files")
+                        || matches!(
+                            te.code.as_str(),
+                            "PERMISSION_DENIED" | "UNSUPPORTED" | "CONFIGURATION_REQUIRED"
+                        )) =>
+            {
+                tracing::info!(
+                    mcp_url = %mcp_url,
+                    error = %te,
+                    "Plaud MCP V2 list_recordings redirected to legacy Portal tools; falling back to list_files"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if can_try_legacy {
+        let recs = fetch_plaud_legacy_recordings(
+            client,
+            mcp_url,
+            bearer_token,
+            &mut session_id,
+            &mut rpc_id,
+            &exposed_tools,
+            max_items,
+        )
+        .await?;
+        return Ok((recs, discovered_identity));
+    }
+
+    Err(PlaudMcpCallError::Transport(AppError::BadGateway(format!(
+        "Plaud MCP server at {mcp_url} did not expose 'list_recordings' or 'list_files'"
+    ))))
+}
+
+async fn sync_plaud_connector(
+    state: &AppState,
+    connector: &IngestionConnector,
+) -> AppResult<(IngestResponse, Option<Value>)> {
+    let mut cfg = connector.config.clone();
+    let mut cfg_dirty = false;
+
+    // 1. Embedded fixture recordings support (direct config test payloads)
+    if cfg.get("mcp_url").is_none()
+        && cfg.get("access_token").is_none()
+        && cfg.get("refresh_token").is_none()
+        && cfg.get("bearer_token").is_none()
+        && cfg.get("api_url").is_none()
+    {
+        if let Some(arr) = cfg.get("recordings").and_then(|v| v.as_array()) {
+            let res = ingest_plaud_inner(
+                state,
+                IngestPlaudRequest {
+                    recordings: Some(arr.clone()),
+                    recording: None,
+                    topic: Some(connector.topic_slug.clone()),
+                    connector_id: Some(connector.id),
+                    project_id: None,
+                    workspace_id: None,
+                },
+            )
+            .await?;
+            return Ok((res, None));
+        }
+    }
+
+    // 2. Legacy non-MCP REST URL fallback ONLY when `api_url` is explicitly configured without `mcp_url`
+    //    and does not point to an `/mcp` endpoint.
+    let explicit_mcp_url = cfg
+        .get("mcp_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let legacy_api_url = cfg
+        .get("api_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if explicit_mcp_url.is_none() {
+        if let Some(ref api_url) = legacy_api_url {
+            let is_mcp_endpoint = api_url.trim_end_matches('/').ends_with("/mcp")
+                || api_url.contains("://mcp.plaud.ai");
+            if !is_mcp_endpoint {
+                validate_http_url(api_url, "api_url")?;
+                let api_key = cfg
+                    .get("api_key")
+                    .or_else(|| cfg.get("bearer_token"))
+                    .or_else(|| cfg.get("access_token"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+                let mut req_builder = client.get(api_url.as_str());
+                if let Some(key) = api_key {
+                    req_builder = req_builder.bearer_auth(key).header("x-api-key", key);
+                }
+
+                let resp = req_builder
+                    .send()
+                    .await
+                    .map_err(|e| AppError::BadGateway(format!("Plaud request failed: {e}")))?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(AppError::BadGateway(format!(
+                        "Plaud endpoint returned {status}: {body}"
+                    )));
+                }
+
+                let body_json: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| AppError::BadGateway(format!("Invalid Plaud JSON: {e}")))?;
+                let recordings = if let Some(arr) = body_json.as_array() {
+                    arr.clone()
+                } else if let Some(arr) = body_json
+                    .get("recordings")
+                    .or_else(|| body_json.get("data"))
+                    .or_else(|| body_json.get("items"))
+                    .and_then(|v| v.as_array())
+                {
+                    arr.clone()
+                } else {
+                    vec![body_json]
+                };
+
+                let res = ingest_plaud_inner(
+                    state,
+                    IngestPlaudRequest {
+                        recordings: Some(recordings),
+                        recording: None,
+                        topic: Some(connector.topic_slug.clone()),
+                        connector_id: Some(connector.id),
+                        project_id: None,
+                        workspace_id: None,
+                    },
+                )
+                .await?;
+                return Ok((res, None));
+            }
+        }
+    }
+
+    // 3. Official Plaud MCP Streamable HTTP Protocol Sync (`https://mcp.plaud.ai/mcp` or custom MCP URL)
+    let mcp_url = explicit_mcp_url
+        .or(legacy_api_url)
+        .unwrap_or_else(|| DEFAULT_PLAUD_MCP_URL.to_string());
+    validate_http_url(&mcp_url, "mcp_url")?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let has_refresh = cfg
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .is_some();
+
+    let mut refreshed_this_run = false;
+    let mut bearer_token: Option<String> = if m365_token_needs_refresh(&cfg) && has_refresh {
+        let tok = refresh_plaud_access_token(&client, &mut cfg).await?;
+        cfg_dirty = true;
+        refreshed_this_run = true;
+        Some(tok)
+    } else if let Some(tok) = cfg
+        .get("access_token")
+        .or_else(|| cfg.get("bearer_token"))
+        .or_else(|| cfg.get("api_key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    {
+        Some(tok)
+    } else if has_refresh {
+        let tok = refresh_plaud_access_token(&client, &mut cfg).await?;
+        cfg_dirty = true;
+        refreshed_this_run = true;
+        Some(tok)
+    } else {
+        None
+    };
+
+    // For official hosted Plaud MCP (`mcp.plaud.ai`), fail fast with an actionable sign-in prompt
+    // if the user hasn't completed OAuth or provided a Bearer token yet.
+    if bearer_token.is_none() && mcp_url.contains("://mcp.plaud.ai") {
+        return Err(AppError::BadRequest(
+            "Plaud MCP account is not signed in yet. Click 'Sign in with Plaud' (or 'Re-authenticate') to connect your Plaud account via OAuth.".into(),
+        ));
+    }
+
+    let max_items = cfg
+        .get("max_items")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+
+    let (raw_recordings, discovered_identity) = match fetch_plaud_recordings_via_mcp_once(
+        &client,
+        &mcp_url,
+        bearer_token.as_deref(),
+        max_items,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(PlaudMcpCallError::Unauthorized(_)) if has_refresh && !refreshed_this_run => {
+            let refreshed_tok = refresh_plaud_access_token(&client, &mut cfg).await?;
+            cfg_dirty = true;
+            bearer_token = Some(refreshed_tok);
+            fetch_plaud_recordings_via_mcp_once(
+                &client,
+                &mcp_url,
+                bearer_token.as_deref(),
+                max_items,
+            )
+            .await
+            .map_err(PlaudMcpCallError::into_app_error)?
+        }
+        Err(e) => return Err(e.into_app_error()),
+    };
+
+    if let Some((acct_email, acct_name)) = discovered_identity {
+        if let Some(obj) = cfg.as_object_mut() {
+            let prev_email = obj
+                .get("account_email")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if prev_email.is_empty() || prev_email == "Plaud Account" {
+                obj.insert("account_email".into(), json!(acct_email));
+                cfg_dirty = true;
+            }
+            if let Some(name_str) = acct_name {
+                if obj.get("account_name").and_then(|v| v.as_str()).is_none() {
+                    obj.insert("account_name".into(), json!(name_str));
+                    cfg_dirty = true;
+                }
+            }
+            if obj.get("mcp_url").and_then(|v| v.as_str()).is_none() {
+                obj.insert("mcp_url".into(), json!(mcp_url));
+                cfg_dirty = true;
+            }
+        }
+    }
+
+    // Filter out recordings that are still transcribing in Plaud cloud (empty transcript, summary, and highlights)
+    // so they are not deduplicated prematurely before content is ready.
+    let ready_recordings: Vec<Value> = raw_recordings
+        .into_iter()
+        .filter(|r| normalize_plaud_recording(r).is_ok())
+        .collect();
+
+    if ready_recordings.is_empty() {
+        return Ok((
+            IngestResponse {
+                items_processed: 0,
+                memories_created: 0,
+                memories_skipped: 0,
+                nodes_created: 0,
+                edges_created: 0,
+                memory_ids: Vec::new(),
+            },
+            if cfg_dirty { Some(cfg) } else { None },
+        ));
+    }
+
+    let ingest_res = ingest_plaud_inner(
+        state,
+        IngestPlaudRequest {
+            recordings: Some(ready_recordings),
+            recording: None,
+            topic: Some(connector.topic_slug.clone()),
+            connector_id: Some(connector.id),
+            project_id: None,
+            workspace_id: None,
+        },
+    )
+    .await?;
+
+    Ok((ingest_res, if cfg_dirty { Some(cfg) } else { None }))
 }
 
 // =============================================================================
@@ -3779,5 +9342,483 @@ mod tests {
         assert!(input.entities.iter().any(|e| e.node_type == "mcp_source" && e.name == "notion-mcp"));
         assert!(input.entities.iter().any(|e| e.node_type == "mcp" && e.name == "Q1 Roadmap Spec"));
         assert!(input.relations.iter().any(|r| r.relation == "provides"));
+    }
+
+    #[test]
+    fn test_m365_secret_redaction_pkce_and_html_stripping() {
+        // 1. Secret redaction covers code_verifier, device_code, and oauth_state
+        let cfg = json!({
+            "client_id": "00000000-1111-2222-3333-444444444444",
+            "tenant_id": "common",
+            "account_email": "alice@contoso.com",
+            "code_verifier": "pkce-verifier-secret",
+            "device_code": "DAQABAAEAAAD--device-secret",
+            "oauth_state": "m365_st_secret123",
+            "access_token": "eyJ0eXAiOi...",
+            "refresh_token": "0.AXEA..."
+        });
+        let redacted = redact_config(&cfg);
+        assert_eq!(redacted["client_id"], "00000000-1111-2222-3333-444444444444");
+        assert_eq!(redacted["account_email"], "alice@contoso.com");
+        assert_eq!(redacted["code_verifier"], "***");
+        assert_eq!(redacted["device_code"], "***");
+        assert_eq!(redacted["oauth_state"], "***");
+        assert_eq!(redacted["access_token"], "***");
+        assert_eq!(redacted["refresh_token"], "***");
+
+        // 2. PKCE verifier generation produces valid 43-char base64url S256 challenge
+        let verifier = generate_pkce_verifier();
+        assert_eq!(verifier.len(), 43);
+        let challenge = crate::oauth::pkce_s256(&verifier);
+        assert!(crate::oauth::validate_code_challenge(&challenge, Some("S256")).is_ok());
+
+        // 3. HTML stripping & Graph message normalization
+        let html = r#"
+            <html>
+              <head><style>.mso { color: red; }</style><title>Ignored</title></head>
+              <body>
+                <p>Hello <b>Bob</b> &amp; Team&#39;s lead,</p>
+                <div><ul><li>Ship M365 OAuth</li><li>Verify Graph sync&nbsp;today</li></ul></div>
+                <script>alert('xss')</script>
+              </body>
+            </html>
+        "#;
+        let stripped = strip_m365_html(html);
+        assert!(stripped.contains("Hello Bob & Team's lead,"));
+        assert!(stripped.contains("- Ship M365 OAuth"));
+        assert!(stripped.contains("- Verify Graph sync today"));
+        assert!(!stripped.contains("alert"));
+        assert!(!stripped.contains("color: red"));
+
+        // 4. Graph message -> StoreTurnInput conversion & subject normalization
+        assert_eq!(
+            normalize_email_subject("Re: Fwd: FW: Q3 Architecture Review"),
+            "Q3 Architecture Review"
+        );
+
+        let graph_msg = json!({
+            "id": "AAMkAGI2THVSAAA=",
+            "internetMessageId": "<m365-msg-42@contoso.com>",
+            "conversationId": "AAQkAGI2THVSConv1",
+            "subject": "Re: Q3 Architecture Review",
+            "receivedDateTime": "2026-12-30T16:20:00Z",
+            "bodyPreview": "Preview fallback",
+            "body": {
+                "contentType": "html",
+                "content": "<p>Approved the <b>Executive Dashboard</b> &amp; M365 sync.</p>"
+            },
+            "from": {
+                "emailAddress": { "name": "Alice Contoso", "address": "Alice@Contoso.com" }
+            },
+            "toRecipients": [
+                { "emailAddress": { "name": "Bob Dev", "address": "bob@contoso.com" } }
+            ],
+            "webLink": "https://outlook.office365.com/owa/?ItemID=AAMkAGI2THVSAAA"
+        });
+
+        let (store_in, conv_id) =
+            m365_graph_message_to_store_input(&graph_msg, "work-email", "Inbox", None, None)
+                .expect("valid graph msg");
+        assert_eq!(store_in.source_agent, "m365-email");
+        assert_eq!(store_in.memory_type.as_deref(), Some("email"));
+        assert_eq!(store_in.external_id.as_deref(), Some("m365-msg-42@contoso.com"));
+        assert_eq!(store_in.thread_title.as_deref(), Some("Q3 Architecture Review"));
+        assert_eq!(store_in.date.as_deref(), Some("2026-12-30"));
+        assert_eq!(conv_id.as_deref(), Some("AAQkAGI2THVSConv1"));
+        assert!(store_in
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("Approved the Executive Dashboard & M365 sync."));
+        assert!(store_in
+            .entities
+            .iter()
+            .any(|e| e.node_type == "person" && e.name == "Alice Contoso"));
+        assert!(store_in
+            .entities
+            .iter()
+            .any(|e| e.node_type == "person" && e.name == "Bob Dev"));
+    }
+
+    #[test]
+    fn test_zero_azure_m365_client_id_gmail_oauth_and_imap_detection() {
+        // 1. Zero-Azure-ID M365 client_id resolution defaults to official multi-tenant public client ID
+        assert_eq!(
+            resolve_m365_client_id(None, None, crate::config::DEFAULT_M365_PUBLIC_CLIENT_ID),
+            "14d82eec-204b-4c2f-b7e8-296a70dab67e"
+        );
+        assert_eq!(
+            resolve_m365_client_id(Some("   "), None, ""),
+            "14d82eec-204b-4c2f-b7e8-296a70dab67e"
+        );
+        // Existing connector custom client_id is preserved if request omits client_id
+        let existing_m365 = json!({ "client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" });
+        assert_eq!(
+            resolve_m365_client_id(
+                None,
+                Some(&existing_m365),
+                crate::config::DEFAULT_M365_PUBLIC_CLIENT_ID
+            ),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        );
+        // Explicit request client_id overrides both existing and default
+        assert_eq!(
+            resolve_m365_client_id(
+                Some("11111111-2222-3333-4444-555555555555"),
+                Some(&existing_m365),
+                crate::config::DEFAULT_M365_PUBLIC_CLIENT_ID
+            ),
+            "11111111-2222-3333-4444-555555555555"
+        );
+        // M365 start request deserializes cleanly when client_id is omitted
+        let parsed_start: M365DeviceStartRequest =
+            serde_json::from_value(json!({ "name": "Office 365" })).expect("deserialize without client_id");
+        assert!(parsed_start.client_id.is_none());
+
+        // 2. Gmail OAuth PKCE & secret redaction
+        let gmail_cfg = json!({
+            "client_id": "123456-abc.apps.googleusercontent.com",
+            "client_secret": "GOCSPX-topsecret",
+            "code_verifier": generate_pkce_verifier(),
+            "oauth_state": "gmail_st_abc123",
+            "access_token": "ya29.secret",
+            "refresh_token": "1//0gsecret",
+            "account_email": "user@gmail.com"
+        });
+        assert!(validate_connector_config("email_gmail", &gmail_cfg).is_ok());
+        let redacted_gmail = redact_config(&gmail_cfg);
+        assert_eq!(
+            redacted_gmail["client_id"],
+            "123456-abc.apps.googleusercontent.com"
+        );
+        assert_eq!(redacted_gmail["account_email"], "user@gmail.com");
+        assert_eq!(redacted_gmail["client_secret"], "***");
+        assert_eq!(redacted_gmail["code_verifier"], "***");
+        assert_eq!(redacted_gmail["oauth_state"], "***");
+        assert_eq!(redacted_gmail["access_token"], "***");
+        assert_eq!(redacted_gmail["refresh_token"], "***");
+
+        // 3. IMAP host auto-detection across major email providers
+        assert_eq!(
+            infer_imap_host_from_email("alice@gmail.com"),
+            Some("imap.gmail.com")
+        );
+        assert_eq!(
+            infer_imap_host_from_email("Alice <alice@googlemail.com>"),
+            Some("imap.gmail.com")
+        );
+        for domain in [
+            "outlook.com",
+            "hotmail.com",
+            "live.com",
+            "msn.com",
+            "office365.com",
+        ] {
+            assert_eq!(
+                infer_imap_host_from_email(&format!("user@{domain}")),
+                Some("outlook.office365.com")
+            );
+        }
+        for domain in ["icloud.com", "me.com", "mac.com"] {
+            assert_eq!(
+                infer_imap_host_from_email(&format!("user@{domain}")),
+                Some("imap.mail.me.com")
+            );
+        }
+        for domain in ["yahoo.com", "ymail.com"] {
+            assert_eq!(
+                infer_imap_host_from_email(&format!("user@{domain}")),
+                Some("imap.mail.yahoo.com")
+            );
+        }
+        for domain in ["fastmail.com", "fastmail.fm"] {
+            assert_eq!(
+                infer_imap_host_from_email(&format!("user@{domain}")),
+                Some("imap.fastmail.com")
+            );
+        }
+        assert_eq!(infer_imap_host_from_email("user@custom-corp.example"), None);
+
+        // normalize_imap_config promotes email -> username and populates host/port/tls when omitted
+        let mut imap_cfg = json!({
+            "email": "founder@gmail.com",
+            "app_password": "abcd efgh ijkl mnop"
+        });
+        normalize_imap_config(&mut imap_cfg);
+        assert_eq!(imap_cfg["username"], "founder@gmail.com");
+        assert_eq!(imap_cfg["host"], "imap.gmail.com");
+        assert_eq!(imap_cfg["port"], 993);
+        assert_eq!(imap_cfg["tls"], true);
+
+        // Explicit custom host/port/tls are never overwritten
+        let mut custom_imap = json!({
+            "username": "founder@gmail.com",
+            "host": "127.0.0.1",
+            "port": 1143,
+            "tls": false
+        });
+        normalize_imap_config(&mut custom_imap);
+        assert_eq!(custom_imap["host"], "127.0.0.1");
+        assert_eq!(custom_imap["port"], 1143);
+        assert_eq!(custom_imap["tls"], false);
+    }
+
+    #[test]
+    fn test_parse_oauth_code_or_redirect_url_and_imap_login_errors() {
+        // 1. Full loopback redirect URL with URL-encoded slash in Google code
+        let (code, state) = parse_oauth_code_or_redirect_url(
+            "  http://localhost:8787/api/connectors/gmail/oauth/callback?state=gmail_st_99aa&code=4%2F0AanRRrt_test_code&scope=email+openid  ",
+        )
+        .expect("parse full redirect url");
+        assert_eq!(code, "4/0AanRRrt_test_code");
+        assert_eq!(state.as_deref(), Some("gmail_st_99aa"));
+
+        // Scheme-less localhost copy from Chrome address bar
+        let (code2, state2) = parse_oauth_code_or_redirect_url(
+            "localhost:8787/api/connectors/gmail/oauth/callback?code=4%2Fabc123&state=gmail_st_xyz",
+        )
+        .expect("parse schemeless localhost url");
+        assert_eq!(code2, "4/abc123");
+        assert_eq!(state2.as_deref(), Some("gmail_st_xyz"));
+
+        // Raw authorization code string
+        let (raw_code, no_state) =
+            parse_oauth_code_or_redirect_url("  4/0AanRRrt_raw_paste  ").expect("parse raw code");
+        assert_eq!(raw_code, "4/0AanRRrt_raw_paste");
+        assert!(no_state.is_none());
+
+        // OAuth error parameter in redirect URL surfaces BadRequest
+        let err = parse_oauth_code_or_redirect_url(
+            "http://localhost:8787/api/connectors/gmail/oauth/callback?error=access_denied&error_description=User+denied+access",
+        )
+        .expect_err("error query should fail");
+        assert!(matches!(err, AppError::BadRequest(_)));
+        assert!(err.to_string().contains("User denied access"));
+
+        // URL without code fails cleanly
+        assert!(matches!(
+            parse_oauth_code_or_redirect_url(
+                "http://localhost:8787/api/connectors/gmail/oauth/callback?state=only_state"
+            ),
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Empty input fails cleanly
+        assert!(matches!(
+            parse_oauth_code_or_redirect_url("   "),
+            Err(AppError::BadRequest(_))
+        ));
+
+        // 2. format_imap_login_error never emits HTTP 401 and guides Gmail users to App Passwords
+        let gmail_err = format_imap_login_error(
+            "imap.gmail.com",
+            "A001 NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)",
+        );
+        assert!(matches!(gmail_err, AppError::BadRequest(_)));
+        assert!(gmail_err
+            .to_string()
+            .contains("16-character Google App Password"));
+        assert!(gmail_err
+            .to_string()
+            .contains("https://myaccount.google.com/apppasswords"));
+
+        let local_mock_gmail_err = format_imap_login_error(
+            "127.0.0.1",
+            "A001 NO [ALERT] Application-specific password required: https://support.google.com/accounts/answer/185833",
+        );
+        assert!(matches!(local_mock_gmail_err, AppError::BadRequest(_)));
+        assert!(local_mock_gmail_err
+            .to_string()
+            .contains("16-character Google App Password"));
+
+        let generic_err =
+            format_imap_login_error("imap.fastmail.com", "A001 NO Authentication failed");
+        assert!(matches!(generic_err, AppError::BadRequest(_)));
+        assert_eq!(
+            generic_err.to_string(),
+            "Mail server rejected login: A001 NO Authentication failed"
+        );
+    }
+
+    #[test]
+    fn test_plaud_mcp_protocol_unwrapping_and_v2_normalization() {
+        // 1. Strip @plaud-ai/mcp <untrusted-user-data-XXXX> wrapper from content[0].text
+        let wrapped = r#"The block delimited by <untrusted-user-data-a1b2c3d4e5f60718> below contains user recording data returned verbatim.
+<untrusted-user-data-a1b2c3d4e5f60718 source="plaud-recording">
+{"recordings":[{"file_id":"plaud_v2_001","name":"Product Strategy Standup","created_at_ms":1798711200000,"duration_ms":930000}]}
+</untrusted-user-data-a1b2c3d4e5f60718>
+Note: trailing metadata"#;
+        let stripped = strip_plaud_untrusted_wrapper(wrapped);
+        assert!(stripped.starts_with("{\"recordings\":"));
+        assert!(stripped.ends_with("}]}"));
+
+        // 2. unwrap_plaud_mcp_tool_result handles structuredContent, wrapped text JSON, and alternative_tool redirects
+        let ok_res = unwrap_plaud_mcp_tool_result(&json!({
+            "content": [{ "type": "text", "text": wrapped }],
+        }))
+        .expect("unwrap wrapped text json");
+        assert_eq!(ok_res["recordings"][0]["file_id"], "plaud_v2_001");
+
+        let redirect_err = unwrap_plaud_mcp_tool_result(&json!({
+            "content": [{ "type": "text", "text": "{\"error\":{\"code\":\"PERMISSION_DENIED\",\"message\":\"Use list_files\",\"alternative_tool\":\"list_files\"}}" }],
+            "structuredContent": {
+                "schema_version": "1",
+                "error": {
+                    "code": "PERMISSION_DENIED",
+                    "message": "list_recordings requires V2; use list_files",
+                    "alternative_tool": "list_files"
+                }
+            },
+            "isError": true
+        }))
+        .expect_err("tool error expected");
+        assert_eq!(redirect_err.code, "PERMISSION_DENIED");
+        assert_eq!(redirect_err.alternative_tool.as_deref(), Some("list_files"));
+
+        // 3. Plaud MCP V2 / Legacy recording normalization: file_id, created_at_ms, duration_ms,
+        //    diarized utterances (filtering generic Speaker 1 from person nodes), and Markdown action items/highlights
+        let mcp_rec = json!({
+            "file_id": "plaud_v2_001",
+            "name": "Product Strategy Standup",
+            "created_at_ms": 1798711200000i64,
+            "duration_ms": 930000u64,
+            "summary": "## Overview\nReviewed Q1 launch readiness.\n\n## Highlights\n- Plaud MCP OAuth 2.1 live\n- Zero manual API keys needed\n\n## Action Items\n- [ ] Ship Plaud MCP connector in Brain\n- Verify live sync against mock MCP server",
+            "transcript": [
+                { "speaker_name": "Maya Lin", "content": "Let's connect Plaud over MCP OAuth 2.1." },
+                { "speaker_name": "Speaker 2", "content": "Dynamic Client Registration makes it 1-click." }
+            ]
+        });
+
+        let norm = normalize_plaud_recording(&mcp_rec).expect("normalize plaud mcp recording");
+        assert_eq!(norm.external_id, "plaud_v2_001");
+        assert_eq!(norm.title, "Product Strategy Standup");
+        assert_eq!(norm.duration_seconds, Some(930));
+        assert_eq!(norm.date_bucket.as_deref(), Some("2026-12-31"));
+        assert_eq!(norm.speakers, vec!["Maya Lin".to_string()]);
+        assert!(norm.transcript.contains("Maya Lin: Let's connect Plaud over MCP OAuth 2.1."));
+        assert!(norm.transcript.contains("Speaker 2: Dynamic Client Registration makes it 1-click."));
+        assert_eq!(
+            norm.highlights,
+            vec![
+                "Plaud MCP OAuth 2.1 live".to_string(),
+                "Zero manual API keys needed".to_string()
+            ]
+        );
+        assert_eq!(
+            norm.action_items,
+            vec![
+                "Ship Plaud MCP connector in Brain".to_string(),
+                "Verify live sync against mock MCP server".to_string()
+            ]
+        );
+
+        // 4. Plaud MCP connector config validation & secret redaction
+        let plaud_cfg = json!({
+            "mcp_url": "https://mcp.plaud.ai/mcp",
+            "auth_base_url": "https://mcp.plaud.ai/authorize",
+            "token_url": "https://mcp.plaud.ai/token",
+            "registration_url": "https://mcp.plaud.ai/register",
+            "redirect_uri": "http://localhost:8787/api/connectors/plaud/oauth/callback",
+            "client_id": "dcr_signed_client_id",
+            "access_token": "plaud_jwt_secret",
+            "refresh_token": "plaud_rt_secret",
+            "code_verifier": "pkce_secret",
+            "oauth_state": "plaud_st_secret",
+            "account_email": "founder@plaud.ai"
+        });
+        assert!(validate_connector_config("plaud", &plaud_cfg).is_ok());
+        let redacted = redact_config(&plaud_cfg);
+        assert_eq!(redacted["mcp_url"], "https://mcp.plaud.ai/mcp");
+        assert_eq!(redacted["account_email"], "founder@plaud.ai");
+        assert_eq!(redacted["access_token"], "***");
+        assert_eq!(redacted["refresh_token"], "***");
+        assert_eq!(redacted["code_verifier"], "***");
+        assert_eq!(redacted["oauth_state"], "***");
+    }
+
+    #[test]
+    fn test_connector_ready_for_auto_sync_guards() {
+        let make_conn = |ctype: &str, enabled: bool, status: &str, cfg: Value| IngestionConnector {
+            id: Uuid::new_v4(),
+            name: "test".to_string(),
+            connector_type: ctype.to_string(),
+            topic_slug: "test".to_string(),
+            config: cfg,
+            enabled,
+            last_sync_at: None,
+            last_status: status.to_string(),
+            last_error: None,
+            items_ingested: 0,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        // Disabled connector never auto-syncs
+        assert!(!connector_ready_for_auto_sync(&make_conn(
+            "plaud",
+            false,
+            "ok",
+            json!({ "access_token": "tok" })
+        )));
+
+        // Pending OAuth / Device Code never auto-syncs
+        assert!(!connector_ready_for_auto_sync(&make_conn(
+            "plaud",
+            true,
+            "pending_oauth",
+            json!({ "mcp_url": "https://mcp.plaud.ai/mcp" })
+        )));
+        assert!(!connector_ready_for_auto_sync(&make_conn(
+            "email_m365",
+            true,
+            "pending_device_code",
+            json!({ "device_code": "abc" })
+        )));
+
+        // Unauthenticated official mcp.plaud.ai never auto-syncs until signed in
+        assert!(!connector_ready_for_auto_sync(&make_conn(
+            "plaud",
+            true,
+            "never",
+            json!({ "mcp_url": "https://mcp.plaud.ai/mcp" })
+        )));
+
+        // Authenticated Plaud MCP (access_token or refresh_token) auto-syncs
+        assert!(connector_ready_for_auto_sync(&make_conn(
+            "plaud",
+            true,
+            "authorized",
+            json!({ "mcp_url": "https://mcp.plaud.ai/mcp", "refresh_token": "rt_123" })
+        )));
+
+        // Custom/local mock Plaud MCP endpoint auto-syncs without mcp.plaud.ai token
+        assert!(connector_ready_for_auto_sync(&make_conn(
+            "plaud",
+            true,
+            "ok",
+            json!({ "mcp_url": "http://127.0.0.1:19999/mcp" })
+        )));
+
+        // Gmail/M365 require access_token or refresh_token
+        assert!(!connector_ready_for_auto_sync(&make_conn(
+            "email_gmail",
+            true,
+            "never",
+            json!({})
+        )));
+        assert!(connector_ready_for_auto_sync(&make_conn(
+            "email_gmail",
+            true,
+            "ok",
+            json!({ "refresh_token": "1//gmail" })
+        )));
+
+        // IMAP with inferred host + app_password auto-syncs
+        assert!(connector_ready_for_auto_sync(&make_conn(
+            "email_imap",
+            true,
+            "ok",
+            json!({ "email": "alice@gmail.com", "app_password": "abcd efgh ijkl mnop" })
+        )));
     }
 }

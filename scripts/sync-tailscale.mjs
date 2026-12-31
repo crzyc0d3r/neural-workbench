@@ -22,6 +22,7 @@ function parseArgs(argv) {
     localUrl: process.env.BRAIN_URL || 'http://127.0.0.1:8787',
     remoteUrl: '',
     apiKey: process.env.BRAIN_API_KEY || '',
+    full: false,
     dryRun: false,
     includeSubagents: false,
   };
@@ -30,6 +31,7 @@ function parseArgs(argv) {
     if (a === '--url' && argv[i + 1]) opts.localUrl = argv[++i];
     else if (a === '--remote-url' && argv[i + 1]) opts.remoteUrl = argv[++i];
     else if (a === '--api-key' && argv[i + 1]) opts.apiKey = argv[++i];
+    else if (a === '--full') opts.full = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--include-subagents') opts.includeSubagents = true;
   }
@@ -69,6 +71,7 @@ function main() {
   console.error(`[sync-tailscale] Harvesting local host (${selfHost}) -> ${opts.localUrl}...`);
   const localArgs = [HARVESTER_PATH, '--url', opts.localUrl];
   if (opts.apiKey) localArgs.push('--api-key', opts.apiKey);
+  if (opts.full) localArgs.push('--full');
   if (opts.dryRun) localArgs.push('--dry-run');
   if (opts.includeSubagents) localArgs.push('--include-subagents');
 
@@ -100,6 +103,7 @@ function main() {
       console.error(`[sync-tailscale] Trying SSH sync on online peer ${host} (${peer.OS})...`);
       const remoteFlags = [`--url`, remoteBrainUrl, `--host`, host];
       if (opts.apiKey) remoteFlags.push('--api-key', opts.apiKey);
+      if (opts.full) remoteFlags.push('--full');
       if (opts.dryRun) remoteFlags.push('--dry-run');
       if (opts.includeSubagents) remoteFlags.push('--include-subagents');
 

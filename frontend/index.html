@@ -1,9 +1,18 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Brain — Neural Memory Workbench</title>
+    <title>Brain — Cross-Agent Memory &amp; Code Studio</title>
+    <script>
+      try {
+        var t = localStorage.getItem('brain_theme_mode');
+        var mode = t === 'dark' ? 'dark' : 'light';
+        document.documentElement.dataset.theme = mode;
+        document.documentElement.classList.toggle('dark', mode === 'dark');
+        document.documentElement.style.colorScheme = mode;
+      } catch (e) {}
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -11,7 +20,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#090d16] text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
+  <body class="ui-canvas antialiased selection:bg-indigo-500/20">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -4,8 +4,14 @@ import type {
   AuthMeResponse,
   CodeFileResponse,
   CodeSearchResponse,
+  ConnectorOAuthDefaultsDto,
   CreateApiKeyResponse,
+  DashboardResponse,
   EntityInput,
+  GmailOAuthExchangeRequest,
+  GmailOAuthExchangeResponse,
+  GmailOAuthStartRequest,
+  GmailOAuthStartResponse,
   GraphNodeDetailResponse,
   GraphResponse,
   HandoffInput,
@@ -16,7 +22,16 @@ import type {
   IngestionConnectorDto,
   IngestionRunDto,
   LoginResponse,
+  M365DevicePollResponse,
+  M365DeviceStartRequest,
+  M365DeviceStartResponse,
+  M365OAuthStartRequest,
+  M365OAuthStartResponse,
   MemoryDto,
+  PlaudOAuthExchangeRequest,
+  PlaudOAuthExchangeResponse,
+  PlaudOAuthStartRequest,
+  PlaudOAuthStartResponse,
   ProjectDetailResponse,
   ProjectDto,
   PullWorkspaceResponse,
@@ -36,8 +51,17 @@ import type {
   ThreadDto,
   TimelineResponse,
   TopicDto,
+  UpdateConnectorRequest,
+  UpdateWorkflowRequest,
+  CreateWorkflowRequest,
+  TestWorkflowStepRequest,
+  TestWorkflowStepResponse,
+  WorkflowDbConnectionDto,
   WorkflowDto,
   WorkflowGraphSpec,
+  WorkflowModelProviderDto,
+  WorkflowProvidersCatalogResponse,
+  WorkflowTemplateDto,
   WorkspaceDetailResponse,
   WorkspaceDto,
   WorkspaceFileDto,
@@ -114,7 +138,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
 
   if (res.status === 401) {
-    if (onUnauthorizedCallback && !path.startsWith('/api/auth/')) {
+    const wwwAuth = (res.headers.get('www-authenticate') || '').toLowerCase();
+    if (
+      onUnauthorizedCallback &&
+      !path.startsWith('/api/auth/') &&
+      !path.startsWith('/api/connectors/') &&
+      wwwAuth.includes('realm="brain"')
+    ) {
       onUnauthorizedCallback();
     }
   }
@@ -227,9 +257,45 @@ export const api = {
     });
   },
 
-  // Status & Health
+  // Status, Health & Executive Dashboard
   async getStatus(): Promise<StatusResponse> {
     return request<StatusResponse>('/api/status');
+  },
+
+  async getDashboard(): Promise<DashboardResponse> {
+    const res = await request<DashboardResponse>('/api/dashboard');
+    const digest = res.digest || {
+      headline: '',
+      total_memories: 0,
+      memories_last_7d: 0,
+      active_threads_count: 0,
+      active_goals: [],
+      recent_decisions: [],
+      open_action_items: [],
+      memory_types: [],
+    };
+    return {
+      digest: {
+        headline: digest.headline || '',
+        total_memories: digest.total_memories ?? 0,
+        memories_last_7d: digest.memories_last_7d ?? 0,
+        active_threads_count: digest.active_threads_count ?? 0,
+        active_goals: Array.isArray(digest.active_goals) ? digest.active_goals : [],
+        recent_decisions: Array.isArray(digest.recent_decisions) ? digest.recent_decisions : [],
+        open_action_items: Array.isArray(digest.open_action_items) ? digest.open_action_items : [],
+        memory_types: Array.isArray(digest.memory_types) ? digest.memory_types : [],
+      },
+      continue_threads: Array.isArray(res.continue_threads)
+        ? res.continue_threads.map(normalizeThread)
+        : [],
+      projects: Array.isArray(res.projects) ? res.projects : [],
+      recent_workspaces: Array.isArray(res.recent_workspaces) ? res.recent_workspaces : [],
+      workflows_count: res.workflows_count ?? 0,
+      upcoming_schedules: Array.isArray(res.upcoming_schedules) ? res.upcoming_schedules : [],
+      recent_runs: Array.isArray(res.recent_runs) ? res.recent_runs : [],
+      connectors: Array.isArray(res.connectors) ? res.connectors : [],
+      recent_activity: Array.isArray(res.recent_activity) ? res.recent_activity : [],
+    };
   },
 
   // Graph
@@ -646,14 +712,7 @@ export const api = {
     return Array.isArray(res) ? res : res.workflows || [];
   },
 
-  async createWorkflow(payload: {
-    name: string;
-    description?: string;
-    project_id?: string;
-    workspace_id?: string;
-    graph_spec: WorkflowGraphSpec;
-    is_active?: boolean;
-  }): Promise<WorkflowDto> {
+  async createWorkflow(payload: CreateWorkflowRequest): Promise<WorkflowDto> {
     return request<WorkflowDto>('/api/workflows', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -664,8 +723,201 @@ export const api = {
     return request<WorkflowDto>(`/api/workflows/${encodeURIComponent(id)}`);
   },
 
+  async updateWorkflow(id: string, payload: UpdateWorkflowRequest): Promise<WorkflowDto> {
+    return request<WorkflowDto>(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
   async deleteWorkflow(id: string): Promise<void> {
     await request<void>(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async bulkDeleteWorkflows(ids: string[]): Promise<{ deleted_count: number }> {
+    const res = await request<{ deleted_count?: number }>('/api/workflows/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
+    return { deleted_count: res?.deleted_count ?? 0 };
+  },
+
+  async testWorkflowStep(payload: TestWorkflowStepRequest): Promise<TestWorkflowStepResponse> {
+    const res = await request<Partial<TestWorkflowStepResponse>>('/api/workflows/test-step', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return {
+      ok: Boolean(res?.ok),
+      duration_ms: res?.duration_ms ?? 0,
+      output: res?.output && typeof res.output === 'object' ? res.output : {},
+      logs: res?.logs || '',
+      resolved_config: res?.resolved_config,
+      error: res?.error ?? null,
+    };
+  },
+
+  // Workflow Model Providers, Local Servers & CLI Agents
+  async getWorkflowProvidersCatalog(): Promise<WorkflowProvidersCatalogResponse> {
+    const res = await request<Partial<WorkflowProvidersCatalogResponse>>('/api/workflow-providers');
+    return {
+      providers: Array.isArray(res?.providers)
+        ? res.providers.map((p) => ({
+            ...p,
+            models: Array.isArray(p.models) ? p.models : [],
+            has_api_key: Boolean(p.has_api_key),
+            enabled: p.enabled ?? true,
+            is_default: Boolean(p.is_default),
+            base_url: p.base_url || '',
+            default_model: p.default_model || '',
+            cli_command: p.cli_command || '',
+            cli_args: Array.isArray(p.cli_args) ? p.cli_args : [],
+          }))
+        : [],
+      env_providers: Array.isArray(res?.env_providers) ? res.env_providers : [],
+      local_servers: Array.isArray(res?.local_servers)
+        ? res.local_servers.map((s) => {
+            const kind = s.kind || s.provider_kind || 'openai_compatible';
+            const name = s.name || s.label || kind;
+            return {
+              ...s,
+              kind,
+              name,
+              provider_kind: kind,
+              label: name,
+              reachable: Boolean(s.reachable),
+              models: Array.isArray(s.models) ? s.models : [],
+            };
+          })
+        : [],
+      detected_clis: Array.isArray(res?.detected_clis)
+        ? res.detected_clis.map((c) => ({
+            ...c,
+            installed: Boolean(c.installed),
+            binary_path: c.binary_path ?? c.path ?? null,
+            path: c.path ?? c.binary_path ?? null,
+          }))
+        : [],
+      provider_kinds: Array.isArray(res?.provider_kinds) ? res.provider_kinds : undefined,
+    };
+  },
+
+  async createWorkflowProvider(payload: Record<string, unknown>): Promise<WorkflowModelProviderDto> {
+    const res = await request<WorkflowModelProviderDto | { provider: WorkflowModelProviderDto }>(
+      '/api/workflow-providers',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+    return 'provider' in res && res.provider ? res.provider : (res as WorkflowModelProviderDto);
+  },
+
+  async updateWorkflowProvider(id: string, payload: Record<string, unknown>): Promise<WorkflowModelProviderDto> {
+    const res = await request<WorkflowModelProviderDto | { provider: WorkflowModelProviderDto }>(
+      `/api/workflow-providers/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    );
+    return 'provider' in res && res.provider ? res.provider : (res as WorkflowModelProviderDto);
+  },
+
+  async deleteWorkflowProvider(id: string): Promise<void> {
+    await request<void>(`/api/workflow-providers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async discoverWorkflowProviderModels(payload: {
+    provider_id?: string;
+    provider_kind?: string;
+    base_url?: string;
+    api_key?: string;
+  }): Promise<{ ok: boolean; models: string[]; latency_ms: number; message: string }> {
+    const res = await request<{ ok?: boolean; models?: string[]; latency_ms?: number; message?: string }>(
+      '/api/workflow-providers/discover',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+    return {
+      ok: Boolean(res?.ok),
+      models: Array.isArray(res?.models) ? res.models : [],
+      latency_ms: res?.latency_ms ?? 0,
+      message: res?.message || '',
+    };
+  },
+
+  // Workflow Database Connections
+  async listWorkflowDbConnections(): Promise<WorkflowDbConnectionDto[]> {
+    const res = await request<{ connections?: WorkflowDbConnectionDto[] } | WorkflowDbConnectionDto[]>(
+      '/api/workflow-db-connections',
+    );
+    return Array.isArray(res) ? res : res.connections || [];
+  },
+
+  async createWorkflowDbConnection(payload: Record<string, unknown>): Promise<WorkflowDbConnectionDto> {
+    const res = await request<WorkflowDbConnectionDto | { connection: WorkflowDbConnectionDto }>(
+      '/api/workflow-db-connections',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+    return 'connection' in res && res.connection ? res.connection : (res as WorkflowDbConnectionDto);
+  },
+
+  async updateWorkflowDbConnection(id: string, payload: Record<string, unknown>): Promise<WorkflowDbConnectionDto> {
+    const res = await request<WorkflowDbConnectionDto | { connection: WorkflowDbConnectionDto }>(
+      `/api/workflow-db-connections/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    );
+    return 'connection' in res && res.connection ? res.connection : (res as WorkflowDbConnectionDto);
+  },
+
+  async deleteWorkflowDbConnection(id: string): Promise<void> {
+    await request<void>(`/api/workflow-db-connections/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async testWorkflowDbConnection(
+    payload: Record<string, unknown>,
+  ): Promise<{ ok: boolean; message: string; sample?: unknown }> {
+    const res = await request<{ ok?: boolean; message?: string; sample?: unknown }>(
+      '/api/workflow-db-connections/test',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+    return { ok: Boolean(res?.ok), message: res?.message || '', sample: res?.sample };
+  },
+
+  // Custom (user-saved) Workflow Templates
+  async listCustomWorkflowTemplates(): Promise<WorkflowTemplateDto[]> {
+    const res = await request<{ templates?: WorkflowTemplateDto[] } | WorkflowTemplateDto[]>(
+      '/api/workflow-templates',
+    );
+    const list = Array.isArray(res) ? res : res.templates || [];
+    return list.map((t) => ({
+      ...t,
+      category: t.category || 'custom',
+      badge: t.badge || '',
+      tagline: t.tagline || '',
+      description: t.description || '',
+      is_builtin: Boolean(t.is_builtin),
+      required_capabilities: Array.isArray(t.required_capabilities) ? t.required_capabilities : [],
+      graph_spec: {
+        ...(t.graph_spec || {}),
+        nodes: Array.isArray(t.graph_spec?.nodes) ? t.graph_spec.nodes : [],
+        edges: Array.isArray(t.graph_spec?.edges) ? t.graph_spec.edges : [],
+      },
+    }));
+  },
+
+  async createCustomWorkflowTemplate(
+    payload: Partial<WorkflowTemplateDto> & { name: string; graph_spec: WorkflowGraphSpec },
+  ): Promise<WorkflowTemplateDto> {
+    const res = await request<WorkflowTemplateDto | { template: WorkflowTemplateDto }>('/api/workflow-templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return 'template' in res && res.template ? res.template : (res as WorkflowTemplateDto);
+  },
+
+  async deleteCustomWorkflowTemplate(id: string): Promise<void> {
+    await request<void>(`/api/workflow-templates/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   },
@@ -778,8 +1030,26 @@ export const api = {
 
   // R4: Ingestion Connectors & Typed Memory Ingestion
   async listConnectors(): Promise<IngestionConnectorDto[]> {
-    const res = await request<{ connectors?: IngestionConnectorDto[] } | IngestionConnectorDto[]>('/api/connectors');
+    const res = await request<
+      { connectors?: IngestionConnectorDto[]; oauth_defaults?: ConnectorOAuthDefaultsDto } | IngestionConnectorDto[]
+    >('/api/connectors');
     return Array.isArray(res) ? res : res.connectors || [];
+  },
+
+  async getConnectorOAuthDefaults(): Promise<ConnectorOAuthDefaultsDto> {
+    const res = await request<
+      { connectors?: IngestionConnectorDto[]; oauth_defaults?: ConnectorOAuthDefaultsDto } | IngestionConnectorDto[]
+    >('/api/connectors');
+    if (!Array.isArray(res) && res.oauth_defaults) {
+      return {
+        google_client_id_configured: Boolean(res.oauth_defaults.google_client_id_configured),
+        m365_client_id_configured: res.oauth_defaults.m365_client_id_configured ?? true,
+      };
+    }
+    return {
+      google_client_id_configured: false,
+      m365_client_id_configured: true,
+    };
   },
 
   async createConnector(payload: {
@@ -797,12 +1067,7 @@ export const api = {
 
   async updateConnector(
     id: string,
-    payload: Partial<{
-      name: string;
-      topic_slug: string;
-      config: Record<string, unknown>;
-      enabled: boolean;
-    }>,
+    payload: UpdateConnectorRequest,
   ): Promise<IngestionConnectorDto> {
     return request<IngestionConnectorDto>(`/api/connectors/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -870,6 +1135,58 @@ export const api = {
     workspace_id?: string;
   }): Promise<IngestResponse> {
     return request<IngestResponse>('/api/ingest/mcp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Microsoft 365 Email OAuth 2.0 & Device Code Connector
+  async startM365OAuth(payload: M365OAuthStartRequest): Promise<M365OAuthStartResponse> {
+    return request<M365OAuthStartResponse>('/api/connectors/m365/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async startM365DeviceCode(payload: M365DeviceStartRequest): Promise<M365DeviceStartResponse> {
+    return request<M365DeviceStartResponse>('/api/connectors/m365/device/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async pollM365DeviceCode(connectorId: string): Promise<M365DevicePollResponse> {
+    return request<M365DevicePollResponse>('/api/connectors/m365/device/poll', {
+      method: 'POST',
+      body: JSON.stringify({ connector_id: connectorId }),
+    });
+  },
+
+  // Google / Gmail OAuth 2.0 Connector
+  async startGmailOAuth(payload: GmailOAuthStartRequest = {}): Promise<GmailOAuthStartResponse> {
+    return request<GmailOAuthStartResponse>('/api/connectors/gmail/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async exchangeGmailOAuth(payload: GmailOAuthExchangeRequest): Promise<GmailOAuthExchangeResponse> {
+    return request<GmailOAuthExchangeResponse>('/api/connectors/gmail/oauth/exchange', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Plaud MCP OAuth 2.1 (Dynamic Client Registration + PKCE) Connector
+  async startPlaudOAuth(payload: PlaudOAuthStartRequest = {}): Promise<PlaudOAuthStartResponse> {
+    return request<PlaudOAuthStartResponse>('/api/connectors/plaud/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async exchangePlaudOAuth(payload: PlaudOAuthExchangeRequest): Promise<PlaudOAuthExchangeResponse> {
+    return request<PlaudOAuthExchangeResponse>('/api/connectors/plaud/oauth/exchange', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

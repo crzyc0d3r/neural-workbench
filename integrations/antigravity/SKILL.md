@@ -21,10 +21,12 @@ Execute the following **3-Phase Mandatory Memory Loop** on every substantive use
 
 1. **Continuing a topic, project, or switching from another agent** (e.g., *"continue what I discussed in Claude/ChatGPT/Grok"*, *"pick up where we left off"*, or any returning topic):
    - Call `memory_resume` with the relevant `topic`, `thread_id`, `date` (`YYYY-MM-DD`), or `query`, and set `target_agent: "antigravity"`.
-2. **Answering a factual, historical, architectural, or project question**:
-   - Call `memory_recall` with a focused semantic `query` (plus optional `topic`, `agent`, `date_from`, `date_to`).
-3. **Exploring connected entities, decisions, or chronological history**:
-   - Call `memory_graph_query` (1–3 hop graph traversal) or `memory_list_timeline`.
+2. **Answering a factual, historical, architectural, meeting, email, or project question**:
+   - Call `memory_recall` with a focused semantic `query` (plus optional `topic`, `agent`, `date_from`, `date_to`, and `memory_type`: `"conversation" | "plaud" | "email" | "mcp" | "code" | "agent_run" | "note"`).
+   - Pass `memory_type: "plaud"` to search Plaud MCP voice recordings, meeting transcripts, summaries, highlights, and action items; `memory_type: "email"` for synced Microsoft 365 / Gmail / IMAP emails; or `memory_type: "mcp"` for external MCP sources.
+3. **Exploring connected entities, decisions, chronological history, or cross-Spark uncommitted code**:
+   - Call `memory_graph_query` (1–3 hop graph traversal) or `memory_list_timeline` (supports `memory_type` filter).
+   - Call `workspace_list`, `workspace_sync_status`, `code_graph_query`, `code_get_file`, or `code_get_symbol` to inspect uncommitted workspaces and AST symbols synced across `spark-54b2`, `spark-7df1`, and `MOAB` with zero disk I/O.
 
 If multiple threads exist for a topic, inspect `memory_list_timeline` or the returned `thread_id` so you continue the right thread rather than creating duplicates.
 
@@ -86,14 +88,19 @@ If the user says **`"off the record"`**, **`"[private]"`**, or **`"don't store t
 
 ---
 
-## Available Brain MCP Tools
+## Available Brain MCP Tools (12 Tools)
 
 | Tool | Purpose |
 | :--- | :--- |
 | `memory_resume` | One-call cross-agent handoff brief (`current_goal`, `key_decisions`, `open_next_steps`, recent turns, graph context) |
-| `memory_recall` | Hybrid DiskANN vector + FTS keyword + graph neighborhood search |
+| `memory_recall` | Hybrid DiskANN vector + FTS keyword + graph search (filterable by `memory_type`: `"conversation"`, `"plaud"`, `"email"`, `"mcp"`, `"code"`) |
 | `memory_store_turn` | Fast non-blocking write of a conversation turn, rolling handoff, entities & relations |
 | `memory_update_handoff` | Update rolling handoff metadata on an existing thread |
 | `memory_graph_query` | Multi-hop (1–3 hops) knowledge graph traversal with evidence memories |
-| `memory_list_timeline` | Chronological listing of dates, topics, and threads |
+| `memory_list_timeline` | Chronological listing of dates, topics, and threads (supports `memory_type` filter) |
 | `memory_manage` | Pin/unpin, toggle privacy, update, delete, or merge threads |
+| `workspace_list` | List code projects and uncommitted per-machine workspaces (`spark-54b2`, `spark-7df1`, `MOAB`) |
+| `workspace_sync_status` | Inspect latest uncommitted snapshot & file/symbol counts for a workspace |
+| `code_graph_query` | Query cross-machine AST code symbols, functions, structs, and import/call dependencies |
+| `code_get_file` | Read synced/uncommitted file content + parsed AST symbols directly from Brain's code graph |
+| `code_get_symbol` | Fetch exact symbol definitions, signatures, and line ranges across synced workspaces |

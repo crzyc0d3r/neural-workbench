@@ -30,9 +30,33 @@ services:
         condition: service_healthy
     ports:
       - "${BRAIN_BIND_HOST:-127.0.0.1}:${BRAIN_PORT:-8787}:8787"
+    # Lets workflows reach host-local model servers (Ollama/vLLM/LM Studio/llama.cpp)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - brain_models:/app/models
+      # Host-installed CLI agents (e.g. ~/.local/bin/claude, an absolute symlink into
+      # ~/.local/share) are mounted at the SAME path so symlinks resolve; their auth
+      # config is shared so headless `claude -p` works inside the container.
+      - ${HOME:-/tmp}/.local:${HOME:-/tmp}/.local:ro
+      - ${HOME:-/tmp}/.claude:${HOME:-/tmp}/.claude
+      - ${HOME:-/tmp}/.claude.json:${HOME:-/tmp}/.claude.json
+      # Host ollama CLI binary (server itself is reached via host.docker.internal)
+      - /usr/local/bin:/host-usr-local-bin:ro
     environment:
+      HOST_HOME: ${HOME:-/tmp}
+      OLLAMA_HOST: ${OLLAMA_HOST:-}
+      # Optional workflow model-provider / search API keys
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      XAI_API_KEY: ${XAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      BRAVE_API_KEY: ${BRAVE_API_KEY:-}
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-brain}:${POSTGRES_PASSWORD:-brain_secret_change_me}@db:5432/${POSTGRES_DB:-brain}}
       DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-20}
       BRAIN_PORT: "8787"

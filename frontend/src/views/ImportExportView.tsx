@@ -15,7 +15,7 @@ import { api } from '../lib/api';
 import { KNOWN_AGENTS } from '../lib/agents';
 import type { ImportFormat, ImportResponse } from '../types/api';
 
-interface ImportExportViewProps {
+export interface ImportExportViewProps {
   onNotify: (kind: 'success' | 'error' | 'info', message: string) => void;
   onDataMutated: () => void;
 }
@@ -109,7 +109,6 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
         try {
           payloadData = JSON.parse(rawContent) as Record<string, unknown> | unknown[];
         } catch {
-          // Send raw string if backend parses string payloads too
           payloadData = rawContent;
         }
       }
@@ -172,32 +171,35 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
       );
       onDataMutated();
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Restore failed (ensure valid Brain JSON)');
+      onNotify(
+        'error',
+        err instanceof Error ? err.message : 'Restore failed (ensure valid Brain JSON)',
+      );
     } finally {
       setRestoring(false);
     }
   };
 
   return (
-    <div className="flex flex-col h-full overflow-hidden">
-      <header className="shrink-0 border-b border-slate-800/80 bg-[#0c111d]/90 px-4 lg:px-6 py-3.5">
-        <div className="pl-10 lg:pl-0">
-          <h1 className="text-sm font-semibold text-slate-100">Import, Export & Backup</h1>
-          <p className="text-[11px] text-slate-400">
+    <div className="flex flex-col h-full overflow-hidden ui-canvas">
+      <header className="shrink-0 border-b ui-divider bg-[var(--bg-surface)] px-4 lg:px-6 py-3.5">
+        <div className="pl-9 lg:pl-0">
+          <h1 className="text-sm font-semibold text-[var(--text-primary)]">
+            Import, Export & Backup
+          </h1>
+          <p className="text-xs text-[var(--text-muted)]">
             Ingest ChatGPT, Claude, Grok, or Markdown archives and manage full Brain snapshots
           </p>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 lg:p-6">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
         <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Left: Importer */}
-          <section className="lg:col-span-8 rounded-2xl bg-[#111827] border border-slate-800/90 p-5 space-y-5">
+          <section className="lg:col-span-8 ui-card p-5 sm:p-6 space-y-5">
             <div>
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                1. Import Conversations or Notes
-              </h2>
-              <p className="text-[11px] text-slate-500 mt-0.5">
+              <h2 className="ui-section-title">1. Import Conversations or Notes</h2>
+              <p className="text-xs text-[var(--text-muted)] mt-1">
                 Auto-parses conversation trees, preserves timestamps & agent provenance, and queues
                 embeddings asynchronously.
               </p>
@@ -210,14 +212,16 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
                   key={opt.id}
                   type="button"
                   onClick={() => setFormat(opt.id)}
-                  className={`rounded-xl border px-3 py-2 text-left transition-all cursor-pointer ${
+                  className={`rounded-xl border px-3 py-2.5 text-left transition-all cursor-pointer ${
                     format === opt.id
-                      ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-100'
-                      : 'bg-[#090d16] border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                      ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]'
+                      : 'bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <div className="text-xs font-semibold">{opt.label}</div>
-                  <div className="text-[10px] text-slate-500 truncate mt-0.5">{opt.hint}</div>
+                  <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                    {opt.hint}
+                  </div>
                 </button>
               ))}
             </div>
@@ -231,10 +235,10 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
               onDragLeave={() => setDragActive(false)}
               onDrop={handleDrop}
               onClick={() => fileInputRef.current?.click()}
-              className={`rounded-2xl border-2 border-dashed p-6 text-center transition-all cursor-pointer ${
+              className={`rounded-xl border-2 border-dashed p-6 text-center transition-all cursor-pointer ${
                 dragActive
-                  ? 'border-cyan-400 bg-cyan-500/10'
-                  : 'border-slate-700/80 hover:border-slate-600 bg-[#090d16]/70'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                  : 'border-[var(--border-strong)] hover:border-[var(--accent)] bg-[var(--bg-subtle)]/70'
               }`}
             >
               <input
@@ -247,24 +251,26 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
                   if (file) readFile(file);
                 }}
               />
-              <Upload className="h-7 w-7 text-cyan-400 mx-auto mb-2" />
-              <div className="text-xs font-medium text-slate-200">
+              <Upload className="h-7 w-7 text-[var(--accent)] mx-auto mb-2" />
+              <div className="text-xs font-medium text-[var(--text-primary)]">
                 {fileName ? (
-                  <span className="text-cyan-300 font-mono">{fileName}</span>
+                  <span className="text-[var(--accent)] font-mono font-semibold">{fileName}</span>
                 ) : (
                   'Drag & drop conversations.json, export JSON, or Markdown here'
                 )}
               </div>
-              <p className="text-[11px] text-slate-500 mt-1">
-                or click to browse local files ({rawContent ? `${(rawContent.length / 1024).toFixed(1)} KB loaded` : 'JSON / MD / TXT'})
+              <p className="text-xs text-[var(--text-muted)] mt-1">
+                or click to browse local files (
+                {rawContent
+                  ? `${(rawContent.length / 1024).toFixed(1)} KB loaded`
+                  : 'JSON / MD / TXT'}
+                )
               </p>
             </div>
 
             {/* Paste Area */}
             <div>
-              <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
-                Or Paste Raw Payload
-              </label>
+              <label className="ui-label">Or Paste Raw Payload</label>
               <textarea
                 rows={6}
                 value={rawContent}
@@ -277,32 +283,28 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
                     ? '# Meeting Notes\n\n- Decision: Move to pgvectorscale DiskANN...'
                     : 'Paste ChatGPT conversations.json, Claude JSON, Grok JSON, or Brain backup JSON...'
                 }
-                className="w-full rounded-xl bg-[#090d16] border border-slate-800 focus:border-cyan-500/60 focus:outline-none px-3 py-2.5 text-xs font-mono text-slate-200 leading-relaxed"
+                className="ui-textarea !text-xs font-mono leading-relaxed"
               />
             </div>
 
             {/* Optional overrides */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  Default Topic (optional)
-                </label>
+                <label className="ui-label">Default Topic (optional)</label>
                 <input
                   type="text"
                   value={defaultTopic}
                   onChange={(e) => setDefaultTopic(e.target.value)}
                   placeholder="e.g. imported-chats"
-                  className="w-full rounded-lg bg-[#090d16] border border-slate-800 px-3 py-2 text-xs text-slate-100"
+                  className="ui-input"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  Override Source Agent (optional)
-                </label>
+                <label className="ui-label">Override Source Agent (optional)</label>
                 <select
                   value={sourceAgent}
                   onChange={(e) => setSourceAgent(e.target.value)}
-                  className="w-full rounded-lg bg-[#090d16] border border-slate-800 px-3 py-2 text-xs text-slate-100"
+                  className="ui-select"
                 >
                   <option value="">Auto from format</option>
                   {KNOWN_AGENTS.map((a) => (
@@ -315,42 +317,42 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
             </div>
 
             {importError && (
-              <div className="flex items-center gap-2 rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-300">
+              <div className="flex items-center gap-2 rounded-lg bg-[var(--danger-soft)] border border-[var(--danger-border)] px-3.5 py-2.5 text-xs text-[var(--danger)]">
                 <AlertCircle className="h-4 w-4 shrink-0" />
                 <span>{importError}</span>
               </div>
             )}
 
             {importResult && (
-              <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-4 space-y-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+              <div className="rounded-xl bg-[var(--success-soft)] border border-[var(--success-border)] p-4 space-y-2.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--success)]">
                   <CheckCircle2 className="h-4 w-4" />
                   <span>Import Completed in {importResult.duration_ms}ms</span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-                  <div className="rounded-lg bg-[#090d16]/70 px-3 py-2">
-                    <div className="text-base font-bold text-slate-100">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="ui-card px-3 py-2">
+                    <div className="text-base font-semibold text-[var(--text-primary)]">
                       {importResult.threads_created}
                     </div>
-                    <div className="text-[10px] text-slate-400">Threads</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Threads</div>
                   </div>
-                  <div className="rounded-lg bg-[#090d16]/70 px-3 py-2">
-                    <div className="text-base font-bold text-slate-100">
+                  <div className="ui-card px-3 py-2">
+                    <div className="text-base font-semibold text-[var(--text-primary)]">
                       {importResult.memories_created}
                     </div>
-                    <div className="text-[10px] text-slate-400">Memories</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Memories</div>
                   </div>
-                  <div className="rounded-lg bg-[#090d16]/70 px-3 py-2">
-                    <div className="text-base font-bold text-slate-100">
+                  <div className="ui-card px-3 py-2">
+                    <div className="text-base font-semibold text-[var(--text-primary)]">
                       {importResult.nodes_created}
                     </div>
-                    <div className="text-[10px] text-slate-400">Graph Nodes</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Graph Nodes</div>
                   </div>
-                  <div className="rounded-lg bg-[#090d16]/70 px-3 py-2">
-                    <div className="text-base font-bold text-slate-100">
+                  <div className="ui-card px-3 py-2">
+                    <div className="text-base font-semibold text-[var(--text-primary)]">
                       {importResult.edges_created}
                     </div>
-                    <div className="text-[10px] text-slate-400">Graph Edges</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Graph Edges</div>
                   </div>
                 </div>
               </div>
@@ -366,7 +368,7 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
                     setImportResult(null);
                     setImportError(null);
                   }}
-                  className="px-3 py-2 rounded-lg text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                  className="ui-btn-secondary"
                 >
                   Clear
                 </button>
@@ -375,7 +377,7 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
                 type="button"
                 disabled={importing || !rawContent.trim()}
                 onClick={handleImport}
-                className="inline-flex items-center gap-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-semibold text-xs px-5 py-2.5 cursor-pointer"
+                className="ui-btn-primary !px-5"
               >
                 {importing ? (
                   <>
@@ -394,25 +396,23 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
 
           {/* Right: Full Backup & Restore */}
           <section className="lg:col-span-4 space-y-5">
-            <div className="rounded-2xl bg-[#111827] border border-slate-800/90 p-5 space-y-4">
+            <div className="ui-card p-5 space-y-4">
               <div>
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  2. Full Backup Export
-                </h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
+                <h2 className="ui-section-title">2. Full Backup Export</h2>
+                <p className="text-xs text-[var(--text-muted)] mt-1">
                   Download a portable snapshot of all topics, threads, memories, and graph
                   knowledge.
                 </p>
               </div>
 
-              <label className="flex items-center gap-2 rounded-xl bg-[#090d16]/80 border border-slate-800/80 px-3 py-2 text-xs text-slate-300 cursor-pointer select-none">
+              <label className="flex items-center gap-2 ui-subtle px-3 py-2.5 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={includePrivateExport}
                   onChange={(e) => setIncludePrivateExport(e.target.checked)}
-                  className="rounded border-slate-700 bg-slate-900 text-rose-400 focus:ring-rose-500/30"
+                  className="rounded border-[var(--border-strong)] text-rose-500"
                 />
-                <Lock className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                <Lock className="h-3.5 w-3.5 text-rose-500 shrink-0" />
                 <span>Include private memories in export</span>
               </label>
 
@@ -421,23 +421,25 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
                   type="button"
                   disabled={exportingFormat !== null}
                   onClick={() => void handleExport('json')}
-                  className="w-full flex items-center justify-between gap-3 rounded-xl bg-[#090d16] hover:bg-slate-800/80 border border-slate-800 hover:border-cyan-500/35 p-3.5 transition-all cursor-pointer text-left"
+                  className="w-full flex items-center justify-between gap-3 ui-subtle hover:border-[var(--accent-border)] p-3.5 transition-all cursor-pointer text-left"
                 >
                   <div className="flex items-center gap-3">
-                    <div className="h-9 w-9 rounded-lg bg-cyan-500/12 border border-cyan-400/30 flex items-center justify-center">
-                      <FileJson className="h-4 w-4 text-cyan-300" />
+                    <div className="h-9 w-9 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center">
+                      <FileJson className="h-4 w-4 text-[var(--accent)]" />
                     </div>
                     <div>
-                      <div className="text-xs font-semibold text-slate-100">Export Brain JSON</div>
-                      <div className="text-[10px] text-slate-500">
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
+                        Export Brain JSON
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
                         Lossless snapshot for Restore
                       </div>
                     </div>
                   </div>
                   {exportingFormat === 'json' ? (
-                    <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+                    <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
                   ) : (
-                    <Download className="h-4 w-4 text-slate-400" />
+                    <Download className="h-4 w-4 text-[var(--text-muted)]" />
                   )}
                 </button>
 
@@ -445,34 +447,34 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
                   type="button"
                   disabled={exportingFormat !== null}
                   onClick={() => void handleExport('markdown')}
-                  className="w-full flex items-center justify-between gap-3 rounded-xl bg-[#090d16] hover:bg-slate-800/80 border border-slate-800 hover:border-indigo-500/35 p-3.5 transition-all cursor-pointer text-left"
+                  className="w-full flex items-center justify-between gap-3 ui-subtle hover:border-[var(--accent-border)] p-3.5 transition-all cursor-pointer text-left"
                 >
                   <div className="flex items-center gap-3">
-                    <div className="h-9 w-9 rounded-lg bg-indigo-500/12 border border-indigo-400/30 flex items-center justify-center">
-                      <FileText className="h-4 w-4 text-indigo-300" />
+                    <div className="h-9 w-9 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center">
+                      <FileText className="h-4 w-4 text-[var(--accent)]" />
                     </div>
                     <div>
-                      <div className="text-xs font-semibold text-slate-100">Export Markdown</div>
-                      <div className="text-[10px] text-slate-500">
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
+                        Export Markdown
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
                         Human-readable Obsidian/Docs archive
                       </div>
                     </div>
                   </div>
                   {exportingFormat === 'markdown' ? (
-                    <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+                    <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
                   ) : (
-                    <Download className="h-4 w-4 text-slate-400" />
+                    <Download className="h-4 w-4 text-[var(--text-muted)]" />
                   )}
                 </button>
               </div>
             </div>
 
-            <div className="rounded-2xl bg-[#111827] border border-slate-800/90 p-5 space-y-4">
+            <div className="ui-card p-5 space-y-4">
               <div>
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  3. Restore Snapshot
-                </h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
+                <h2 className="ui-section-title">3. Restore Snapshot</h2>
+                <p className="text-xs text-[var(--text-muted)] mt-1">
                   Idempotently restores a Brain JSON backup without duplicating existing records.
                 </p>
               </div>
@@ -493,18 +495,18 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
                 type="button"
                 disabled={restoring}
                 onClick={() => restoreInputRef.current?.click()}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-xs py-2.5 transition-colors cursor-pointer"
+                className="ui-btn-secondary w-full !py-2.5"
               >
                 {restoring ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
                 ) : (
-                  <RotateCcw className="h-4 w-4 text-cyan-300" />
+                  <RotateCcw className="h-4 w-4 text-[var(--accent)]" />
                 )}
                 <span>{restoring ? 'Restoring...' : 'Select Brain JSON Snapshot'}</span>
               </button>
 
               {restoreResult && (
-                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-[11px] text-emerald-200 space-y-1">
+                <div className="rounded-xl bg-[var(--success-soft)] border border-[var(--success-border)] p-3 text-xs text-[var(--success)] space-y-1">
                   <div className="font-semibold">Restore Succeeded</div>
                   <div>
                     {restoreResult.threads_created} threads · {restoreResult.memories_created}{' '}
