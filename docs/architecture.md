@@ -2,80 +2,87 @@
 
 [Home](../README.md) · [Quick start](../README.md#quick-start) · [All guides](../README.md#guides)
 
-Neural Workbench keeps vectors, full-text search, conversation history, rolling handoff state, and the knowledge graph in **one PostgreSQL 17 database** fronted by a single compiled Rust binary (`brain-server`). Keeping everything inside one ACID store eliminates dual-database drift between a separate vector store and graph store.
+Neural Workbench runs a Rust server (`brain-server`) in front of **PostgreSQL 17**. The same database holds conversations, search indexes, the knowledge graph, workspace snapshots, workflow runs, and connector state. An agent can save a decision over MCP and another can resume the thread while its vector is still being computed.
 
-![Neural Workbench architecture diagram](architecture.svg)
+![Agents and the web app connect through the Rust server. PostgreSQL makes messages available while their embeddings are pending.](architecture.svg)
+
+## One server, three interfaces
+
+The [Docker build](../Dockerfile) compiles the React workbench and the Rust binary. [Axum](../backend/src/main.rs) serves the built application and all three interfaces on port `8787` by default. The optional Caddy and Cloudflare Tunnel profiles sit in front of this service.
+
+| Interface | Who uses it | Responsibilities |
+| --- | --- | --- |
+| [`/mcp`](mcp-protocol.md) | AI clients, directly or through the stdio bridge | Seven memory tools and five workspace and code tools, plus prompts and resources |
+| [`/api/*`](reference.md) | Web workbench, sync CLI, importers, and other HTTP clients | Read and edit data, sync workspaces, configure connectors, run workflows, and inspect status |
+| [`/ws`](../backend/src/ws.rs) | Web workbench | Stream activity events including `memory_stored`, `memory_embedded`, `workspace_pushed`, and `task_run_completed` |
+
+The [React app](../frontend/src/App.tsx) groups bursts of events before it refreshes active views. It also polls server status every ten seconds. The workflow console fetches run details from the API so you can inspect earlier results after reconnecting.
 
 ## Write path and async indexing
 
-Conversation loops should never stall waiting for embedding inference or external LLM calls.
+1. An agent calls `memory_store_turn`, or a client sends `POST /api/memories`. [The storage layer](../backend/src/core.rs) resolves the topic and thread, locks the thread row with `FOR UPDATE`, and assigns the next `turn_index`. A user message and assistant reply become separate rows.
+2. In the same transaction, Brain saves the messages with `embedding_status = 'pending'`, updates agent provenance and the rolling handoff, and links graph entities and relations. PostgreSQL generates `search_tsv` from the summary and content. Once the transaction commits, keyword search can find the text.
+3. Brain wakes the [background worker](../backend/src/worker.rs) and records and broadcasts `memory_stored`. The client can continue without waiting for model inference.
+4. The worker claims pending memories and graph nodes in batches with `FOR UPDATE SKIP LOCKED`. Before saving a memory vector, it checks the processing state and the row's timestamp against the claim. This prevents a stale result from overwriting a concurrent edit. Successful batches emit `memory_embedded` with memory IDs and the device used.
 
-1. An agent calls `memory_store_turn` (or `POST /api/memories`).
-2. `backend/src/core.rs` opens a PostgreSQL transaction, locks the target thread row (`FOR UPDATE`) to assign monotonic `turn_index` values, upserts the topic and thread provenance (`active_agents`, `last_agent`, rolling `current_goal`, `key_decisions`, `open_next_steps`), inserts the turn rows with `embedding_status = 'pending'`, and deterministically sorts and upserts `graph_nodes` and `graph_edges` to prevent lock-ordering deadlocks.
-3. PostgreSQL automatically computes the stored `search_tsv` `tsvector` column on insert, so keyword search is live immediately.
-4. After commit, the server records an `activity_events` row, broadcasts a JSON event over `/ws`, wakes the Tokio worker via `tokio::sync::Notify`, and returns to the agent immediately.
-5. `backend/src/worker.rs` claims pending rows in batches using `FOR UPDATE SKIP LOCKED`, computes 384-dimensional vectors via local ONNX (`fastembed` `BAAI/bge-small-en-v1.5` by default), writes them back guarded by `WHERE embedding_status = 'processing' AND updated_at = $3` (so concurrent user edits are never overwritten by stale vectors), and emits `memory_embedded`.
-
-A 60-second reaper resets any row stuck in `'processing'` for more than 5 minutes back to `'pending'`. Optional LLM entity extraction (`ENRICHMENT_PROVIDER`) runs in its own independent Tokio task so slow external API calls never stall vector indexing.
+The worker checks for stalled claims every 30 seconds and returns rows in `processing` for over two minutes to `pending`. Provider errors can leave rows in `failed`. Check **Analytics** and `GET /api/status` if keyword results appear before vector results.
 
 ## Database schema and `pgvectorscale` DiskANN
 
-The schema lives in [db/init.sql](../db/init.sql) and is mirrored verbatim in [backend/src/db.rs](../backend/src/db.rs) across 11 tables and 25 canonical indexes.
+Compose initializes a fresh database with [db/init.sql](../db/init.sql). On startup, [db.rs](../backend/src/db.rs) also applies idempotent schema statements to the configured database. The initialization script declares 26 tables and 43 named indexes.
 
-| Table | Role | Key indexes |
+| Area | Tables | What they retain |
 | --- | --- | --- |
-| `topics` | Named topic buckets (`slug`, `color`, `description`) | Unique `slug` |
-| `threads` | Cross-agent conversations organized by `date_bucket` and rolling handoff state | `(date_bucket DESC, topic_id)`, `(date_bucket DESC, updated_at DESC)`, `last_agent` |
-| `memories` | Verbatim turns (`role`, `content`, `source_agent`, `model`, `turn_index`, `pinned`, `is_private`, `embedding`, `search_tsv`) | DiskANN cosine on `embedding`, GIN on `search_tsv`, `(date_bucket DESC, topic_id, source_agent)`, partial pending queue index |
-| `graph_nodes` | Deduplicated entities, topics, agents, projects, decisions, concepts, tools, services | DiskANN cosine on `embedding`, unique `(canonical_name, node_type)`, `mention_count DESC` |
-| `graph_edges` | Directed weighted relationships with `evidence_memory_id` provenance | Unique `(source_id, target_id, relation)`, B-tree on `source_id` and `target_id` |
-| `memory_entities` | Many-to-many evidence links between `memories` and `graph_nodes` | Primary key `(memory_id, node_id)`, B-tree on `node_id` |
-| `api_keys`, `oauth_clients`, `oauth_codes`, `oauth_tokens` | Scoped Bearer keys and OAuth 2.1 PKCE/DCR state | Hashed token/key lookups + expiry indexes |
-| `activity_events` | Append-only telemetry backing `/ws` and Analytics | `created_at DESC` |
+| Conversations | `topics`, `threads`, `memories` | Topic slugs, dated handoffs, ordered messages, source, privacy, tags, text index, and vectors |
+| Knowledge graph | `graph_nodes`, `graph_edges`, `memory_entities` | Entities keyed by canonical name and type, weighted directed relations, and links to supporting memories |
+| Workspaces | `projects`, `workspaces`, `workspace_snapshots`, `workspace_files`, `code_blobs`, `code_symbols` | Snapshot manifests, current file paths, deduplicated contents, symbols, and source ranges |
+| Workflows | `workflows`, `workflow_templates`, `workflow_model_providers`, `workflow_db_connections` | Saved graphs, custom templates, executor settings, and database connections |
+| Execution | `scheduled_tasks`, `task_runs`, `task_run_nodes` | Next trigger times, run state, per-step inputs, outputs, errors, and logs |
+| Connectors | `ingestion_connectors`, `ingestion_runs` | Source settings, synchronization status, and import counts |
+| Access and activity | `api_keys`, `oauth_clients`, `oauth_codes`, `oauth_tokens`, `activity_events` | Scoped credentials, OAuth state, and event history |
 
-### Why `storage_layout = 'plain'` on DiskANN
+### Vector indexes
 
-Both `idx_memories_embedding_diskann` and `idx_graph_nodes_embedding_diskann` are created with:
+Both `idx_memories_embedding_diskann` and `idx_graph_nodes_embedding_diskann` use the same cosine distance operator and storage layout.
 
 ```sql
 USING diskann (embedding vector_cosine_ops) WITH (storage_layout = 'plain')
 ```
 
-`pgvectorscale`'s default `memory_optimized` (SBQ) layout trains its quantizer at index creation time. When an index is created on an empty table and populated incrementally via async `INSERT (NULL) → UPDATE SET embedding = ...`, `storage_layout = 'plain'` preserves 100% top-k recall without requiring periodic `REINDEX` passes.
+The indexes start on empty tables and receive vectors as the worker completes batches. The plain layout avoids training a quantizer against an empty corpus. DiskANN is an approximate nearest-neighbor index. For a separately provisioned PostgreSQL database with `vector` but no `vectorscale`, the server attempts to create HNSW indexes. The bundled Compose initialization script requires both extensions.
 
 ## Hybrid Reciprocal Rank Fusion (RRF) search
 
-`memory_recall` and `POST /api/search` support four modes: `hybrid` (default), `vector`, `keyword`, and `graph`.
+`memory_recall` and `POST /api/search` share [the search implementation](../backend/src/core.rs). The default `hybrid` mode combines three signals. Select an individual mode to see which signal finds a particular memory.
 
-In `hybrid` mode:
-- **Vector leg:** Pre-resolves `topic` to `topic_id`, sets `SET LOCAL diskann.query_search_list_size` inside a read-only transaction, and runs cosine KNN on `memories.embedding`.
-- **Keyword leg:** Uses `idx_memories_search_tsv` GIN (`websearch_to_tsquery('english', $1)`) with an exact-substring boost on hits; falls back to an escaped `ILIKE` scan only if GIN returns fewer than `limit` rows.
-- **Graph leg:** Splits `graph_nodes` matching into a lexical lookup plus a pure DiskANN KNN scan (`ORDER BY embedding <=> $1 ASC LIMIT 24`), then boosts memories linked to those matched entities via `memory_entities`.
-- **Scoring:** Calibrates `bge-small-en-v1.5`'s cosine baseline (`((sim - 0.45) / 0.55).clamp(0, 1)`) against FTS rank (`raw / (raw + 0.06)`) and combines via RRF so exact identifiers rank first while zero-keyword semantic queries rank cleanly by meaning.
+| Mode | How it finds candidates | When to use it |
+| --- | --- | --- |
+| `vector` | Embeds the query and ranks stored memory vectors by cosine distance | You remember the idea but used different wording |
+| `keyword` | Searches the GIN index on `search_tsv`, boosts exact substrings, then checks escaped `ILIKE` matches if fewer than `limit` rows match | You know an identifier, error message, or phrase |
+| `graph` | Matches graph nodes by text and vector similarity, follows incoming and outgoing edges one hop, then finds memories via `memory_entities` | You know the person, project, or concept involved |
 
-Multi-hop graph exploration (`memory_graph_query`) runs a 1–3 hop recursive CTE with split `UNION ALL` outgoing/incoming index joins and path-array cycle prevention.
+Each candidate's combined score is an equal blend of weighted reciprocal ranks (`k = 60`) and calibrated signal scores. The latter weight keyword matches at 50%, vector similarity at 35%, and graph evidence at 15%. If query embedding fails, hybrid search can still use keywords and lexical graph matches.
+
+For a wider neighborhood, `memory_graph_query` walks one to three hops in both directions using a recursive SQL query. It tracks the current path to avoid cycles and returns graph nodes, edges, and supporting non-private memories.
 
 ## Pluggable embeddings and enrichment
 
-Switch providers via environment variables in `.env` without recompiling:
+The [embedding service](../backend/src/embeddings.rs) uses `BAAI/bge-small-en-v1.5` locally by default. With `EMBEDDING_DEVICE=auto`, the Docker build can use Candle on a working CUDA device. The CPU path uses a pool of `fastembed` ONNX sessions with the built-in BGE Small English v1.5 model. Set `EMBEDDING_DEVICE=cpu` to select that path explicitly.
 
-| Variable | Values | Default |
-| --- | --- | --- |
-| `EMBEDDING_PROVIDER` | `local`, `openai`, `gemini`, `ollama`, `mock` | `local` |
-| `EMBEDDING_MODEL` | Any model ID (`BAAI/bge-small-en-v1.5`, `text-embedding-3-small`, `text-embedding-004`, `nomic-embed-text`) | `BAAI/bge-small-en-v1.5` |
-| `EMBEDDING_API_KEY` | Provider API key (unused for `local` / `ollama`) | — |
-| `EMBEDDING_BASE_URL` | Override base URL (e.g. `http://host.docker.internal:11434` for Ollama) | Provider default |
-| `ENRICHMENT_PROVIDER` | `none`, `openai`, `gemini`, `ollama` | `none` |
-| `ENRICHMENT_MODEL` | Model used for background entity/relation extraction | — |
+For OpenAI, Gemini, or Ollama, set both `EMBEDDING_PROVIDER` and `EMBEDDING_MODEL` in Compose. The service fits vectors to 384 dimensions by truncating or zero-padding, then normalizes them. Using the same vector length does not make different models comparable. Changing providers leaves existing ready vectors in place. The `mock` provider is for tests.
 
-All providers normalize vectors to 384 dimensions (`dimensions: 384` Matryoshka requested where supported) and reject `NaN`, infinite, or zero-norm vectors before database writes.
+Optional enrichment runs separately. With `ENRICHMENT_PROVIDER` set to `openai`, `gemini`, or `ollama`, the worker looks for unprocessed memories without entity links and requests a summary and graph data. The default is `none`. The private flag filters memory retrieval, but the background workers can still process private text. Review provider destinations before enabling remote processing.
 
-## Measured performance
+## Workspaces, connectors, and workflows
 
-Benchmarked on `timescale/timescaledb-ha:pg17` + compiled Rust release binary (`tests/e2e.mjs`):
+**Workspaces & Code.** [`brain-sync.mjs`](../scripts/brain-sync.mjs) sends Git working-tree changes by default in a repository. With `--all` or outside Git it walks the directory, skipping a fixed set of folders. Review the files first because that walk can include Git-ignored secrets. [The server](../backend/src/workspaces.rs) stores file contents by SHA-256, writes a snapshot manifest, and updates current paths, symbols, and graph links. [The parser](../backend/src/code_parser.rs) recognizes common patterns in TypeScript, JavaScript, Python, Rust, Go, and SQL. Check the source for dependencies it cannot resolve.
 
-| Workload | Measured result |
-| --- | --- |
-| 100 concurrent REST + MCP writes (`concurrency = 16`) | `189.8 – 251.8 writes/s` (`p50 = 46–60 ms`, `min = 8.4 ms`, `0` Postgres deadlocks) |
-| Zero-keyword-overlap semantic recall via DiskANN | `11 – 13 ms` end-to-end |
-| Bulk Tailscale import (`8,670` real turns across `126` threads) | `9.6 s` ingestion; local ONNX embedding worker sustained `>120` memories/s on CPU |
+**Email & Connectors.** [Connectors](../backend/src/connectors.rs) import typed memories from email, Plaud, and external MCP sources. A partial unique index on `(memory_type, external_id)` prevents duplicate records when an external ID is present. A background task checks for eligible connectors every 30 seconds. The default interval between syncs is five minutes, separate from workflow schedules.
+
+**Workflows & Agents.** [The runner](../backend/src/taskgraph.rs) validates step dependencies, writes the run and its steps to PostgreSQL, then dispatches ready steps. It checks for due schedules every ten seconds. Workflow model and CLI choices are [configured independently](../backend/src/workflow_providers.rs) of embedding and enrichment. A **Store Memory** step sends results through the same write path with `memory_type = 'agent_run'`. See [Build a two-step report](workflows.md#build-a-two-step-report).
+
+**Backup scope.** A Brain JSON export includes conversation and graph data. The [exporter](../backend/src/import_export.rs) filters private turns by default but includes graph nodes and edges. Treat exports as sensitive. For instance recovery, back up PostgreSQL as well. Workspace blobs, workflow definitions, schedules, and connector configuration live outside the conversation export.
+
+## Measuring performance
+
+The [end-to-end suite](../tests/e2e.mjs) includes a mixed REST and MCP write benchmark with 100 writes by default (`BENCH_COUNT`) and 16 concurrent workers. Run it against a disposable instance as described in the [reference](reference.md). Compare write latency and throughput separately from the time it takes the embedding queue to drain. Capture the model, active device, and dataset size with each result.

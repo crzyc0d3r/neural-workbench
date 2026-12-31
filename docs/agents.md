@@ -2,82 +2,88 @@
 
 [Home](../README.md) · [Quick start](../README.md#quick-start) · [All guides](../README.md#guides)
 
-Neural Workbench ships ready-to-use skills, always-on rules, hooks, custom instructions, and an installer for 9 AI agents, plus cross-platform harvesters to backfill existing conversations across machines.
+Use **Agent Setup** to connect a client to Brain for future turns. To bring in conversations that already exist, [import an archive or run the local harvester](#backfilling-existing-conversations). These are separate operations.
 
 ## One-command local agent installer
 
-[scripts/connect-agent.sh](../scripts/connect-agent.sh) (wrapping [scripts/brain-connect.mjs](../scripts/brain-connect.mjs)) runs in **`--dry-run` mode by default** so you can inspect every change before touching any file. Pass `--apply` to write files with automatic timestamped `.bak` backups and `0600` permissions whenever a config holds an API key.
+Run [brain-connect.mjs](../scripts/brain-connect.mjs) from the repository root with Node 22+. On macOS and Linux, [connect-agent.sh](../scripts/connect-agent.sh) accepts the same arguments.
 
 ```sh
-# List all supported agents and target paths
-./scripts/connect-agent.sh --agent list
+# List the 11 installer targets
+node scripts/brain-connect.mjs --agent list
 
-# Preview Antigravity and Claude Code configs against a local server
-./scripts/connect-agent.sh --agent antigravity --url http://127.0.0.1:8787
-./scripts/connect-agent.sh --agent claude-code --url http://127.0.0.1:8787
+# Preview the files and settings for one client
+node scripts/brain-connect.mjs --agent codex --url http://127.0.0.1:8787 --dry-run
 
-# Apply safely (merges into existing JSON/TOML/Markdown without overwriting other servers)
-./scripts/connect-agent.sh --agent antigravity --url http://127.0.0.1:8787 --apply
-./scripts/connect-agent.sh --agent claude-code --url http://127.0.0.1:8787 --apply
+# After reviewing the preview, apply the same configuration
+node scripts/brain-connect.mjs --agent codex --url http://127.0.0.1:8787 --apply
 ```
 
-To point a second workstation (for example over Tailscale or LAN) at a single Brain server, pass `--url http://<brain-host>:8787` (and `--api-key <key>` if `AUTH_MODE=secured`).
+- **Preview first.** The default is `--dry-run`. Previews can contain existing settings and credentials. Keep the output private. With `--apply`, the installer backs up existing files as `<filename>.bak.<timestamp>`, merges JSON entries and marked instruction blocks, and copies the selected skills and hooks.
+- **Choose a server.** Use the base URL in `--url` or `BRAIN_URL`. The installer adds `/mcp`. On a second machine, use the address of the Brain host. See [Deployment and security](deployment-security.md) before allowing remote connections.
+- **Choose a transport.** For an HTTP client that needs a local subprocess, add `--transport stdio`. Keep Node and [the bridge](mcp-protocol.md#using-the-stdio-bridge) available at the configured paths.
+- **Authenticate.** In secured mode, open [Agent Setup](screens/setup-hub.png) → **Bearer API Key Manager** → **Create Key**. Copy the secret when it appears and supply it as `BRAIN_API_KEY` to the installer. Some clients store the key in their config. Codex over HTTP reads it from the environment when the client starts.
 
 ## Supported agents
 
-| Agent | Transport | What gets installed or configured | Template folder |
-| --- | --- | --- | --- |
-| **Antigravity** | Streamable HTTP (or stdio) | `~/.gemini/config/mcp_config.json`, `skills/brain-memory/SKILL.md`, `rules/brain-memory.md` (`always_on`) | [integrations/antigravity](../integrations/antigravity) |
-| **Claude Code** | Streamable HTTP (or stdio) | `~/.claude.json`, `~/.claude/skills/brain-memory/SKILL.md`, `~/.claude/CLAUDE.md`, cross-platform Node `UserPromptSubmit` & `Stop` hooks | [integrations/claude-code](../integrations/claude-code) |
-| **Claude Desktop** | stdio bridge | `claude_desktop_config.json` + Project Instructions | [integrations/claude-desktop](../integrations/claude-desktop) |
-| **ChatGPT** | Remote HTTPS + OAuth 2.1 / Bearer | Connector URL (`https://<domain>/mcp`) + Custom Instructions | [integrations/chatgpt](../integrations/chatgpt) |
-| **Grok (CLI & Web)** | Streamable HTTP / Remote HTTPS | `~/.grok/config.toml` + `skills/brain-memory` + `rules/brain-memory.md`, plus Web/API Connector & Custom Instructions | [integrations/grok](../integrations/grok) |
-| **Cursor** | Streamable HTTP (or stdio) | `~/.cursor/mcp.json` + `~/.cursor/rules/brain-memory.mdc` (`alwaysApply: true`) | [integrations/cursor](../integrations/cursor) |
-| **Windsurf** | Streamable HTTP (or stdio) | `~/.codeium/windsurf/mcp_config.json` + `memories/global_rules.md` | [integrations/windsurf](../integrations/windsurf) |
-| **OpenAI Codex CLI** | Streamable HTTP (or stdio) | `~/.codex/config.toml` + `~/.codex/AGENTS.md` | [integrations/codex](../integrations/codex) |
-| **Gemini CLI** | Streamable HTTP (or stdio) | `~/.gemini/settings.json` + `~/.gemini/GEMINI.md` | [integrations/gemini-cli](../integrations/gemini-cli) |
-| **Cline (VS Code / Cursor)** | stdio bridge | `cline_mcp_settings.json` in VS Code / Cursor `globalStorage` | `scripts/brain-connect.mjs` |
-| **Continue** | stdio bridge | `~/.continue/config.json` + `~/.continue/skills/brain-memory/SKILL.md` | [integrations/continue](../integrations/continue) |
+The Setup Hub has nine tabs with **Local** and **Remote HTTPS** snippets. The installer also supports Cline and Continue. Use the ID in the first column with `--agent` and as the `source_agent` on stored turns.
 
-You can also view and copy tailored configs—with newly created API keys substituted live—in **Web UI → Agent Setup Hub**.
+| Agent ID | Default transport | What the installer configures |
+| --- | --- | --- |
+| [`antigravity`](../integrations/antigravity) | HTTP | `~/.gemini/config/mcp_config.json`, skill, always-on rule and shared skill under `~/.agents/skills` |
+| [`claude-code`](../integrations/claude-code) | HTTP | `~/.claude.json`, skill, `~/.claude/CLAUDE.md` and prompt/stop hooks |
+| [`claude-desktop`](../integrations/claude-desktop) | stdio | `claude_desktop_config.json`. Paste the printed Project Instructions manually. |
+| [`chatgpt`](../integrations/chatgpt/mcp-connector-guide.md) | Remote HTTPS | Prints the MCP URL and Custom Instructions. Setup happens in the client. |
+| [`grok`](../integrations/grok/mcp-connector-guide.md) | HTTP for CLI | `~/.grok/config.toml`, skill and rule. Prints separate remote setup instructions. |
+| [`cursor`](../integrations/cursor) | HTTP | `~/.cursor/mcp.json`, `alwaysApply` rule, skill and prompt/stop hooks |
+| [`windsurf`](../integrations/windsurf) | HTTP | `~/.codeium/windsurf/mcp_config.json`, global rules and skill |
+| [`codex`](../integrations/codex) | HTTP | `~/.codex/config.toml`, `AGENTS.md`, skill and prompt/stop hooks |
+| [`gemini-cli`](../integrations/gemini-cli) | HTTP | `~/.gemini/settings.json`, `GEMINI.md`, skill and before/after hooks |
+| [`cline`](../scripts/brain-connect.mjs) | stdio | `cline_mcp_settings.json` in VS Code or Cursor global storage. Review the `autoApprove` list, which includes writes and workspace reads. |
+| [`continue`](../integrations/continue) | stdio | `~/.continue/config.json` and `~/.continue/skills/brain-memory/SKILL.md` |
+
+With `--agent all`, the installer skips the Grok CLI, Cline and Continue file changes if it cannot find their directories. Select an individual ID to preview a first-time install.
+
+### What the hooks capture
+
+The [prompt hook](../integrations/claude-code/hooks/user-prompt-submit.mjs) can cache prompt text and privacy flags in `~/.cache/brain-hooks/`. The [stop hook](../integrations/claude-code/hooks/stop-reminder.mjs) checks for a store call or a privacy request on the current turn. Otherwise it can submit a **session snapshot** to `POST /api/restore`. In secured mode that route requires admin access. The Setup Hub issues `mcp` and `api` scopes, which cover normal MCP writes but do not grant admin access.
+
+The [privacy instructions](mcp-protocol.md#privacy-escape-hatch) apply to a turn. A later snapshot can include earlier messages. For sensitive sessions, review hook behavior before enabling it and keep transcripts out of bulk imports.
+
+### Verify a handoff
+
+1. Restart or reload the client and ask it to call `memory_list_timeline` with `limit: 1`. On a fresh server, the `days` and `heatmap` arrays can both be empty.
+2. Ask it to store a harmless decision under a new topic such as `demo-map`. Check the thread and agent badge in [Conversations](screens/threads-handoff.png).
+3. From another client pointing at the same server, call `memory_resume` with that topic and the new client's `target_agent`. Check that the decision appears in `handoff_brief`. Use the returned thread ID for subsequent writes.
 
 ## Backfilling existing conversations
 
-### Local agents (Antigravity, Claude Code, Claude Desktop, Codex CLI & Desktop, Cursor, Grok CLI, Gemini CLI)
+### Local transcripts
 
-[scripts/harvest-local.mjs](../scripts/harvest-local.mjs) scans local transcripts and SQLite stores (`node:sqlite`) on Linux, macOS, and Windows (plus default WSL distros on Windows), sanitizes invalid UTF-8/NUL bytes, filters out internal subagent/system noise, derives deterministic UUIDs from `(host, agent, sessionId, turnIndex)`, and uploads in bounded batches to `POST /api/restore`. Because IDs are deterministic, re-running the harvester never creates duplicates.
+[harvest-local.mjs](../scripts/harvest-local.mjs) scans the local history of Antigravity, Claude Code, Claude Desktop, Codex CLI and Desktop, Cursor, Grok CLI and Gemini CLI. SQLite-backed sources need a Node build with `node:sqlite`. On Windows, a local script run also tries the default WSL distribution unless you pass `--no-wsl`.
+
+**Review the source first.** The harvester creates non-private threads and memories, including host and source metadata. Its dry run reports counts without uploading. A normal run uploads immediately using `POST /api/restore`. For a secured server, supply a dedicated admin-scoped credential to the harvester via `BRAIN_API_KEY`.
 
 ```sh
-# Preview what will be harvested on this machine
-node scripts/harvest-local.mjs --url http://127.0.0.1:8787 --dry-run
+# Preview only these two clients on the current host
+node scripts/harvest-local.mjs --agents codex,claude-code --no-wsl --dry-run
 
-# Import all local agent transcripts on this machine
-node scripts/harvest-local.mjs --url http://127.0.0.1:8787
+# Import the same selection into the local server
+node scripts/harvest-local.mjs --agents codex,claude-code --no-wsl --url http://127.0.0.1:8787
 ```
+
+Check `changed_sessions`, `skipped_unchanged_sessions`, `uploaded` and `wsl` in the JSON report. The harvester tracks session fingerprints under `~/.cache/brain-harvest/`. Use `--full` to rescan unchanged sessions, `--state-file` to select a different cache file, and `--include-subagents` to include supported subagent histories. Keep `--host` stable across runs. Thread IDs depend on host, agent and session ID, and memory IDs depend on the thread and message position.
 
 ### Multi-machine Tailscale sync
 
-If your machines share a Tailscale tailnet, [scripts/sync-tailscale.mjs](../scripts/sync-tailscale.mjs) harvests the local host, queries `tailscale status --json` for peers owned by the **same Tailscale user**, and streams `harvest-local.mjs` over SSH to every reachable Linux/macOS peer:
+[sync-tailscale.mjs](../scripts/sync-tailscale.mjs) runs the local harvester and streams it over SSH to online peers discovered by `tailscale status --json`. It filters by owner when the local Tailscale user ID is available. Verify the peer list first. Even a dry run opens SSH connections, accepts new host keys and passes any configured API key as a command argument.
 
 ```sh
-node scripts/sync-tailscale.mjs
+node scripts/sync-tailscale.mjs --url http://127.0.0.1:8787 --remote-url https://brain.example.com --dry-run
 ```
 
-For Windows or macOS machines without SSH enabled, Brain serves the harvester directly at `/harvest.mjs`:
+Set `--remote-url` to the server address the peers can reach. Review `synced`, `offline` and `needs_manual_push` before repeating the command without `--dry-run`. For a single host or a machine without SSH, run the local harvester directly there. The Docker image also serves a copy at `/harvest.mjs` for download and inspection.
 
-```sh
-# macOS / Linux terminal
-curl -fsSL http://<brain-host>:8787/harvest.mjs | node --input-type=module - --url http://<brain-host>:8787
-```
+### Cloud chat exports
 
-```powershell
-# Windows PowerShell
-(Invoke-RestMethod http://<brain-host>:8787/harvest.mjs) | node --input-type=module - --url http://<brain-host>:8787
-```
-
-### Cloud web agents (ChatGPT, Grok, Claude.ai)
-
-Cloud chat apps do not store full archives on local disk. Export your archive once (`conversations.json` for ChatGPT, JSON export for Claude.ai or Grok) and either:
-
-- Drag and drop the file into **Web UI → Import & Backup**, or
-- Pass `--exports-dir "$HOME/Downloads"` to `harvest-local.mjs`.
+For one archive, open **Import & Backup**, choose **ChatGPT**, **Claude**, **Grok** or **Markdown**, and review the selected file and topic before **Run Import**. For a batch, `--exports-dir` scans a directory for JSON filenames such as `conversations.json`, `claude-export.json` and `grok-history.json`. It sends those files to `POST /api/import` **in addition to** collecting local transcripts. The local session cache does not deduplicate archive imports.

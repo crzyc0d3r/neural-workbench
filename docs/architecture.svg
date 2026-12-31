@@ -1,124 +1,105 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-label="Neural Workbench system architecture">
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="682" viewBox="0 0 1000 682" role="img" aria-labelledby="title desc">
+  <title id="title">Neural Workbench architecture</title>
+  <desc id="desc">Agents and the web app connect to a Rust server. It saves messages in PostgreSQL before computing embeddings. In an example batch of twelve, ten vectors are ready and two are pending.</desc>
   <defs>
     <style>
-      .bg { fill: #090d16; }
-      .panel { fill: #111827; stroke: #243044; stroke-width: 1.5; rx: 12; }
-      .sub { fill: #0d1424; stroke: #1e293b; stroke-width: 1.2; rx: 8; }
-      .accent-cyan { stroke: #06b6d4; }
-      .accent-indigo { stroke: #6366f1; }
-      .accent-emerald { stroke: #10b981; }
-      .accent-amber { stroke: #f59e0b; }
-      .title { fill: #f8fafc; font: 700 18px system-ui, -apple-system, sans-serif; }
-      .subtitle { fill: #94a3b8; font: 400 12px system-ui, -apple-system, sans-serif; }
-      .h { fill: #e2e8f0; font: 600 13.5px system-ui, -apple-system, sans-serif; }
-      .t { fill: #94a3b8; font: 400 11.5px system-ui, -apple-system, sans-serif; }
-      .mono { fill: #cbd5e1; font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
-      .badge-c { fill: #083344; stroke: #06b6d4; stroke-width: 1; rx: 6; }
-      .badge-p { fill: #1e1b4b; stroke: #6366f1; stroke-width: 1; rx: 6; }
-      .badge-g { fill: #064e3b; stroke: #10b981; stroke-width: 1; rx: 6; }
-      .badge-a { fill: #451a03; stroke: #f59e0b; stroke-width: 1; rx: 6; }
-      .bt { fill: #e2e8f0; font: 600 11px system-ui, -apple-system, sans-serif; text-anchor: middle; }
-      .arrow { stroke: #475569; stroke-width: 1.8; fill: none; marker-end: url(#ah); }
-      .arrow-c { stroke: #06b6d4; stroke-width: 1.8; fill: none; marker-end: url(#ah-c); }
-      .arrow-g { stroke: #10b981; stroke-width: 1.8; fill: none; marker-end: url(#ah-g); }
+      text { font-family: Arial, Helvetica, sans-serif; fill: #eef5ff; }
+      .heading, .branch, .start { font-size: 24px; font-weight: 700; }
+      .body, .caption { font-size: 18px; fill: #c4d4e7; }
+      .start { fill: #102239; }
+      .caption { fill: #25415e; }
+      .branch, .mid, .result, .strong, .highlight { text-anchor: middle; }
+      .strong, .highlight { font-size: 18px; font-weight: 700; fill: #d9e8fb; }
+      .highlight { fill: #ffb27a; }
+      .result { font-size: 28px; font-weight: 700; }
+      .teal { color: #51e1cb; fill: #51e1cb; }
+      .blue { color: #91b5ff; fill: #91b5ff; }
+      .amber { color: #ffb27a; fill: #ffb27a; }
+      .dark { color: #155757; }
+      .left { fill: #103632; stroke: #2c8b7b; stroke-width: 1.5; }
+      .right { fill: #182e4c; stroke: #4972a6; stroke-width: 1.5; }
+      .icon { stroke: currentColor; stroke-width: 2.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+      .link { fill: none; stroke-width: 3; stroke-linejoin: round; }
+      .a { stroke: #51e1cb; marker-end: url(#teal-arrow); }
+      .b { stroke: #91b5ff; marker-end: url(#blue-arrow); }
     </style>
-    <marker id="ah" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#475569" />
+    <marker id="teal-arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="11" refX="10" refY="5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#51e1cb"/>
     </marker>
-    <marker id="ah-c" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#06b6d4" />
-    </marker>
-    <marker id="ah-g" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="#10b981" />
+    <marker id="blue-arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="11" refX="10" refY="5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#91b5ff"/>
     </marker>
   </defs>
+  <rect x="1" y="1" width="998" height="680" rx="24" fill="#101c2b" stroke="#30445c" stroke-width="2"/>
 
-  <rect class="bg" width="1120" height="520" rx="16" />
+  <!-- One starting point, two paths -->
+  <rect x="255" y="26" width="490" height="72" rx="36" fill="#d9e8fb"/>
+  <g class="icon dark" transform="translate(311 62)">
+    <rect x="-18" y="-17" width="36" height="13" rx="3"/>
+    <rect x="-18" y="4" width="36" height="13" rx="3"/>
+    <path d="M-11 -10.5 H-9 M-11 10.5 H-9 M4 -10.5 H11 M4 10.5 H11 M0 -4 V4"/>
+  </g>
+  <text class="start" x="348" y="56">Neural Workbench</text>
+  <text class="caption" x="348" y="80">Shared memory, code and workflows</text>
+  <path class="link a" d="M435 97 V109 Q435 122 422 122 H276 Q254 122 254 143 V153"/>
+  <path class="link b" d="M565 97 V109 Q565 122 578 122 H724 Q746 122 746 143 V153"/>
+  <text class="branch teal" x="254" y="181">Clients and server</text>
+  <text class="branch blue" x="746" y="181">Storage and search</text>
 
-  <!-- Header -->
-  <text class="title" x="32" y="40">Neural Workbench — Cross-Agent Memory Architecture</text>
-  <text class="subtitle" x="32" y="60">Universal MCP loop across local &amp; remote AI clients backed by Rust, local ONNX embeddings, and PostgreSQL 17 pgvectorscale (DiskANN)</text>
+  <!-- Clients and server -->
+  <rect class="left" x="34" y="202" width="440" height="100" rx="15"/>
+  <g class="icon teal" transform="translate(82 252)">
+    <circle cx="-17" cy="16" r="5"/>
+    <circle cx="-3" cy="1" r="4"/>
+    <circle cx="18" cy="-18" r="5"/>
+    <path d="M-17 16 C-25 -1 -14 1 -3 1 S20 2 18 -18" stroke-dasharray="4 5"/>
+  </g>
+  <text class="heading" x="130" y="234">Agents and web app</text>
+  <text class="body" x="130" y="260">Agents call /mcp. The 11 web views</text>
+  <text class="body" x="130" y="284">use /api and listen on /ws.</text>
+  <path class="link a" d="M254 302 V340"/>
+  <rect class="left" x="34" y="346" width="440" height="100" rx="15"/>
+  <g class="icon teal" transform="translate(82 396)">
+    <circle cx="0" cy="0" r="20"/>
+    <path d="M-10 0 L-3 7 L11 -8"/>
+  </g>
+  <text class="heading" x="130" y="378">Rust server</text>
+  <text class="body" x="130" y="404">Axum receives a turn. Brain saves it</text>
+  <text class="body" x="130" y="428">before computing its vector.</text>
+  <path class="link a" d="M254 446 V484"/>
+  <rect class="left" x="34" y="490" width="440" height="111" rx="15"/>
+  <text class="branch teal" x="254" y="521">Agent access</text>
+  <text class="result" x="254" y="556">12 MCP tools</text>
+  <text class="body mid" x="254" y="582">7 for memory · 5 for workspaces and code</text>
 
-  <!-- Column 1: AI Clients -->
-  <rect class="panel accent-cyan" x="28" y="84" width="235" height="404" />
-  <text class="h" x="46" y="110">AI Agents &amp; Clients</text>
-  <text class="t" x="46" y="128">3-phase read → reply → store loop</text>
+  <!-- Storage and search -->
+  <rect class="right" x="526" y="202" width="440" height="244" rx="15"/>
+  <text class="heading mid" x="746" y="237">PostgreSQL 17</text>
+  <text class="body mid" x="746" y="265">Example batch of 12 saved messages</text>
+  <text class="highlight" x="746" y="290">10 embeddings ready · 2 pending</text>
+  <g aria-label="Ten embeddings ready and two pending">
+    <rect x="571" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="601" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="631" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="661" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="691" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="721" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="751" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="781" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="811" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="841" y="307.5" width="23" height="17" class="blue"/>
+    <rect x="871" y="307.5" width="23" height="17" class="amber"/>
+    <rect x="901" y="307.5" width="23" height="17" class="amber"/>
+  </g>
+  <text class="body mid" x="746" y="359">Background indexing</text>
+  <text class="strong" x="746" y="384">pgvector + pgvectorscale</text>
+  <text class="body mid" x="746" y="421">Keyword search can find all 12 messages.</text>
+  <path class="link b" d="M746 446 V484"/>
+  <rect class="right" x="526" y="490" width="440" height="111" rx="15"/>
+  <text class="branch blue" x="746" y="521">Hybrid search</text>
+  <text class="result" x="746" y="556">One ranked list</text>
+  <text class="body mid" x="746" y="582">Vector similarity · keywords · graph links</text>
 
-  <rect class="sub" x="44" y="146" width="203" height="156" />
-  <text class="h" x="56" y="168">Local &amp; Tailnet Agents</text>
-  <rect class="badge-c" x="56" y="180" width="84" height="24" /><text class="bt" x="98" y="196">Antigravity</text>
-  <rect class="badge-p" x="148" y="180" width="86" height="24" /><text class="bt" x="191" y="196">Claude Code</text>
-  <rect class="badge-p" x="56" y="212" width="102" height="24" /><text class="bt" x="107" y="228">Claude Desktop</text>
-  <rect class="badge-c" x="166" y="212" width="68" height="24" /><text class="bt" x="200" y="228">Cursor</text>
-  <rect class="badge-g" x="56" y="244" width="76" height="24" /><text class="bt" x="94" y="260">Codex CLI</text>
-  <rect class="badge-c" x="140" y="244" width="94" height="24" /><text class="bt" x="187" y="260">Windsurf / Gemini</text>
-  <text class="mono" x="56" y="290">HTTP /mcp or stdio bridge</text>
-
-  <rect class="sub" x="44" y="316" width="203" height="86" />
-  <text class="h" x="56" y="338">Cloud Web Agents</text>
-  <rect class="badge-g" x="56" y="350" width="84" height="24" /><text class="bt" x="98" y="366">ChatGPT</text>
-  <rect class="badge-a" x="148" y="350" width="86" height="24" /><text class="bt" x="191" y="366">Grok</text>
-  <text class="mono" x="56" y="392">HTTPS + OAuth 2.1 (PKCE/DCR)</text>
-
-  <rect class="sub" x="44" y="416" width="203" height="56" />
-  <text class="h" x="56" y="437">Harvesters &amp; Exports</text>
-  <text class="mono" x="56" y="457">Tailscale sync · JSON / MD</text>
-
-  <!-- Column 2: Rust Backend -->
-  <rect class="panel accent-indigo" x="316" y="84" width="388" height="404" />
-  <text class="h" x="334" y="110">Rust Server (Axum + sqlx)</text>
-  <text class="t" x="334" y="128">Single Docker binary · optional Caddy / Cloudflare Tunnel</text>
-
-  <rect class="sub" x="334" y="146" width="352" height="92" />
-  <text class="h" x="348" y="168">MCP Streamable HTTP (/mcp) &amp; Auth</text>
-  <text class="mono" x="348" y="188">7 tools: recall · resume · store_turn · handoff</text>
-  <text class="mono" x="348" y="204">         graph_query · list_timeline · manage</text>
-  <text class="t" x="348" y="224">local_open or secured (OAuth 2.1 PKCE/DCR + scoped Bearer keys)</text>
-
-  <rect class="sub" x="334" y="252" width="352" height="96" />
-  <text class="h" x="348" y="274">Async Embedding &amp; Enrichment Worker</text>
-  <text class="mono" x="348" y="294">Write path commits immediately (embedding_status='pending')</text>
-  <text class="t" x="348" y="314">Local ONNX fastembed (BAAI/bge-small-en-v1.5, 384-dim)</text>
-  <text class="t" x="348" y="332">Pluggable: OpenAI · Gemini · Ollama · optional LLM extraction</text>
-
-  <rect class="sub" x="334" y="362" width="352" height="110" />
-  <text class="h" x="348" y="384">REST API (/api/*), WebSocket (/ws) &amp; Static UI</text>
-  <text class="mono" x="348" y="404">Hybrid RRF: DiskANN cosine + GIN FTS + 1-hop graph</text>
-  <text class="mono" x="348" y="422">Import/Export (ChatGPT, Claude, Grok, MD, JSON)</text>
-  <text class="t" x="348" y="442">Live WS broadcasts via single-use /api/auth/ws-ticket</text>
-  <text class="t" x="348" y="460">Serves built React 19 Workbench SPA on the same port</text>
-
-  <!-- Column 3: PostgreSQL + Web UI -->
-  <rect class="panel accent-emerald" x="758" y="84" width="334" height="224" />
-  <text class="h" x="776" y="110">PostgreSQL 17 + pgvectorscale</text>
-  <text class="t" x="776" y="128">timescale/timescaledb-ha:pg17 · Single ACID store</text>
-
-  <rect class="sub" x="774" y="144" width="302" height="44" />
-  <text class="h" x="786" y="163">StreamingDiskANN Vector Indexes</text>
-  <text class="mono" x="786" y="180">memories &amp; graph_nodes (384-dim cosine)</text>
-
-  <rect class="sub" x="774" y="196" width="302" height="44" />
-  <text class="h" x="786" y="215">GIN Full-Text + Date/Topic/Agent Indexes</text>
-  <text class="mono" x="786" y="232">tsvector search_tsv · date_bucket · threads</text>
-
-  <rect class="sub" x="774" y="248" width="302" height="44" />
-  <text class="h" x="786" y="267">Relational Knowledge Graph</text>
-  <text class="mono" x="786" y="284">graph_nodes · graph_edges · recursive CTEs</text>
-
-  <rect class="panel accent-amber" x="758" y="326" width="334" height="162" />
-  <text class="h" x="776" y="352">Neural Memory Workbench UI</text>
-  <text class="t" x="776" y="370">React 19 · TypeScript · Tailwind · Canvas 2D</text>
-  <text class="mono" x="776" y="394">• Knowledge Graph (force-directed + inspector)</text>
-  <text class="mono" x="776" y="412">• Calendar Heatmap &amp; Date → Topic Timeline</text>
-  <text class="mono" x="776" y="430">• Cross-Agent Threads &amp; Rolling Handoff</text>
-  <text class="mono" x="776" y="448">• Hybrid Search · Analytics · Import/Backup</text>
-  <text class="mono" x="776" y="466">• Agent Setup Hub (all 9 clients + API keys)</text>
-
-  <!-- Arrows -->
-  <path class="arrow-c" d="M 263 224 L 314 224" />
-  <path class="arrow-c" d="M 263 360 L 314 196" />
-  <path class="arrow" d="M 263 444 L 314 420" />
-  <path class="arrow-g" d="M 704 196 L 756 196" />
-  <path class="arrow-g" d="M 704 298 L 756 268" />
-  <path class="arrow" d="M 704 416 L 756 416" />
+  <path stroke="#223144" stroke-width="2" d="M50 625 H950"/>
+  <text class="body mid" x="500" y="657">An agent can resume a saved thread while its embeddings are still pending.</text>
 </svg>
