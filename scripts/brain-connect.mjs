@@ -13,6 +13,7 @@
  * Zero external npm dependencies (Node 22 ESM).
  */
 
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,6 +25,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const INTEGRATIONS_DIR = path.join(REPO_ROOT, 'integrations');
 const STDIO_BRIDGE_PATH = path.join(REPO_ROOT, 'scripts', 'brain-mcp-stdio.mjs');
+const HARVESTER_PATH = path.join(REPO_ROOT, 'scripts', 'harvest-local.mjs');
 
 const DEFAULT_URL = 'http://127.0.0.1:8787';
 const MD_START = '<!-- BRAIN-MEMORY:START -->';
@@ -141,6 +143,14 @@ function normalizeUrls(rawUrl) {
   return { baseUrl, mcpUrl };
 }
 
+function parseIntervalMinutes(raw) {
+  const n = Number.parseInt(String(raw), 10);
+  if (!Number.isFinite(n) || String(n) !== String(raw).trim() || n < 1 || n > 1439) {
+    throw new Error(`Invalid --interval-minutes "${raw}". Expected an integer between 1 and 1439.`);
+  }
+  return n;
+}
+
 function parseCli(argv) {
   const opts = {
     agent: null,
@@ -150,6 +160,10 @@ function parseCli(argv) {
     apply: false,
     dryRun: true,
     explicitAgent: false,
+    installScheduler: false,
+    uninstallScheduler: false,
+    schedulerStatus: false,
+    intervalMinutes: 5,
     help: false,
   };
 
@@ -177,6 +191,17 @@ function parseCli(argv) {
       opts.transport = argv[++i];
     } else if (arg.startsWith('--transport=')) {
       opts.transport = arg.slice('--transport='.length);
+    } else if (arg === '--install-scheduler') {
+      opts.installScheduler = true;
+    } else if (arg === '--uninstall-scheduler') {
+      opts.uninstallScheduler = true;
+    } else if (arg === '--scheduler-status') {
+      opts.schedulerStatus = true;
+    } else if (arg === '--interval-minutes') {
+      if (i + 1 >= argv.length) throw new Error('Missing value for --interval-minutes');
+      opts.intervalMinutes = parseIntervalMinutes(argv[++i]);
+    } else if (arg.startsWith('--interval-minutes=')) {
+      opts.intervalMinutes = parseIntervalMinutes(arg.slice('--interval-minutes='.length));
     } else if (arg === '--dry-run') {
       opts.dryRun = true;
       opts.apply = false;
@@ -186,6 +211,11 @@ function parseCli(argv) {
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
+  }
+
+  const schedActions = [opts.installScheduler, opts.uninstallScheduler, opts.schedulerStatus].filter(Boolean).length;
+  if (schedActions > 1) {
+    throw new Error('Specify at most one of --install-scheduler, --uninstall-scheduler, or --scheduler-status.');
   }
 
   if (opts.transport && opts.transport !== 'http' && opts.transport !== 'stdio') {
@@ -213,21 +243,24 @@ Usage:
   node scripts/brain-connect.mjs --agent <name|list|all> [options]
 
 Options:
-  -a, --agent <name>       Target agent (${AGENTS_META.map((a) => a.id).join(', ')}, list, all)
-  -u, --url <url>          Brain server URL (default: $BRAIN_URL or ${DEFAULT_URL})
-  -k, --api-key <key>      Optional Bearer API key (default: $BRAIN_API_KEY)
-  -t, --transport <mode>   Transport: "http" (Streamable HTTP) or "stdio" (Node bridge)
-      --dry-run            Preview exact actions without modifying any files (DEFAULT)
-      --apply              Write/merge configuration files safely (creates .bak backups)
-  -h, --help               Show this help message
+  -a, --agent <name>           Target agent (${AGENTS_META.map((a) => a.id).join(', ')}, list, all)
+  -u, --url <url>              Brain server URL (default: $BRAIN_URL or ${DEFAULT_URL})
+  -k, --api-key <key>          Optional Bearer API key (default: $BRAIN_API_KEY)
+  -t, --transport <mode>       Transport: "http" (Streamable HTTP) or "stdio" (Node bridge)
+      --install-scheduler      Also install/update a periodic background conversation harvester
+      --uninstall-scheduler    Remove the periodic background conversation harvester
+      --scheduler-status       Show current background conversation harvester schedule status
+      --interval-minutes <n>   Harvester schedule interval in minutes, 1..1439 (default: 5)
+      --dry-run                Preview exact actions without modifying any files (DEFAULT)
+      --apply                  Write/merge configuration files safely (creates .bak backups)
+  -h, --help                   Show this help message
 
 Examples:
   ./scripts/connect-agent.sh --agent list
   ./scripts/connect-agent.sh --agent antigravity --dry-run
   ./scripts/connect-agent.sh --agent claude-code --apply
-  ./scripts/connect-agent.sh --agent claude-desktop --url http://127.0.0.1:8787 --apply
-  ./scripts/connect-agent.sh --agent grok --url http://127.0.0.1:8787 --apply
-  ./scripts/connect-agent.sh --agent all --dry-run
+  ./scripts/connect-agent.sh --agent all --install-scheduler --url http://127.0.0.1:8787 --apply
+  node scripts/brain-connect.mjs --scheduler-status
 `);
 }
 
@@ -1152,6 +1185,46 @@ function buildAgentPlan(agentId, opts) {
   return { actions, notes };
 }
 
+function runHarvesterSchedulerAction(opts) {
+  const modeLabel = opts.schedulerStatus ? 'STATUS' : opts.apply ? 'APPLY' : 'DRY-RUN';
+  console.log(`\n=== [harvester-scheduler] (${modeLabel}) ===`);
+
+  const args = [HARVESTER_PATH, '--url', opts.baseUrl];
+  if (opts.schedulerStatus) {
+    args.push('--scheduler-status');
+  } else if (opts.installScheduler) {
+    args.push('--install-scheduler', '--interval-minutes', String(opts.intervalMinutes));
+    if (!opts.apply) args.push('--dry-run');
+  } else if (opts.uninstallScheduler) {
+    args.push('--uninstall-scheduler');
+    if (!opts.apply) args.push('--dry-run');
+  }
+
+  const childEnv = { ...process.env };
+  if (opts.apiKey) {
+    childEnv.BRAIN_API_KEY = opts.apiKey;
+  }
+
+  const res = spawnSync(process.execPath, args, {
+    env: childEnv,
+    encoding: 'utf8',
+  });
+  if (res.stdout && res.stdout.trim()) {
+    console.log(
+      res.stdout
+        .trim()
+        .split('\n')
+        .map((line) => `  ${line}`)
+        .join('\n'),
+    );
+  }
+  if (res.status !== 0) {
+    const errText = (res.stderr || res.stdout || 'Harvester scheduler command failed').trim();
+    console.error(`  Error: ${errText}`);
+    process.exit(res.status || 1);
+  }
+}
+
 function main() {
   let opts;
   try {
@@ -1162,7 +1235,10 @@ function main() {
     process.exit(1);
   }
 
-  if (opts.help || !opts.agent) {
+  const hasSchedulerFlag =
+    opts.installScheduler || opts.uninstallScheduler || opts.schedulerStatus;
+
+  if (opts.help || (!opts.agent && !hasSchedulerFlag)) {
     printHelp();
     process.exit(opts.help ? 0 : 1);
   }
@@ -1172,8 +1248,11 @@ function main() {
     process.exit(0);
   }
 
-  const targetIds =
-    opts.agent === 'all' ? AGENTS_META.map((a) => a.id) : [opts.agent];
+  const targetIds = !opts.agent
+    ? []
+    : opts.agent === 'all'
+      ? AGENTS_META.map((a) => a.id)
+      : [opts.agent];
 
   for (const id of targetIds) {
     if (!AGENTS_META.some((a) => a.id === id)) {
@@ -1183,19 +1262,27 @@ function main() {
     }
   }
 
-  console.log(
-    `Brain Connector | Mode: ${opts.apply ? 'APPLY (writing files)' : 'DRY-RUN (no files modified)'} | URL: ${opts.mcpUrl}`,
-  );
+  if (targetIds.length > 0 || !opts.schedulerStatus) {
+    console.log(
+      `Brain Connector | Mode: ${opts.apply ? 'APPLY (writing files)' : 'DRY-RUN (no files modified)'} | URL: ${opts.mcpUrl}`,
+    );
+  }
 
   for (const id of targetIds) {
     const { actions, notes } = buildAgentPlan(id, opts);
     executePlan(id, actions, notes, opts);
   }
 
-  if (!opts.apply) {
-    console.log('\nDry-run complete. Re-run with --apply to write local agent configs safely.');
-  } else {
-    console.log('\nConfiguration applied successfully.');
+  if (hasSchedulerFlag) {
+    runHarvesterSchedulerAction(opts);
+  }
+
+  if (!opts.schedulerStatus || targetIds.length > 0) {
+    if (!opts.apply) {
+      console.log('\nDry-run complete. Re-run with --apply to write local agent configs safely.');
+    } else {
+      console.log('\nConfiguration applied successfully.');
+    }
   }
 }
 

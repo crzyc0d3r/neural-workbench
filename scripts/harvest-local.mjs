@@ -47,35 +47,137 @@ async function getDatabaseSync() {
   return cachedDatabaseSync;
 }
 
+function loadConfigDefaults(argv) {
+  let configPath = '';
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--config' && argv[i + 1]) configPath = argv[++i];
+    else if (a.startsWith('--config=')) configPath = a.slice('--config='.length);
+  }
+  if (!configPath || !fs.existsSync(configPath)) return { configPath, data: {} };
+  try {
+    const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    return { configPath, data: parsed && typeof parsed === 'object' ? parsed : {} };
+  } catch (err) {
+    throw new Error(`Invalid --config JSON (${configPath}): ${err.message}`);
+  }
+}
+
+function parseIntervalMinutes(raw) {
+  const n = Number.parseInt(String(raw), 10);
+  if (!Number.isFinite(n) || String(n) !== String(raw).trim() || n < 1 || n > 1439) {
+    throw new Error(`Invalid --interval-minutes "${raw}". Expected an integer between 1 and 1439.`);
+  }
+  return n;
+}
+
 function parseArgs(argv) {
+  const { configPath, data: cfg } = loadConfigDefaults(argv);
+  const cfgAgents = Array.isArray(cfg.agents) && cfg.agents.length > 0
+    ? new Set(cfg.agents.map((s) => String(s).trim().toLowerCase()).filter(Boolean))
+    : null;
+
   const opts = {
-    url: process.env.BRAIN_URL || 'http://127.0.0.1:8787',
-    apiKey: process.env.BRAIN_API_KEY || '',
-    host: os.hostname().replace(/\.local$/i, ''),
-    exportsDir: '',
-    stateFile: '',
+    url: process.env.BRAIN_URL || cfg.url || 'http://127.0.0.1:8787',
+    apiKey: process.env.BRAIN_API_KEY || cfg.apiKey || '',
+    host: cfg.host || os.hostname().replace(/\.local$/i, ''),
+    exportsDir: cfg.exportsDir || '',
+    stateFile: cfg.stateFile || '',
+    configFile: configPath,
     full: false,
     dryRun: false,
-    includeSubagents: false,
-    noWsl: false,
-    agents: null, // null = all
+    includeSubagents: Boolean(cfg.includeSubagents),
+    noWsl: Boolean(cfg.noWsl),
+    agents: cfgAgents, // null = all
+    installScheduler: false,
+    uninstallScheduler: false,
+    schedulerStatus: false,
+    intervalMinutes:
+      typeof cfg.intervalMinutes === 'number' && cfg.intervalMinutes >= 1 && cfg.intervalMinutes <= 1439
+        ? Math.trunc(cfg.intervalMinutes)
+        : 5,
+    help: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--url' && argv[i + 1]) opts.url = argv[++i];
+    if (a === '-h' || a === '--help') opts.help = true;
+    else if (a === '--url' && argv[i + 1]) opts.url = argv[++i];
+    else if (a.startsWith('--url=')) opts.url = a.slice('--url='.length);
     else if (a === '--api-key' && argv[i + 1]) opts.apiKey = argv[++i];
+    else if (a.startsWith('--api-key=')) opts.apiKey = a.slice('--api-key='.length);
     else if (a === '--host' && argv[i + 1]) opts.host = argv[++i];
+    else if (a.startsWith('--host=')) opts.host = a.slice('--host='.length);
     else if (a === '--exports-dir' && argv[i + 1]) opts.exportsDir = argv[++i];
+    else if (a.startsWith('--exports-dir=')) opts.exportsDir = a.slice('--exports-dir='.length);
     else if (a === '--state-file' && argv[i + 1]) opts.stateFile = argv[++i];
+    else if (a.startsWith('--state-file=')) opts.stateFile = a.slice('--state-file='.length);
+    else if (a === '--config' && argv[i + 1]) opts.configFile = argv[++i];
+    else if (a.startsWith('--config=')) opts.configFile = a.slice('--config='.length);
     else if (a === '--agents' && argv[i + 1]) {
       opts.agents = new Set(argv[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+    } else if (a.startsWith('--agents=')) {
+      opts.agents = new Set(a.slice('--agents='.length).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
     } else if (a === '--full') opts.full = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--include-subagents') opts.includeSubagents = true;
     else if (a === '--no-wsl') opts.noWsl = true;
+    else if (a === '--install-scheduler') opts.installScheduler = true;
+    else if (a === '--uninstall-scheduler') opts.uninstallScheduler = true;
+    else if (a === '--scheduler-status') opts.schedulerStatus = true;
+    else if (a === '--interval-minutes' && argv[i + 1]) {
+      opts.intervalMinutes = parseIntervalMinutes(argv[++i]);
+    } else if (a.startsWith('--interval-minutes=')) {
+      opts.intervalMinutes = parseIntervalMinutes(a.slice('--interval-minutes='.length));
+    } else {
+      throw new Error(`Unknown option: ${a}`);
+    }
   }
-  opts.url = opts.url.replace(/\/+$/, '');
+
+  const schedActions = [opts.installScheduler, opts.uninstallScheduler, opts.schedulerStatus].filter(Boolean).length;
+  if (schedActions > 1) {
+    throw new Error('Specify at most one of --install-scheduler, --uninstall-scheduler, or --scheduler-status.');
+  }
+
+  opts.url = opts.url.trim().replace(/\/+$/, '');
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(opts.url);
+  } catch {
+    throw new Error(`Invalid --url "${opts.url}". Expected http:// or https:// URL.`);
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol "${parsedUrl.protocol}". Expected http: or https:.`);
+  }
   return opts;
+}
+
+function printHelp() {
+  console.log(`Brain Cross-Platform Local Conversation Harvester
+
+Usage:
+  node scripts/harvest-local.mjs [options]
+
+Harvest Options:
+  --url <url>                Brain server base URL (default: $BRAIN_URL or http://127.0.0.1:8787)
+  --api-key <key>            Optional admin Bearer API key (default: $BRAIN_API_KEY)
+  --host <name>              Stable machine label for deterministic thread IDs (default: hostname)
+  --agents <a,b,...>         Comma-separated subset (antigravity,claude-code,claude-desktop,codex,cursor,grok,gemini-cli)
+  --include-subagents        Include supported subagent histories
+  --no-wsl                   Skip nested WSL distribution scan when running on Windows
+  --exports-dir <dir>        Also import ChatGPT / Claude / Grok export JSON archives from <dir>
+  --state-file <path>        Override watermark cache path (~/.cache/brain-harvest/watermark-*.json)
+  --config <path>            Load JSON defaults (used by background scheduler)
+  --full                     Ignore session watermarks and re-upload all sessions
+  --dry-run                  Report counts or preview scheduler actions without modifying state
+
+Background Scheduler Options (Windows Task Scheduler, macOS LaunchAgent, Linux systemd/cron):
+  --install-scheduler        Install or update a silent periodic background harvest job
+  --uninstall-scheduler      Remove the background harvest job and local launcher files
+  --scheduler-status         Print JSON status of the background harvest job
+  --interval-minutes <n>     Schedule interval in minutes, 1..1439 (default: 5)
+  -h, --help                 Show this help message
+`);
 }
 
 function resolveStateFilePath(opts) {
@@ -1410,19 +1512,48 @@ function buildSnapshot(sessions, defaultHost) {
   });
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableRestoreError(status, bodyText) {
+  if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+  if (status === 500 && /deadlock detected|could not serialize|timed out|connection/i.test(bodyText || '')) {
+    return true;
+  }
+  return false;
+}
+
 async function uploadBatch(opts, snapshot) {
   const headers = { 'Content-Type': 'application/json' };
   if (opts.apiKey) headers['Authorization'] = `Bearer ${opts.apiKey}`;
-  const res = await fetch(`${opts.url}/api/restore`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(snapshot),
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from ${opts.url}/api/restore: ${text.slice(0, 300)}`);
+  const body = JSON.stringify(snapshot);
+  const maxAttempts = 4;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch(`${opts.url}/api/restore`, {
+        method: 'POST',
+        headers,
+        body,
+      });
+      const text = await res.text();
+      if (res.ok) {
+        return JSON.parse(text);
+      }
+      if (attempt + 1 < maxAttempts && isRetryableRestoreError(res.status, text)) {
+        await sleepMs(400 * (2 ** attempt) + Math.floor(Math.random() * 250));
+        continue;
+      }
+      throw new Error(`HTTP ${res.status} from ${opts.url}/api/restore: ${text.slice(0, 300)}`);
+    } catch (err) {
+      const isHttpFatal = /^HTTP \d+ from /.test(err.message || '');
+      if (isHttpFatal || attempt + 1 >= maxAttempts) {
+        throw err;
+      }
+      await sleepMs(400 * (2 ** attempt) + Math.floor(Math.random() * 250));
+    }
   }
-  return JSON.parse(text);
 }
 
 async function uploadExportFiles(opts, dir) {
@@ -1472,11 +1603,19 @@ function tryHarvestWindowsWsl(opts) {
 
   const wslHost = `${opts.host}-WSL`;
   const flags = ['--url', opts.url, '--host', wslHost, '--no-wsl'];
-  if (opts.apiKey) flags.push('--api-key', opts.apiKey);
   if (opts.full) flags.push('--full');
   if (opts.dryRun) flags.push('--dry-run');
   if (opts.includeSubagents) flags.push('--include-subagents');
   if (opts.agents) flags.push('--agents', [...opts.agents].join(','));
+
+  const childEnv = { ...process.env };
+  if (opts.apiKey) {
+    childEnv.BRAIN_API_KEY = opts.apiKey;
+    const existingWslEnv = childEnv.WSLENV ? `${childEnv.WSLENV}:` : '';
+    if (!existingWslEnv.split(':').includes('BRAIN_API_KEY')) {
+      childEnv.WSLENV = `${existingWslEnv}BRAIN_API_KEY`;
+    }
+  }
 
   const quoted = flags.map((f) => `'${String(f).replace(/'/g, `'\\''`)}'`).join(' ');
   const res = spawnSync(
@@ -1484,6 +1623,7 @@ function tryHarvestWindowsWsl(opts) {
     ['--', 'bash', '-lc', `command -v node >/dev/null 2>&1 && node --input-type=module - ${quoted}`],
     {
       input: selfSource,
+      env: childEnv,
       encoding: 'utf8',
       timeout: 120000,
       maxBuffer: 50 * 1024 * 1024,
@@ -1499,9 +1639,748 @@ function tryHarvestWindowsWsl(opts) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Single-instance process lock & Cross-Platform Background Scheduler
+// ---------------------------------------------------------------------------
+const WIN_TASK_NAME = 'BrainHarvestSync';
+const MAC_PLIST_LABEL = 'com.neuralworkbench.brain-harvest';
+const LINUX_UNIT_NAME = 'brain-harvest';
+const CRON_MARKER = '# brain-harvest-scheduler';
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function acquireProcessLock(opts) {
+  const lockDir = path.join(os.homedir(), '.cache', 'brain-harvest');
+  const lockPath = path.join(
+    lockDir,
+    `harvest-${slugify(`${os.platform()}-${opts.host}`)}.process.lock`,
+  );
+  try {
+    fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return null;
+  }
+
+  const payload = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, payload, 'utf8');
+      fs.closeSync(fd);
+      return lockPath;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return null;
+      try {
+        const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (existing?.pid && isPidAlive(existing.pid)) {
+          return { locked: true, holderPid: existing.pid, lockPath };
+        }
+        fs.unlinkSync(lockPath);
+      } catch {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function releaseProcessLock(lockToken) {
+  if (typeof lockToken === 'string' && lockToken) {
+    try {
+      fs.unlinkSync(lockToken);
+    } catch {
+      // ignore cleanup race
+    }
+  }
+}
+
+function escapeXml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function escapeVbsString(str) {
+  return String(str).replace(/"/g, '""');
+}
+
+function parseCsvLine(line) {
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"' && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      out.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+async function resolveHarvesterScriptPath(opts, cacheDir) {
+  try {
+    if (import.meta.url && import.meta.url.startsWith('file:')) {
+      const selfPath = fileURLToPath(import.meta.url);
+      if (fs.existsSync(selfPath)) {
+        return { scriptPath: selfPath, downloaded: false };
+      }
+    }
+  } catch {
+    // fall through to download into cacheDir
+  }
+
+  const cachedScriptPath = path.join(cacheDir, 'harvest-local.mjs');
+  if (opts.dryRun) {
+    return { scriptPath: cachedScriptPath, downloaded: true };
+  }
+
+  fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+  const headers = {};
+  if (opts.apiKey) headers['Authorization'] = `Bearer ${opts.apiKey}`;
+  const res = await fetch(`${opts.url}/harvest.mjs`, { headers });
+  if (!res.ok) {
+    throw new Error(`Unable to download ${opts.url}/harvest.mjs (HTTP ${res.status}) for standalone scheduler setup.`);
+  }
+  const src = await res.text();
+  if (!src.includes('Brain Cross-Platform Local Conversation Harvester')) {
+    throw new Error(`Unexpected response body from ${opts.url}/harvest.mjs`);
+  }
+  fs.writeFileSync(cachedScriptPath, src, { encoding: 'utf8', mode: 0o700 });
+  return { scriptPath: cachedScriptPath, downloaded: true };
+}
+
+function writeRestrictedConfig(configPath, opts) {
+  const payload = {
+    url: opts.url,
+    ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
+    host: opts.host,
+    includeSubagents: opts.includeSubagents,
+    noWsl: opts.noWsl,
+    agents: opts.agents ? [...opts.agents] : null,
+    intervalMinutes: opts.intervalMinutes,
+    updatedAt: new Date().toISOString(),
+  };
+  fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(configPath, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  try {
+    fs.chmodSync(configPath, 0o600);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+  if (os.platform() === 'win32' && opts.apiKey) {
+    const username = process.env.USERNAME || os.userInfo().username;
+    if (username) {
+      spawnSync(
+        'icacls',
+        [configPath, '/inheritance:r', '/grant:r', `${username}:F`],
+        { encoding: 'utf8' },
+      );
+    }
+  }
+}
+
+function readRedactedSchedulerConfig(configPath) {
+  if (!fs.existsSync(configPath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    return {
+      url: raw.url || null,
+      api_key_configured: Boolean(raw.apiKey),
+      host: raw.host || null,
+      interval_minutes: raw.intervalMinutes || null,
+      include_subagents: Boolean(raw.includeSubagents),
+      no_wsl: Boolean(raw.noWsl),
+      agents: Array.isArray(raw.agents) ? raw.agents : null,
+      updated_at: raw.updatedAt || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function hasSystemdUser() {
+  const res = spawnSync('systemctl', ['--user', 'show-environment'], { encoding: 'utf8' });
+  return res.status === 0;
+}
+
+function isSystemdTimerActive(unitName) {
+  const res = spawnSync('systemctl', ['--user', 'is-active', unitName], { encoding: 'utf8' });
+  return res.status === 0 && (res.stdout || '').trim() === 'active';
+}
+
+function removeFileIfExists(filePath) {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+async function manageScheduler(opts) {
+  const platform = os.platform();
+  const homeDir = os.homedir();
+  const cacheDir = path.join(homeDir, '.cache', 'brain-harvest');
+  const configPath = path.join(cacheDir, 'scheduler-config.json');
+
+  // 1. STATUS
+  if (opts.schedulerStatus) {
+    const savedConfig = readRedactedSchedulerConfig(configPath);
+    if (platform === 'win32') {
+      const q = spawnSync(
+        'schtasks',
+        ['/Query', '/TN', WIN_TASK_NAME, '/V', '/FO', 'CSV'],
+        { encoding: 'utf8' },
+      );
+      if (q.status !== 0) {
+        return {
+          platform,
+          backend: 'schtasks',
+          task_name: WIN_TASK_NAME,
+          installed: false,
+          active: false,
+          config: savedConfig,
+        };
+      }
+      const lines = (q.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+      const headers = lines.length >= 2 ? parseCsvLine(lines[0]) : [];
+      const values = lines.length >= 2 ? parseCsvLine(lines[1]) : [];
+      const row = {};
+      headers.forEach((h, idx) => {
+        row[h.trim()] = (values[idx] || '').trim();
+      });
+      const status = row['Status'] || 'Ready';
+      return {
+        platform,
+        backend: 'schtasks',
+        task_name: WIN_TASK_NAME,
+        installed: true,
+        active: status !== 'Disabled',
+        status,
+        next_run_time: row['Next Run Time'] || null,
+        last_run_time: row['Last Run Time'] || null,
+        last_result: row['Last Result'] || null,
+        command: row['Task To Run'] || null,
+        repeat_every: row['Repeat: Every'] || null,
+        config: savedConfig,
+      };
+    }
+
+    if (platform === 'darwin') {
+      const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${MAC_PLIST_LABEL}.plist`);
+      const installed = fs.existsSync(plistPath);
+      const listRes = spawnSync('launchctl', ['list', MAC_PLIST_LABEL], { encoding: 'utf8' });
+      return {
+        platform,
+        backend: 'launchd',
+        label: MAC_PLIST_LABEL,
+        plist_path: plistPath,
+        installed,
+        active: listRes.status === 0,
+        config: savedConfig,
+      };
+    }
+
+    const timerUnit = `${LINUX_UNIT_NAME}.timer`;
+    const unitTimerPath = path.join(homeDir, '.config', 'systemd', 'user', timerUnit);
+    const peerSyncActive = isSystemdTimerActive('brain-harvest-sync.timer');
+    if (fs.existsSync(unitTimerPath) || isSystemdTimerActive(timerUnit)) {
+      const active = isSystemdTimerActive(timerUnit);
+      return {
+        platform,
+        backend: 'systemd-user',
+        unit: timerUnit,
+        unit_path: unitTimerPath,
+        installed: fs.existsSync(unitTimerPath),
+        active,
+        peer_sync_timer_active: peerSyncActive,
+        config: savedConfig,
+      };
+    }
+
+    const cronRes = spawnSync('crontab', ['-l'], { encoding: 'utf8' });
+    const cronLines = cronRes.status === 0 ? (cronRes.stdout || '').split('\n') : [];
+    const cronEntry = cronLines.find((l) => l.includes(CRON_MARKER)) || null;
+    return {
+      platform,
+      backend: cronEntry ? 'crontab' : hasSystemdUser() ? 'systemd-user' : 'crontab',
+      installed: Boolean(cronEntry),
+      active: Boolean(cronEntry),
+      cron_entry: cronEntry,
+      peer_sync_timer_active: peerSyncActive,
+      config: savedConfig,
+    };
+  }
+
+  // 2. UNINSTALL
+  if (opts.uninstallScheduler) {
+    if (platform === 'win32') {
+      const vbsPath = path.join(cacheDir, 'run-harvest.vbs');
+      const lockPath = path.join(cacheDir, 'harvest.lock');
+      if (opts.dryRun) {
+        return {
+          action: 'uninstall',
+          dry_run: true,
+          platform,
+          backend: 'schtasks',
+          task_name: WIN_TASK_NAME,
+          commands: [`schtasks /Delete /TN ${WIN_TASK_NAME} /F`],
+          files_to_remove: [vbsPath, configPath, lockPath],
+        };
+      }
+      const del = spawnSync('schtasks', ['/Delete', '/TN', WIN_TASK_NAME, '/F'], { encoding: 'utf8' });
+      const removedFiles = [vbsPath, configPath, lockPath].filter(removeFileIfExists);
+      return {
+        action: 'uninstall',
+        dry_run: false,
+        platform,
+        backend: 'schtasks',
+        task_name: WIN_TASK_NAME,
+        task_removed: del.status === 0,
+        removed_files: removedFiles,
+      };
+    }
+
+    if (platform === 'darwin') {
+      const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${MAC_PLIST_LABEL}.plist`);
+      if (opts.dryRun) {
+        return {
+          action: 'uninstall',
+          dry_run: true,
+          platform,
+          backend: 'launchd',
+          label: MAC_PLIST_LABEL,
+          commands: [`launchctl unload -w "${plistPath}"`],
+          files_to_remove: [plistPath, configPath],
+        };
+      }
+      if (fs.existsSync(plistPath)) {
+        spawnSync('launchctl', ['unload', '-w', plistPath], { encoding: 'utf8' });
+      }
+      const removedFiles = [plistPath, configPath].filter(removeFileIfExists);
+      return {
+        action: 'uninstall',
+        dry_run: false,
+        platform,
+        backend: 'launchd',
+        label: MAC_PLIST_LABEL,
+        removed_files: removedFiles,
+      };
+    }
+
+    const userUnitDir = path.join(homeDir, '.config', 'systemd', 'user');
+    const servicePath = path.join(userUnitDir, `${LINUX_UNIT_NAME}.service`);
+    const timerPath = path.join(userUnitDir, `${LINUX_UNIT_NAME}.timer`);
+    const shPath = path.join(cacheDir, 'run-harvest.sh');
+    if (opts.dryRun) {
+      return {
+        action: 'uninstall',
+        dry_run: true,
+        platform,
+        backend: hasSystemdUser() ? 'systemd-user' : 'crontab',
+        commands: [
+          `systemctl --user disable --now ${LINUX_UNIT_NAME}.timer`,
+          `crontab -l (remove ${CRON_MARKER})`,
+        ],
+        files_to_remove: [timerPath, servicePath, shPath, configPath],
+      };
+    }
+    if (hasSystemdUser()) {
+      spawnSync('systemctl', ['--user', 'disable', '--now', `${LINUX_UNIT_NAME}.timer`], {
+        encoding: 'utf8',
+      });
+    }
+    const removedFiles = [timerPath, servicePath, shPath, configPath].filter(removeFileIfExists);
+    if (hasSystemdUser()) {
+      spawnSync('systemctl', ['--user', 'daemon-reload'], { encoding: 'utf8' });
+    }
+    const cronRes = spawnSync('crontab', ['-l'], { encoding: 'utf8' });
+    let cronRemoved = false;
+    if (cronRes.status === 0 && (cronRes.stdout || '').includes(CRON_MARKER)) {
+      const kept = (cronRes.stdout || '')
+        .split('\n')
+        .filter((l) => !l.includes(CRON_MARKER))
+        .join('\n')
+        .replace(/\n+$/, '\n');
+      spawnSync('crontab', ['-'], { input: kept, encoding: 'utf8' });
+      cronRemoved = true;
+    }
+    return {
+      action: 'uninstall',
+      dry_run: false,
+      platform,
+      removed_files: removedFiles,
+      cron_removed: cronRemoved,
+    };
+  }
+
+  // 3. INSTALL
+  const { scriptPath, downloaded } = await resolveHarvesterScriptPath(opts, cacheDir);
+  const nodeExec = process.execPath;
+
+  if (platform === 'win32') {
+    const vbsPath = path.join(cacheDir, 'run-harvest.vbs');
+    const lockPath = path.join(cacheDir, 'harvest.lock');
+    const vbsLines = [
+      'Option Explicit',
+      'Dim fso, sh, lockPath, lockFile, cmd',
+      'Set fso = CreateObject("Scripting.FileSystemObject")',
+      'Set sh = CreateObject("WScript.Shell")',
+      `lockPath = "${escapeVbsString(lockPath)}"`,
+      'On Error Resume Next',
+      'Set lockFile = fso.OpenTextFile(lockPath, 2, True)',
+      'If Err.Number <> 0 Then',
+      '  WScript.Quit 0',
+      'End If',
+      'On Error GoTo 0',
+      'lockFile.WriteLine Now',
+      `cmd = """${escapeVbsString(nodeExec)}"" ""${escapeVbsString(scriptPath)}"" --config ""${escapeVbsString(configPath)}"""`,
+      'sh.Run cmd, 0, True',
+      'lockFile.Close',
+      'On Error Resume Next',
+      'fso.DeleteFile lockPath, True',
+      '',
+    ].join('\r\n');
+
+    const taskRunCmd = vbsPath.includes(' ')
+      ? `wscript.exe //B //NoLogo "${vbsPath}"`
+      : `wscript.exe //B //NoLogo ${vbsPath}`;
+    const schtasksArgs = [
+      '/Create',
+      '/SC',
+      'MINUTE',
+      '/MO',
+      String(opts.intervalMinutes),
+      '/TN',
+      WIN_TASK_NAME,
+      '/TR',
+      taskRunCmd,
+      '/F',
+    ];
+
+    if (opts.dryRun) {
+      return {
+        action: 'install',
+        dry_run: true,
+        platform,
+        backend: 'schtasks',
+        task_name: WIN_TASK_NAME,
+        interval_minutes: opts.intervalMinutes,
+        brain_url: opts.url,
+        api_key_configured: Boolean(opts.apiKey),
+        script_path: scriptPath,
+        downloaded_standalone_script: downloaded,
+        files_to_write: [configPath, vbsPath],
+        command: `schtasks ${schtasksArgs.join(' ')}`,
+      };
+    }
+
+    writeRestrictedConfig(configPath, opts);
+    fs.writeFileSync(vbsPath, vbsLines, 'ascii');
+    const createRes = spawnSync('schtasks', schtasksArgs, { encoding: 'utf8' });
+    if (createRes.status !== 0) {
+      throw new Error(
+        `Failed to create Windows Scheduled Task "${WIN_TASK_NAME}": ${(createRes.stderr || createRes.stdout || '').trim()}`,
+      );
+    }
+    return {
+      action: 'install',
+      dry_run: false,
+      platform,
+      backend: 'schtasks',
+      task_name: WIN_TASK_NAME,
+      interval_minutes: opts.intervalMinutes,
+      brain_url: opts.url,
+      api_key_configured: Boolean(opts.apiKey),
+      script_path: scriptPath,
+      launcher_path: vbsPath,
+      config_path: configPath,
+      command: taskRunCmd,
+    };
+  }
+
+  if (platform === 'darwin') {
+    const launchAgentsDir = path.join(homeDir, 'Library', 'LaunchAgents');
+    const plistPath = path.join(launchAgentsDir, `${MAC_PLIST_LABEL}.plist`);
+    const logPath = path.join(cacheDir, 'scheduler.log');
+    const plistXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0">',
+      '<dict>',
+      '  <key>Label</key>',
+      `  <string>${escapeXml(MAC_PLIST_LABEL)}</string>`,
+      '  <key>ProgramArguments</key>',
+      '  <array>',
+      `    <string>${escapeXml(nodeExec)}</string>`,
+      `    <string>${escapeXml(scriptPath)}</string>`,
+      '    <string>--config</string>',
+      `    <string>${escapeXml(configPath)}</string>`,
+      '  </array>',
+      '  <key>StartInterval</key>',
+      `  <integer>${opts.intervalMinutes * 60}</integer>`,
+      '  <key>RunAtLoad</key>',
+      '  <true/>',
+      '  <key>ProcessType</key>',
+      '  <string>Background</string>',
+      '  <key>StandardOutPath</key>',
+      `  <string>${escapeXml(logPath)}</string>`,
+      '  <key>StandardErrorPath</key>',
+      `  <string>${escapeXml(logPath)}</string>`,
+      '</dict>',
+      '</plist>',
+      '',
+    ].join('\n');
+
+    if (opts.dryRun) {
+      return {
+        action: 'install',
+        dry_run: true,
+        platform,
+        backend: 'launchd',
+        label: MAC_PLIST_LABEL,
+        interval_minutes: opts.intervalMinutes,
+        brain_url: opts.url,
+        api_key_configured: Boolean(opts.apiKey),
+        script_path: scriptPath,
+        files_to_write: [configPath, plistPath],
+        command: `launchctl load -w "${plistPath}"`,
+      };
+    }
+
+    writeRestrictedConfig(configPath, opts);
+    fs.mkdirSync(launchAgentsDir, { recursive: true });
+    fs.writeFileSync(plistPath, plistXml, 'utf8');
+    spawnSync('launchctl', ['unload', plistPath], { encoding: 'utf8' });
+    const loadRes = spawnSync('launchctl', ['load', '-w', plistPath], { encoding: 'utf8' });
+    if (loadRes.status !== 0) {
+      throw new Error(
+        `Failed to load LaunchAgent "${plistPath}": ${(loadRes.stderr || loadRes.stdout || '').trim()}`,
+      );
+    }
+    return {
+      action: 'install',
+      dry_run: false,
+      platform,
+      backend: 'launchd',
+      label: MAC_PLIST_LABEL,
+      interval_minutes: opts.intervalMinutes,
+      brain_url: opts.url,
+      api_key_configured: Boolean(opts.apiKey),
+      script_path: scriptPath,
+      plist_path: plistPath,
+      config_path: configPath,
+    };
+  }
+
+  // Linux: prefer systemd --user timer, fall back to user crontab
+  if (hasSystemdUser()) {
+    const userUnitDir = path.join(homeDir, '.config', 'systemd', 'user');
+    const servicePath = path.join(userUnitDir, `${LINUX_UNIT_NAME}.service`);
+    const timerPath = path.join(userUnitDir, `${LINUX_UNIT_NAME}.timer`);
+    const serviceUnit = [
+      '[Unit]',
+      'Description=Brain Incremental Local Conversation Harvester',
+      'After=network-online.target',
+      '',
+      '[Service]',
+      'Type=oneshot',
+      `ExecStart="${nodeExec}" "${scriptPath}" --config "${configPath}"`,
+      'Nice=10',
+      '',
+    ].join('\n');
+    const timerUnit = [
+      '[Unit]',
+      `Description=Run Brain Incremental Local Conversation Harvester every ${opts.intervalMinutes} minutes`,
+      '',
+      '[Timer]',
+      'OnBootSec=1min',
+      `OnUnitActiveSec=${opts.intervalMinutes}min`,
+      'Persistent=true',
+      '',
+      '[Install]',
+      'WantedBy=timers.target',
+      '',
+    ].join('\n');
+
+    if (opts.dryRun) {
+      return {
+        action: 'install',
+        dry_run: true,
+        platform,
+        backend: 'systemd-user',
+        unit: `${LINUX_UNIT_NAME}.timer`,
+        interval_minutes: opts.intervalMinutes,
+        brain_url: opts.url,
+        api_key_configured: Boolean(opts.apiKey),
+        script_path: scriptPath,
+        peer_sync_timer_active: isSystemdTimerActive('brain-harvest-sync.timer'),
+        files_to_write: [configPath, servicePath, timerPath],
+        command: `systemctl --user daemon-reload && systemctl --user enable --now ${LINUX_UNIT_NAME}.timer`,
+      };
+    }
+
+    writeRestrictedConfig(configPath, opts);
+    fs.mkdirSync(userUnitDir, { recursive: true });
+    fs.writeFileSync(servicePath, serviceUnit, 'utf8');
+    fs.writeFileSync(timerPath, timerUnit, 'utf8');
+    spawnSync('systemctl', ['--user', 'daemon-reload'], { encoding: 'utf8' });
+    const enRes = spawnSync(
+      'systemctl',
+      ['--user', 'enable', '--now', `${LINUX_UNIT_NAME}.timer`],
+      { encoding: 'utf8' },
+    );
+    if (enRes.status !== 0) {
+      throw new Error(
+        `Failed to enable systemd user timer "${LINUX_UNIT_NAME}.timer": ${(enRes.stderr || enRes.stdout || '').trim()}`,
+      );
+    }
+    return {
+      action: 'install',
+      dry_run: false,
+      platform,
+      backend: 'systemd-user',
+      unit: `${LINUX_UNIT_NAME}.timer`,
+      interval_minutes: opts.intervalMinutes,
+      brain_url: opts.url,
+      api_key_configured: Boolean(opts.apiKey),
+      script_path: scriptPath,
+      service_path: servicePath,
+      timer_path: timerPath,
+      config_path: configPath,
+      peer_sync_timer_active: isSystemdTimerActive('brain-harvest-sync.timer'),
+    };
+  }
+
+  // Linux crontab fallback (WSL without systemd, headless containers)
+  const shPath = path.join(cacheDir, 'run-harvest.sh');
+  const logPath = path.join(cacheDir, 'scheduler.log');
+  const shBody = [
+    '#!/usr/bin/env sh',
+    `exec "${nodeExec}" "${scriptPath}" --config "${configPath}" >> "${logPath}" 2>&1`,
+    '',
+  ].join('\n');
+  const cronExpr = opts.intervalMinutes <= 59
+    ? `*/${opts.intervalMinutes} * * * *`
+    : `0 */${Math.max(1, Math.round(opts.intervalMinutes / 60))} * * *`;
+  const cronLine = `${cronExpr} "${shPath}" ${CRON_MARKER}`;
+
+  if (opts.dryRun) {
+    return {
+      action: 'install',
+      dry_run: true,
+      platform,
+      backend: 'crontab',
+      interval_minutes: opts.intervalMinutes,
+      brain_url: opts.url,
+      api_key_configured: Boolean(opts.apiKey),
+      script_path: scriptPath,
+      files_to_write: [configPath, shPath],
+      cron_entry: cronLine,
+    };
+  }
+
+  writeRestrictedConfig(configPath, opts);
+  fs.writeFileSync(shPath, shBody, { encoding: 'utf8', mode: 0o700 });
+  fs.chmodSync(shPath, 0o700);
+  const existingCron = spawnSync('crontab', ['-l'], { encoding: 'utf8' });
+  const priorLines = existingCron.status === 0
+    ? (existingCron.stdout || '').split('\n').filter((l) => l.trim() && !l.includes(CRON_MARKER))
+    : [];
+  priorLines.push(cronLine);
+  const setCron = spawnSync('crontab', ['-'], {
+    input: `${priorLines.join('\n')}\n`,
+    encoding: 'utf8',
+  });
+  if (setCron.status !== 0) {
+    throw new Error(
+      `Failed to install user crontab entry: ${(setCron.stderr || setCron.stdout || '').trim()}`,
+    );
+  }
+  return {
+    action: 'install',
+    dry_run: false,
+    platform,
+    backend: 'crontab',
+    interval_minutes: opts.intervalMinutes,
+    brain_url: opts.url,
+    api_key_configured: Boolean(opts.apiKey),
+    script_path: scriptPath,
+    launcher_path: shPath,
+    config_path: configPath,
+    cron_entry: cronLine,
+  };
+}
+
 async function main() {
   const started = Date.now();
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  if (opts.installScheduler || opts.uninstallScheduler || opts.schedulerStatus) {
+    const result = await manageScheduler(opts);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  const lockToken = opts.dryRun ? null : acquireProcessLock(opts);
+  if (lockToken && typeof lockToken === 'object' && lockToken.locked) {
+    console.log(
+      JSON.stringify(
+        {
+          host: opts.host,
+          platform: os.platform(),
+          skipped_locked: true,
+          holder_pid: lockToken.holderPid,
+          lock_path: lockToken.lockPath,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  try {
   const homeDir = os.homedir();
 
   const shouldRun = (a) => !opts.agents || opts.agents.has(a);
@@ -1610,6 +2489,9 @@ async function main() {
   };
 
   console.log(JSON.stringify(summary, null, 2));
+  } finally {
+    releaseProcessLock(lockToken);
+  }
 }
 
 main().catch((err) => {

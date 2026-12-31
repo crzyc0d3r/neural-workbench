@@ -74,6 +74,27 @@ node scripts/harvest-local.mjs --agents codex,claude-code --no-wsl --url http://
 
 Check `changed_sessions`, `skipped_unchanged_sessions`, `uploaded` and `wsl` in the JSON report. The harvester tracks session fingerprints under `~/.cache/brain-harvest/`. Use `--full` to rescan unchanged sessions, `--state-file` to select a different cache file, and `--include-subagents` to include supported subagent histories. Keep `--host` stable across runs. Thread IDs depend on host, agent and session ID, and memory IDs depend on the thread and message position.
 
+### Periodic local scheduler
+
+On workstations that cannot accept inbound SSH from the Brain host (such as Windows desktops or laptops), register a user-level background schedule with `--install-scheduler` (default every 5 minutes, configurable via `--interval-minutes 1..1439`). Both [harvest-local.mjs](../scripts/harvest-local.mjs) and [brain-connect.mjs](../scripts/brain-connect.mjs) accept the scheduler flags:
+
+```sh
+# Preview scheduler files and OS registration without modifying the system
+node scripts/brain-connect.mjs --agent all --install-scheduler --url http://127.0.0.1:8787 --dry-run
+
+# Apply agent configs and register the 5-minute background harvester
+node scripts/brain-connect.mjs --agent all --install-scheduler --url http://127.0.0.1:8787 --apply
+
+# Inspect or remove the scheduled harvester
+node scripts/harvest-local.mjs --scheduler-status
+node scripts/harvest-local.mjs --uninstall-scheduler
+```
+
+- **Windows:** Creates the `BrainHarvestSync` Task Scheduler job using a hidden `wscript.exe` launcher (`~/.cache/brain-harvest/run-harvest.vbs`) with an exclusive lockfile so runs never flash a console window or overlap.
+- **macOS:** Loads `~/Library/LaunchAgents/com.neuralworkbench.brain-harvest.plist` via `launchctl`.
+- **Linux:** Enables `~/.config/systemd/user/brain-harvest.timer` when `systemd --user` is active, or falls back to a marked user `crontab` entry.
+- **Credentials:** Scheduler defaults and any `BRAIN_API_KEY` are stored in `~/.cache/brain-harvest/scheduler-config.json` with restricted user permissions rather than exposed on the scheduled command line.
+
 ### Multi-machine Tailscale sync
 
 [sync-tailscale.mjs](../scripts/sync-tailscale.mjs) runs the local harvester and streams it over SSH to online peers discovered by `tailscale status --json`. It filters by owner when the local Tailscale user ID is available. Verify the peer list first. Even a dry run opens SSH connections, accepts new host keys and passes any configured API key as a command argument.
