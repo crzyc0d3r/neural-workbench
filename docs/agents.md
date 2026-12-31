@@ -28,22 +28,24 @@ To point a second workstation (for example over Tailscale or LAN) at a single Br
 | Agent | Transport | What gets installed or configured | Template folder |
 | --- | --- | --- | --- |
 | **Antigravity** | Streamable HTTP (or stdio) | `~/.gemini/config/mcp_config.json`, `skills/brain-memory/SKILL.md`, `rules/brain-memory.md` (`always_on`) | [integrations/antigravity](../integrations/antigravity) |
-| **Claude Code** | Streamable HTTP (or stdio) | `~/.claude.json`, `~/.claude/skills/brain-memory/SKILL.md`, `~/.claude/CLAUDE.md`, `UserPromptSubmit` & `Stop` hooks | [integrations/claude-code](../integrations/claude-code) |
+| **Claude Code** | Streamable HTTP (or stdio) | `~/.claude.json`, `~/.claude/skills/brain-memory/SKILL.md`, `~/.claude/CLAUDE.md`, cross-platform Node `UserPromptSubmit` & `Stop` hooks | [integrations/claude-code](../integrations/claude-code) |
 | **Claude Desktop** | stdio bridge | `claude_desktop_config.json` + Project Instructions | [integrations/claude-desktop](../integrations/claude-desktop) |
 | **ChatGPT** | Remote HTTPS + OAuth 2.1 / Bearer | Connector URL (`https://<domain>/mcp`) + Custom Instructions | [integrations/chatgpt](../integrations/chatgpt) |
-| **Grok** | Remote HTTPS + OAuth 2.1 / Bearer | Connector URL (`https://<domain>/mcp`) + Custom Instructions | [integrations/grok](../integrations/grok) |
+| **Grok (CLI & Web)** | Streamable HTTP / Remote HTTPS | `~/.grok/config.toml` + `skills/brain-memory` + `rules/brain-memory.md`, plus Web/API Connector & Custom Instructions | [integrations/grok](../integrations/grok) |
 | **Cursor** | Streamable HTTP (or stdio) | `~/.cursor/mcp.json` + `~/.cursor/rules/brain-memory.mdc` (`alwaysApply: true`) | [integrations/cursor](../integrations/cursor) |
 | **Windsurf** | Streamable HTTP (or stdio) | `~/.codeium/windsurf/mcp_config.json` + `memories/global_rules.md` | [integrations/windsurf](../integrations/windsurf) |
 | **OpenAI Codex CLI** | Streamable HTTP (or stdio) | `~/.codex/config.toml` + `~/.codex/AGENTS.md` | [integrations/codex](../integrations/codex) |
 | **Gemini CLI** | Streamable HTTP (or stdio) | `~/.gemini/settings.json` + `~/.gemini/GEMINI.md` | [integrations/gemini-cli](../integrations/gemini-cli) |
+| **Cline (VS Code / Cursor)** | stdio bridge | `cline_mcp_settings.json` in VS Code / Cursor `globalStorage` | `scripts/brain-connect.mjs` |
+| **Continue** | stdio bridge | `~/.continue/config.json` + `~/.continue/skills/brain-memory/SKILL.md` | [integrations/continue](../integrations/continue) |
 
 You can also view and copy tailored configs—with newly created API keys substituted live—in **Web UI → Agent Setup Hub**.
 
 ## Backfilling existing conversations
 
-### Local agents (Antigravity, Claude Code, Codex CLI, Gemini CLI)
+### Local agents (Antigravity, Claude Code, Claude Desktop, Codex CLI & Desktop, Cursor, Grok CLI, Gemini CLI)
 
-[scripts/harvest-local.mjs](../scripts/harvest-local.mjs) scans local transcripts on Linux, macOS, and Windows, filters out internal subagent/system noise, derives deterministic UUIDs from `(host, agent, sessionId, turnIndex)`, and uploads in bounded batches to `POST /api/restore`. Because IDs are deterministic, re-running the harvester never creates duplicates.
+[scripts/harvest-local.mjs](../scripts/harvest-local.mjs) scans local transcripts and SQLite stores (`node:sqlite`) on Linux, macOS, and Windows (plus default WSL distros on Windows), sanitizes invalid UTF-8/NUL bytes, filters out internal subagent/system noise, derives deterministic UUIDs from `(host, agent, sessionId, turnIndex)`, and uploads in bounded batches to `POST /api/restore`. Because IDs are deterministic, re-running the harvester never creates duplicates.
 
 ```sh
 # Preview what will be harvested on this machine
