@@ -223,6 +223,10 @@ const DETECTED_CLI_NAMES: &[(&str, &str, &str)] = &[
     ("gemini", "Gemini CLI", "gemini -p <prompt> [-m <m>]"),
     ("gemini-api", "Gemini API CLI", "gemini-api <prompt>"),
     ("agy", "Antigravity CLI", "agy <custom args> {{prompt}}"),
+    ("cursor-agent", "Cursor CLI", "cursor-agent -p <prompt> [--model <m>]"),
+    ("opencode", "OpenCode CLI", "opencode run <prompt> [-m <m>]"),
+    ("grok", "Grok CLI", "grok -p <prompt>"),
+    ("copilot", "GitHub Copilot CLI", "copilot -p <prompt> [--model <m>]"),
     ("aider", "Aider", "aider --yes-always --no-git --message <prompt>"),
     ("ollama", "Ollama", "ollama run <model> <prompt>"),
 ];
@@ -1823,6 +1827,42 @@ fn build_cli_plan(req: &CliAgentCallInput, prompt: &str, ollama_default: &str) -
             args.extend(extra);
             args.extend(["-p".to_string(), prompt.to_string()]);
             builtin("gemini", "gemini", args)
+        }
+        "cursor-agent" | "cursor_agent" | "cursor-cli" | "cursor_cli" if custom.is_none() => {
+            let mut args = vec![];
+            if let Some(m) = model {
+                args.extend(["--model".to_string(), m.to_string()]);
+            }
+            args.extend(extra);
+            args.extend(["-p".to_string(), prompt.to_string()]);
+            builtin("cursor-agent", "cursor-agent", args)
+        }
+        "opencode" | "opencode-cli" | "opencode_cli" if custom.is_none() => {
+            let mut args = vec!["run".to_string()];
+            if let Some(m) = model {
+                args.extend(["-m".to_string(), m.to_string()]);
+            }
+            args.extend(extra);
+            args.push(prompt.to_string());
+            builtin("opencode", "opencode", args)
+        }
+        "grok" | "grok-cli" | "grok_cli" if custom.is_none() => {
+            let mut args = vec![];
+            if let Some(m) = model {
+                args.extend(["-m".to_string(), m.to_string()]);
+            }
+            args.extend(extra);
+            args.extend(["-p".to_string(), prompt.to_string()]);
+            builtin("grok", "grok", args)
+        }
+        "copilot" | "copilot-cli" | "copilot_cli" if custom.is_none() => {
+            let mut args = vec![];
+            if let Some(m) = model {
+                args.extend(["--model".to_string(), m.to_string()]);
+            }
+            args.extend(extra);
+            args.extend(["-p".to_string(), prompt.to_string()]);
+            builtin("copilot", "copilot", args)
         }
         "ollama" if custom.is_none() => {
             let m = model.unwrap_or(ollama_default).to_string();

@@ -37,7 +37,7 @@ const AGENT_TABS: AgentTabDef[] = [
   {
     id: 'antigravity',
     badgeAgent: 'antigravity',
-    label: 'Antigravity',
+    label: 'Antigravity & agy CLI',
     category: 'local',
     configFile: '~/.gemini/config/mcp_config.json',
     instructionsLabel: 'Antigravity Skill / Always-On Rule',
@@ -69,18 +69,26 @@ const AGENT_TABS: AgentTabDef[] = [
   {
     id: 'grok',
     badgeAgent: 'grok',
-    label: 'Grok',
+    label: 'Grok CLI & Web',
     category: 'remote',
-    configFile: 'Remote MCP Connector (OAuth 2.1 / Bearer)',
-    instructionsLabel: 'Grok Custom Instructions',
+    configFile: '~/.grok/config.toml & Remote MCP (OAuth 2.1)',
+    instructionsLabel: 'Grok Skill / Custom Instructions',
   },
   {
     id: 'cursor',
     badgeAgent: 'cursor',
-    label: 'Cursor',
+    label: 'Cursor & CLI',
     category: 'local',
     configFile: '~/.cursor/mcp.json',
     instructionsLabel: '.cursor/rules/brain-memory.mdc',
+  },
+  {
+    id: 'opencode',
+    badgeAgent: 'opencode',
+    label: 'OpenCode CLI',
+    category: 'local',
+    configFile: '~/.config/opencode/opencode.json',
+    instructionsLabel: '~/.config/opencode/AGENTS.md',
   },
   {
     id: 'windsurf',
@@ -105,6 +113,14 @@ const AGENT_TABS: AgentTabDef[] = [
     category: 'local',
     configFile: '~/.gemini/settings.json',
     instructionsLabel: 'GEMINI.md',
+  },
+  {
+    id: 'copilot',
+    badgeAgent: 'copilot',
+    label: 'Copilot CLI',
+    category: 'local',
+    configFile: '~/.copilot/mcp-config.json',
+    instructionsLabel: 'copilot-instructions.md / Skill',
   },
 ];
 

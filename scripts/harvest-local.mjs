@@ -162,7 +162,7 @@ Harvest Options:
   --url <url>                Brain server base URL (default: $BRAIN_URL or http://127.0.0.1:8787)
   --api-key <key>            Optional admin Bearer API key (default: $BRAIN_API_KEY)
   --host <name>              Stable machine label for deterministic thread IDs (default: hostname)
-  --agents <a,b,...>         Comma-separated subset (antigravity,claude-code,claude-desktop,codex,cursor,grok,gemini-cli)
+  --agents <a,b,...>         Comma-separated subset (antigravity,claude-code,claude-desktop,codex,cursor,opencode,grok,gemini-cli,copilot)
   --include-subagents        Include supported subagent histories
   --no-wsl                   Skip nested WSL distribution scan when running on Windows
   --exports-dir <dir>        Also import ChatGPT / Claude / Grok export JSON archives from <dir>
@@ -1360,6 +1360,333 @@ function harvestGeminiCli(homeDir, opts) {
 }
 
 // ---------------------------------------------------------------------------
+// 8. OpenCode CLI Harvester (SQLite opencode.db + legacy JSON storage)
+// ---------------------------------------------------------------------------
+async function harvestOpenCode(homeDir, opts) {
+  const sessions = [];
+  const seenSessions = new Set();
+  const dbCandidates = [
+    path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db'),
+  ];
+  if (os.platform() === 'win32' && process.env.LOCALAPPDATA) {
+    dbCandidates.push(path.join(process.env.LOCALAPPDATA, 'opencode', 'opencode.db'));
+  }
+
+  const DatabaseSync = await getDatabaseSync();
+  if (DatabaseSync) {
+    for (const dbPath of [...new Set(dbCandidates)]) {
+      if (!fs.existsSync(dbPath)) continue;
+      let db;
+      try {
+        db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        const tables = new Set(
+          db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .all()
+            .map((r) => r.name),
+        );
+        if (!tables.has('session_v2') || !tables.has('session_message')) continue;
+
+        const hasPart = tables.has('session_part');
+        const rows = db
+          .prepare(
+            'SELECT id, parent_id, directory, title, model, time_created, time_updated FROM session_v2 ORDER BY time_updated ASC',
+          )
+          .all();
+        const msgStmt = db.prepare(
+          'SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC',
+        );
+        const partStmt = hasPart
+          ? db.prepare(
+              'SELECT ordinal, type, data FROM session_part WHERE message_id = ? ORDER BY ordinal ASC',
+            )
+          : null;
+
+        for (const sRow of rows) {
+          const sessionId = String(sRow.id || '').trim();
+          if (!sessionId || seenSessions.has(sessionId)) continue;
+          if (sRow.parent_id && !opts.includeSubagents) continue;
+
+          const msgRows = msgStmt.all(sessionId);
+          const messages = [];
+          for (const m of msgRows) {
+            let mData = {};
+            try {
+              mData = JSON.parse(m.data || '{}');
+            } catch {
+              mData = {};
+            }
+            const rawRole = String(mData.role || m.type || '').toLowerCase();
+            const role =
+              rawRole === 'user'
+                ? 'user'
+                : rawRole === 'assistant' || rawRole === 'model'
+                  ? 'assistant'
+                  : null;
+            if (!role) continue;
+
+            const textParts = [];
+            if (partStmt) {
+              const parts = partStmt.all(m.id);
+              for (const p of parts) {
+                let pData = {};
+                try {
+                  pData = JSON.parse(p.data || '{}');
+                } catch {
+                  pData = {};
+                }
+                const pType = String(p.type || pData.type || '').toLowerCase();
+                if (pType === 'text' || !pType) {
+                  const t = pData.text || pData.content || '';
+                  if (typeof t === 'string' && t.trim()) textParts.push(t.trim());
+                }
+              }
+            }
+            if (textParts.length === 0) {
+              const fallbackTxt = extractBlocksText(mData.content || mData.text || mData.parts || '');
+              if (fallbackTxt) textParts.push(fallbackTxt);
+            }
+
+            const cleaned = cleanText(textParts.join('\n\n'));
+            if (!cleaned) continue;
+            messages.push({
+              role,
+              content: cleaned,
+              model: String(mData.modelID || mData.model || sRow.model || ''),
+              created_at: safeIso(m.time_created || mData?.time?.created, new Date()),
+            });
+          }
+
+          if (messages.length === 0 || !messages.some((x) => x.role === 'user')) continue;
+          seenSessions.add(sessionId);
+          const cwd = String(sRow.directory || '');
+          sessions.push({
+            sessionId,
+            agent: 'opencode',
+            topicName: topicFromCwd(cwd, 'opencode'),
+            title:
+              String(sRow.title || '').trim() ||
+              deriveTitle(messages, `OpenCode ${sessionId.slice(0, 8)}`),
+            messages,
+            metadata: {
+              host: opts.host,
+              cwd,
+              source_path: dbPath,
+              original_session_id: sessionId,
+            },
+          });
+        }
+      } catch {
+        // ignore locked/corrupt DB and continue
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  // Legacy OpenCode v1 JSON storage (~/.local/share/opencode/storage/session/<proj>/<ses>.json)
+  const v1Root = path.join(homeDir, '.local', 'share', 'opencode', 'storage');
+  const v1SessionDir = path.join(v1Root, 'session');
+  if (fs.existsSync(v1SessionDir)) {
+    const sFiles = walkFiles(v1SessionDir, (_full, name) => name.endsWith('.json'));
+    for (const sf of sFiles) {
+      let sObj;
+      let stat;
+      try {
+        sObj = JSON.parse(fs.readFileSync(sf, 'utf8'));
+        stat = fs.statSync(sf);
+      } catch {
+        continue;
+      }
+      const sessionId = String(sObj?.id || path.basename(sf, '.json')).trim();
+      if (!sessionId || seenSessions.has(sessionId)) continue;
+      if (sObj?.parentID && !opts.includeSubagents) continue;
+
+      const msgDir = path.join(v1Root, 'message', sessionId);
+      if (!fs.existsSync(msgDir)) continue;
+      const mFiles = walkFiles(msgDir, (_full, name) => name.endsWith('.json')).sort();
+      const messages = [];
+      for (const mf of mFiles) {
+        let mObj;
+        try {
+          mObj = JSON.parse(fs.readFileSync(mf, 'utf8'));
+        } catch {
+          continue;
+        }
+        const role =
+          mObj?.role === 'user' ? 'user' : mObj?.role === 'assistant' ? 'assistant' : null;
+        if (!role) continue;
+        const partDir = path.join(v1Root, 'part', String(mObj.id || path.basename(mf, '.json')));
+        const textChunks = [];
+        if (fs.existsSync(partDir)) {
+          for (const pf of walkFiles(partDir, (_f, n) => n.endsWith('.json')).sort()) {
+            try {
+              const pObj = JSON.parse(fs.readFileSync(pf, 'utf8'));
+              if ((!pObj.type || pObj.type === 'text') && typeof pObj.text === 'string') {
+                textChunks.push(pObj.text);
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+        const txt = cleanText(textChunks.join('\n\n') || extractBlocksText(mObj.content || ''));
+        if (!txt) continue;
+        messages.push({
+          role,
+          content: txt,
+          model: String(mObj?.modelID || ''),
+          created_at: safeIso(mObj?.time?.created, stat.mtime),
+        });
+      }
+      if (messages.length === 0 || !messages.some((x) => x.role === 'user')) continue;
+      seenSessions.add(sessionId);
+      const cwd = String(sObj?.directory || '');
+      sessions.push({
+        sessionId,
+        agent: 'opencode',
+        topicName: topicFromCwd(cwd, 'opencode'),
+        title: String(sObj?.title || '').trim() || deriveTitle(messages, `OpenCode ${sessionId.slice(0, 8)}`),
+        messages,
+        metadata: { host: opts.host, cwd, source_path: sf, original_session_id: sessionId },
+      });
+    }
+  }
+
+  return sessions;
+}
+
+// ---------------------------------------------------------------------------
+// 9. GitHub Copilot CLI Harvester (~/.copilot/session-state)
+// ---------------------------------------------------------------------------
+function harvestCopilotCli(homeDir, opts) {
+  const copilotHome = process.env.COPILOT_HOME || path.join(homeDir, '.copilot');
+  const stateDir = path.join(copilotHome, 'session-state');
+  if (!fs.existsSync(stateDir)) return [];
+
+  const files = walkFiles(
+    stateDir,
+    (_full, name) => name.endsWith('.jsonl') || name.endsWith('.json'),
+  );
+  const sessions = [];
+  const seenSessions = new Set();
+
+  for (const file of files) {
+    let raw;
+    let stat;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+      stat = fs.statSync(file);
+    } catch {
+      continue;
+    }
+
+    const baseName = path.basename(file);
+    const parentName = path.basename(path.dirname(file));
+    const defaultId =
+      baseName === 'events.jsonl' || baseName === 'transcript.jsonl' || baseName === 'session.json'
+        ? parentName
+        : baseName.replace(/\.(jsonl|json)$/i, '');
+
+    const messages = [];
+    let sessionId = defaultId;
+    let cwd = '';
+    let titleHint = '';
+
+    if (file.endsWith('.jsonl')) {
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        let obj;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!cwd && typeof obj?.data?.cwd === 'string') cwd = obj.data.cwd;
+        if (!cwd && typeof obj?.cwd === 'string') cwd = obj.cwd;
+        if (typeof obj?.sessionId === 'string' && obj.sessionId) sessionId = obj.sessionId;
+        if (typeof obj?.data?.sessionId === 'string' && obj.data.sessionId) {
+          sessionId = obj.data.sessionId;
+        }
+
+        const evType = String(obj.type || obj.role || '').toLowerCase();
+        let role = null;
+        if (evType === 'user' || evType === 'user.message' || evType === 'user_message') {
+          role = 'user';
+        } else if (
+          evType === 'assistant' ||
+          evType === 'assistant.message' ||
+          evType === 'assistant_message'
+        ) {
+          role = 'assistant';
+        }
+        if (!role) continue;
+
+        const payload = obj.data && typeof obj.data === 'object' ? obj.data : obj;
+        const txt = cleanText(
+          extractBlocksText(payload.content || payload.message || payload.text || ''),
+        );
+        if (!txt) continue;
+        messages.push({
+          role,
+          content: txt,
+          model: String(payload.model || obj.model || ''),
+          created_at: safeIso(obj.timestamp || payload.timestamp, stat.mtime),
+        });
+      }
+    } else {
+      let data;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (typeof data?.sessionId === 'string' && data.sessionId) sessionId = data.sessionId;
+      if (typeof data?.id === 'string' && data.id) sessionId = data.id;
+      if (typeof data?.cwd === 'string') cwd = data.cwd;
+      if (typeof data?.summary === 'string') titleHint = data.summary;
+      const arr = Array.isArray(data?.messages)
+        ? data.messages
+        : Array.isArray(data?.history)
+          ? data.history
+          : [];
+      for (const m of arr) {
+        const r = String(m?.role || m?.type || '').toLowerCase();
+        const role = r === 'user' ? 'user' : r === 'assistant' ? 'assistant' : null;
+        if (!role) continue;
+        const txt = cleanText(extractBlocksText(m.content || m.text || m.message || ''));
+        if (!txt) continue;
+        messages.push({
+          role,
+          content: txt,
+          model: String(m.model || ''),
+          created_at: safeIso(m.timestamp || m.createdAt, stat.mtime),
+        });
+      }
+    }
+
+    if (messages.length === 0 || !messages.some((m) => m.role === 'user')) continue;
+    if (seenSessions.has(sessionId)) continue;
+    seenSessions.add(sessionId);
+
+    sessions.push({
+      sessionId,
+      agent: 'copilot',
+      topicName: topicFromCwd(cwd, 'copilot'),
+      title: titleHint.trim() || deriveTitle(messages, `Copilot CLI ${sessionId.slice(0, 8)}`),
+      messages,
+      metadata: { host: opts.host, cwd, source_path: file, original_session_id: sessionId },
+    });
+  }
+
+  return sessions;
+}
+
+// ---------------------------------------------------------------------------
 // Build BrainSnapshot batch from normalized sessions
 // ---------------------------------------------------------------------------
 function buildSnapshot(sessions, defaultHost) {
@@ -2393,8 +2720,10 @@ async function main() {
     ['claude-desktop', async () => harvestClaudeDesktop(homeDir, opts)],
     ['codex', async () => harvestCodex(homeDir, opts)],
     ['cursor', async () => harvestCursor(homeDir, opts)],
+    ['opencode', async () => harvestOpenCode(homeDir, opts)],
     ['grok', async () => harvestGrokCli(homeDir, opts)],
     ['gemini-cli', async () => harvestGeminiCli(homeDir, opts)],
+    ['copilot', async () => harvestCopilotCli(homeDir, opts)],
   ];
 
   for (const [name, fn] of collectors) {

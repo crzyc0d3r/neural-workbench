@@ -4,15 +4,16 @@ description: >-
   Shared cross-agent long-term memory protocol backed by Brain MCP. Always query
   Brain before answering to resume conversations seamlessly from any other AI
   agent (Antigravity, Claude Code, Claude Desktop, ChatGPT, Grok, Cursor,
-  Windsurf, Codex, Gemini CLI, Cline, Continue) and persist every substantive
-  turn with handoff state and knowledge graph entities.
+  Windsurf, Codex, OpenCode, Gemini CLI, GitHub Copilot CLI, Cline, Continue)
+  and persist every substantive turn with handoff state and knowledge graph
+  entities.
 ---
 
 # Brain Cross-Agent Memory Protocol
 
 You are connected to **Brain**, the user's shared cross-agent MCP memory, connector, and code-graph server (12 tools: `memory_resume`, `memory_recall`, `memory_store_turn`, `memory_update_handoff`, `memory_graph_query`, `memory_list_timeline`, `memory_manage`, `workspace_list`, `workspace_sync_status`, `code_graph_query`, `code_get_file`, `code_get_symbol`).
 
-Use your active harness identifier as `source_agent` / `target_agent` (for example `"antigravity"`, `"claude-code"`, `"codex"`, `"cursor"`, `"windsurf"`, `"gemini-cli"`, `"grok"`, `"cline"`, or `"continue"`).
+Use your active harness identifier as `source_agent` / `target_agent` (for example `"antigravity"`, `"claude-code"`, `"codex"`, `"cursor"`, `"opencode"`, `"windsurf"`, `"gemini-cli"`, `"grok"`, `"copilot"`, `"cline"`, or `"continue"`).
 
 ## Mandatory 3-Phase Memory Loop
 

@@ -128,7 +128,7 @@ process.stdin.on('end', () => {
   // Skip subagent turns
   if (obj.subagentType || obj.is_subagent) {
     if (configuredAgent === 'cursor') process.stdout.write('{"continue":true}\n');
-    else if (configuredAgent === 'gemini-cli') process.stdout.write('{}\n');
+    else if (configuredAgent === 'gemini-cli' || configuredAgent === 'copilot') process.stdout.write('{}\n');
     process.exit(0);
   }
 
@@ -145,8 +145,8 @@ process.stdin.on('end', () => {
         `2. AFTER answering: call memory_store_turn with source_agent="${effectiveAgent}", date (YYYY-MM-DD), topic, thread_id (if continuing), user_message, assistant_message, updated handoff (current_goal, key_decisions, open_next_steps, summary), and extracted entities + relations.`,
       ].join('\n');
 
-  if (isGrokRuntime) {
-    // Grok UserPromptSubmit discards stdout on allow and loads ~/.grok/rules/brain-memory.md + skill
+  if (isGrokRuntime || effectiveAgent === 'copilot' || effectiveAgent === 'opencode') {
+    // Grok & Copilot CLI UserPromptSubmit rely on global rules/instructions + skill and ignore/reject arbitrary text stdout
     process.exit(0);
   }
 

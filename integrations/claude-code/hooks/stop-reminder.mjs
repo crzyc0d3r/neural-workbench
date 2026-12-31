@@ -77,10 +77,13 @@ function discoverBrainEndpoint(agent, explicitUrl, explicitKey) {
     try {
       const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
       const data = JSON.parse(raw);
-      const b = data?.mcpServers?.brain;
+      const b = data?.mcpServers?.brain || data?.mcp?.servers?.brain || data?.mcp?.brain;
       if (!b || typeof b !== 'object') return null;
-      const u = cleanBaseUrl(b.url || b.httpUrl || b.serverUrl || b?.env?.BRAIN_URL || '');
-      const k = extractBearer(b.headers) || b?.env?.BRAIN_API_KEY || '';
+      const u = cleanBaseUrl(
+        b.url || b.httpUrl || b.serverUrl || b?.env?.BRAIN_URL || b?.environment?.BRAIN_URL || '',
+      );
+      const k =
+        extractBearer(b.headers) || b?.env?.BRAIN_API_KEY || b?.environment?.BRAIN_API_KEY || '';
       return u ? { baseUrl: u, apiKey: k } : null;
     } catch {
       return null;
@@ -112,6 +115,8 @@ function discoverBrainEndpoint(agent, explicitUrl, explicitKey) {
   if (agent === 'cursor') ordered.push(() => tryJson(path.join(home, '.cursor', 'mcp.json')));
   if (agent === 'gemini-cli') ordered.push(() => tryJson(path.join(home, '.gemini', 'settings.json')));
   if (agent === 'grok') ordered.push(() => tryToml(path.join(home, '.grok', 'config.toml')));
+  if (agent === 'copilot') ordered.push(() => tryJson(path.join(home, '.copilot', 'mcp-config.json')));
+  if (agent === 'opencode') ordered.push(() => tryJson(path.join(home, '.config', 'opencode', 'opencode.json')));
 
   ordered.push(
     () => tryJson(path.join(home, '.claude.json')),
@@ -120,6 +125,8 @@ function discoverBrainEndpoint(agent, explicitUrl, explicitKey) {
     () => tryJson(path.join(home, '.gemini', 'settings.json')),
     () => tryJson(path.join(home, '.gemini', 'config', 'mcp_config.json')),
     () => tryToml(path.join(home, '.grok', 'config.toml')),
+    () => tryJson(path.join(home, '.copilot', 'mcp-config.json')),
+    () => tryJson(path.join(home, '.config', 'opencode', 'opencode.json')),
   );
 
   for (const probe of ordered) {
@@ -820,7 +827,7 @@ process.stdin.on('end', async () => {
   const effectiveAgent = isGrokRuntime ? 'grok' : configuredAgent;
 
   const emitCleanExit = (code = 0) => {
-    if (effectiveAgent === 'gemini-cli' || effectiveAgent === 'cursor') {
+    if (effectiveAgent === 'gemini-cli' || effectiveAgent === 'cursor' || effectiveAgent === 'copilot') {
       process.stdout.write('{}\n');
     }
     process.exit(code);
@@ -845,8 +852,14 @@ process.stdin.on('end', async () => {
     handledOrIngested = false;
   }
 
-  // Grok CLI & Cursor & Gemini CLI: allow stop cleanly without invalid decision keys
-  if (isGrokRuntime || effectiveAgent === 'cursor' || effectiveAgent === 'gemini-cli') {
+  // Grok CLI, Cursor, Gemini CLI & Copilot CLI: allow stop cleanly without invalid decision keys
+  if (
+    isGrokRuntime ||
+    effectiveAgent === 'cursor' ||
+    effectiveAgent === 'gemini-cli' ||
+    effectiveAgent === 'copilot' ||
+    effectiveAgent === 'opencode'
+  ) {
     emitCleanExit(0);
   }
 

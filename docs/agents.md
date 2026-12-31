@@ -9,14 +9,15 @@ Use **Agent Setup** to connect a client to Brain for future turns. To bring in c
 Run [brain-connect.mjs](../scripts/brain-connect.mjs) from the repository root with Node 22+. On macOS and Linux, [connect-agent.sh](../scripts/connect-agent.sh) accepts the same arguments.
 
 ```sh
-# List the 11 installer targets
+# List all 13 installer targets and check which AI CLIs are installed
 node scripts/brain-connect.mjs --agent list
+node scripts/brain-connect.mjs --cli-status
 
-# Preview the files and settings for one client
-node scripts/brain-connect.mjs --agent codex --url http://127.0.0.1:8787 --dry-run
+# Preview installing missing CLI binaries + Brain configs for all 8 supported CLIs
+node scripts/brain-connect.mjs --agent clis --install-cli --url http://127.0.0.1:8787 --dry-run
 
-# After reviewing the preview, apply the same configuration
-node scripts/brain-connect.mjs --agent codex --url http://127.0.0.1:8787 --apply
+# After reviewing the preview, install any missing CLIs and apply Brain configuration
+node scripts/brain-connect.mjs --agent clis --install-cli --url http://127.0.0.1:8787 --apply
 ```
 
 - **Preview first.** The default is `--dry-run`. Previews can contain existing settings and credentials. Keep the output private. With `--apply`, the installer backs up existing files as `<filename>.bak.<timestamp>`, merges JSON entries and marked instruction blocks, and copies the selected skills and hooks.
@@ -26,23 +27,25 @@ node scripts/brain-connect.mjs --agent codex --url http://127.0.0.1:8787 --apply
 
 ## Supported agents
 
-The Setup Hub has nine tabs with **Local** and **Remote HTTPS** snippets. The installer also supports Cline and Continue. Use the ID in the first column with `--agent` and as the `source_agent` on stored turns.
+The Setup Hub has eleven tabs with **Local** and **Remote HTTPS** snippets. The installer also supports Cline and Continue, plus `--install-cli` / `--upgrade-cli` / `--cli-status` for the eight terminal CLIs (`antigravity-cli` / `agy`, `claude-code`, `codex-cli`, `cursor-cli` / `cursor-agent`, `opencode`, `grok-cli`, `gemini-cli`, and `copilot-cli`). Use the ID in the first column (or its CLI alias, or `--agent clis` for all eight CLIs) with `--agent` and as the `source_agent` on stored turns.
 
 | Agent ID | Default transport | What the installer configures |
 | --- | --- | --- |
-| [`antigravity`](../integrations/antigravity) | HTTP | `~/.gemini/config/mcp_config.json`, skill, always-on rule and shared skill under `~/.agents/skills` |
-| [`claude-code`](../integrations/claude-code) | HTTP | `~/.claude.json`, skill, `~/.claude/CLAUDE.md` and prompt/stop hooks |
+| [`antigravity`](../integrations/antigravity) (`antigravity-cli`, `agy`) | HTTP | `~/.gemini/config/mcp_config.json`, skill, always-on rule, `~/.agents/skills`, and optional `agy` CLI binary |
+| [`claude-code`](../integrations/claude-code) (`claude`) | HTTP | `~/.claude.json`, skill, `~/.claude/CLAUDE.md`, prompt/stop hooks, and optional `claude` CLI binary |
 | [`claude-desktop`](../integrations/claude-desktop) | stdio | `claude_desktop_config.json`. Paste the printed Project Instructions manually. |
 | [`chatgpt`](../integrations/chatgpt/mcp-connector-guide.md) | Remote HTTPS | Prints the MCP URL and Custom Instructions. Setup happens in the client. |
-| [`grok`](../integrations/grok/mcp-connector-guide.md) | HTTP for CLI | `~/.grok/config.toml`, skill and rule. Prints separate remote setup instructions. |
-| [`cursor`](../integrations/cursor) | HTTP | `~/.cursor/mcp.json`, `alwaysApply` rule, skill and prompt/stop hooks |
+| [`grok`](../integrations/grok/mcp-connector-guide.md) (`grok-cli`) | HTTP for CLI | `~/.grok/config.toml` (MCP + hooks), skill, rule, and optional `grok` CLI binary. Prints separate remote setup instructions. |
+| [`cursor`](../integrations/cursor) (`cursor-cli`, `cursor-agent`) | HTTP | `~/.cursor/mcp.json`, `alwaysApply` rule, skill, prompt/stop hooks, and optional `cursor-agent` CLI binary |
+| [`opencode`](../integrations/opencode) (`opencode-cli`) | HTTP | `~/.config/opencode/opencode.json` (`mcp.servers.brain`), global `AGENTS.md`, skill, and optional `opencode` CLI binary |
 | [`windsurf`](../integrations/windsurf) | HTTP | `~/.codeium/windsurf/mcp_config.json`, global rules and skill |
-| [`codex`](../integrations/codex) | HTTP | `~/.codex/config.toml`, `AGENTS.md`, skill and prompt/stop hooks |
-| [`gemini-cli`](../integrations/gemini-cli) | HTTP | `~/.gemini/settings.json`, `GEMINI.md`, skill and before/after hooks |
+| [`codex`](../integrations/codex) (`codex-cli`) | HTTP | `~/.codex/config.toml`, `AGENTS.md`, skill, prompt/stop hooks, and optional `codex` CLI binary |
+| [`gemini-cli`](../integrations/gemini-cli) (`gemini`) | HTTP | `~/.gemini/settings.json`, `GEMINI.md`, skill, before/after hooks, and optional `gemini` CLI binary |
+| [`copilot`](../integrations/copilot) (`copilot-cli`, `github-copilot-cli`) | HTTP | `~/.copilot/mcp-config.json`, `copilot-instructions.md`, skill, hooks, and optional `copilot` CLI binary |
 | [`cline`](../scripts/brain-connect.mjs) | stdio | `cline_mcp_settings.json` in VS Code or Cursor global storage. Review the `autoApprove` list, which includes writes and workspace reads. |
 | [`continue`](../integrations/continue) | stdio | `~/.continue/config.json` and `~/.continue/skills/brain-memory/SKILL.md` |
 
-With `--agent all`, the installer skips the Grok CLI, Cline and Continue file changes if it cannot find their directories. Select an individual ID to preview a first-time install.
+With `--agent all` (without `--install-cli`), the installer skips Grok CLI, OpenCode, Copilot CLI, Cline and Continue file changes if it cannot find their directories or binaries. Select an individual ID, `--agent clis`, or `--install-cli` to configure a first-time install.
 
 ### What the hooks capture
 
@@ -60,7 +63,7 @@ The [privacy instructions](mcp-protocol.md#privacy-escape-hatch) apply to a turn
 
 ### Local transcripts
 
-[harvest-local.mjs](../scripts/harvest-local.mjs) scans the local history of Antigravity, Claude Code, Claude Desktop, Codex CLI and Desktop, Cursor, Grok CLI and Gemini CLI. SQLite-backed sources need a Node build with `node:sqlite`. On Windows, a local script run also tries the default WSL distribution unless you pass `--no-wsl`.
+[harvest-local.mjs](../scripts/harvest-local.mjs) scans the local history of Antigravity, Claude Code, Claude Desktop, Codex CLI and Desktop, Cursor, OpenCode CLI, Grok CLI, Gemini CLI and GitHub Copilot CLI. SQLite-backed sources need a Node build with `node:sqlite`. On Windows, a local script run also tries the default WSL distribution unless you pass `--no-wsl`.
 
 **Review the source first.** The harvester creates non-private threads and memories, including host and source metadata. Its dry run reports counts without uploading. A normal run uploads immediately using `POST /api/restore`. For a secured server, supply a dedicated admin-scoped credential to the harvester via `BRAIN_API_KEY`.
 

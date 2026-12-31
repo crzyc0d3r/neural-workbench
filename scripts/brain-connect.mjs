@@ -35,28 +35,53 @@ const TOML_END = '# <<< BRAIN MCP END <<<';
 
 const AGENT_ALIASES = {
   gemini: 'gemini-cli',
+  'gemini-code': 'gemini-cli',
   'openai-codex': 'codex',
   'codex-cli': 'codex',
   claude: 'claude-code',
+  'claude-cli': 'claude-code',
   agy: 'antigravity',
+  'agy-cli': 'antigravity',
+  'antigravity-cli': 'antigravity',
+  'cursor-cli': 'cursor',
+  'cursor-agent': 'cursor',
+  'opencode-cli': 'opencode',
+  'opencode-ai': 'opencode',
   'grok-cli': 'grok',
+  'copilot-cli': 'copilot',
+  'github-copilot': 'copilot',
+  'github-copilot-cli': 'copilot',
+  'gh-copilot': 'copilot',
   'claude-dev': 'cline',
 };
+
+const CLI_AGENT_IDS = [
+  'antigravity',
+  'claude-code',
+  'codex',
+  'cursor',
+  'opencode',
+  'grok',
+  'gemini-cli',
+  'copilot',
+];
 
 const AGENTS_META = [
   {
     id: 'antigravity',
-    name: 'Antigravity',
+    name: 'Antigravity (App & agy CLI)',
     type: 'local',
     defaultTransport: 'http',
-    summary: 'MCP config (~/.gemini/config/mcp_config.json) + Skill + Always-On Rule',
+    cliBinary: 'agy',
+    summary: 'MCP config (~/.gemini/config/mcp_config.json) + Skill + Always-On Rule + agy CLI installer',
   },
   {
     id: 'claude-code',
-    name: 'Claude Code',
+    name: 'Claude Code CLI',
     type: 'local',
     defaultTransport: 'http',
-    summary: 'MCP config (~/.claude.json) + Skill + CLAUDE.md + Cross-Platform Node Hooks',
+    cliBinary: 'claude',
+    summary: 'MCP config (~/.claude.json) + Skill + CLAUDE.md + Node Hooks + claude CLI installer',
   },
   {
     id: 'claude-desktop',
@@ -77,35 +102,55 @@ const AGENTS_META = [
     name: 'Grok (CLI + Web)',
     type: 'local',
     defaultTransport: 'http',
-    summary: 'Grok CLI (~/.grok/config.toml + Skill + Rule) + Remote HTTPS / xAI API guide',
+    cliBinary: 'grok',
+    summary: 'Grok CLI (~/.grok/config.toml + Skill + Rule + Hooks + grok installer) + Remote guide',
   },
   {
     id: 'cursor',
-    name: 'Cursor',
+    name: 'Cursor (IDE & cursor-agent CLI)',
     type: 'local',
     defaultTransport: 'http',
-    summary: 'MCP config (~/.cursor/mcp.json) + alwaysApply rule (~/.cursor/rules/brain-memory.mdc)',
+    cliBinary: 'cursor-agent',
+    summary: 'MCP config (~/.cursor/mcp.json) + Rule + Skill + Hooks + cursor-agent CLI installer',
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode CLI',
+    type: 'local',
+    defaultTransport: 'http',
+    cliBinary: 'opencode',
+    summary: 'MCP config (~/.config/opencode/opencode.json) + Global AGENTS.md + Skill + opencode installer',
   },
   {
     id: 'windsurf',
     name: 'Windsurf',
     type: 'local',
     defaultTransport: 'http',
-    summary: 'MCP config (~/.codeium/windsurf/mcp_config.json) + Global Rules',
+    summary: 'MCP config (~/.codeium/windsurf/mcp_config.json) + Global Rules + Skill',
   },
   {
     id: 'codex',
     name: 'OpenAI Codex CLI',
     type: 'local',
     defaultTransport: 'http',
-    summary: 'MCP config (~/.codex/config.toml) + Global AGENTS.md',
+    cliBinary: 'codex',
+    summary: 'MCP config (~/.codex/config.toml) + AGENTS.md + Skill + Hooks + codex CLI installer',
   },
   {
     id: 'gemini-cli',
     name: 'Gemini CLI',
     type: 'local',
     defaultTransport: 'http',
-    summary: 'MCP config (~/.gemini/settings.json) + Global GEMINI.md',
+    cliBinary: 'gemini',
+    summary: 'MCP config (~/.gemini/settings.json) + GEMINI.md + Skill + Hooks + gemini CLI installer',
+  },
+  {
+    id: 'copilot',
+    name: 'GitHub Copilot CLI',
+    type: 'local',
+    defaultTransport: 'http',
+    cliBinary: 'copilot',
+    summary: 'MCP config (~/.copilot/mcp-config.json) + Instructions + Skill + Hooks + copilot installer',
   },
   {
     id: 'cline',
@@ -160,6 +205,9 @@ function parseCli(argv) {
     apply: false,
     dryRun: true,
     explicitAgent: false,
+    installCli: false,
+    upgradeCli: false,
+    cliStatus: false,
     installScheduler: false,
     uninstallScheduler: false,
     schedulerStatus: false,
@@ -191,6 +239,13 @@ function parseCli(argv) {
       opts.transport = argv[++i];
     } else if (arg.startsWith('--transport=')) {
       opts.transport = arg.slice('--transport='.length);
+    } else if (arg === '--install-cli') {
+      opts.installCli = true;
+    } else if (arg === '--upgrade-cli') {
+      opts.installCli = true;
+      opts.upgradeCli = true;
+    } else if (arg === '--cli-status') {
+      opts.cliStatus = true;
     } else if (arg === '--install-scheduler') {
       opts.installScheduler = true;
     } else if (arg === '--uninstall-scheduler') {
@@ -227,38 +282,57 @@ function parseCli(argv) {
   opts.mcpUrl = mcpUrl;
 
   if (opts.agent) {
-    const lower = opts.agent.toLowerCase();
-    opts.explicitAgent = lower !== 'all' && lower !== 'list';
-    opts.agent = AGENT_ALIASES[lower] || lower;
+    const rawParts = opts.agent
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (rawParts.length === 1 && (rawParts[0] === 'all' || rawParts[0] === 'list' || rawParts[0] === 'clis')) {
+      opts.agent = rawParts[0];
+      opts.explicitAgent = rawParts[0] === 'clis' || opts.installCli;
+    } else {
+      const normalized = [...new Set(rawParts.map((p) => AGENT_ALIASES[p] || p))];
+      opts.agent = normalized.length === 1 ? normalized[0] : normalized.join(',');
+      opts.agentList = normalized;
+      opts.explicitAgent = true;
+    }
+  } else if (opts.installCli) {
+    // Default --install-cli / --upgrade-cli without --agent targets all 8 supported CLIs
+    opts.agent = 'clis';
+    opts.explicitAgent = true;
   }
 
   return opts;
 }
 
 function printHelp() {
-  console.log(`Brain Universal Cross-Agent Connector
+  console.log(`Brain Universal Cross-Agent Connector & CLI Installer
 
 Usage:
-  ./scripts/connect-agent.sh --agent <name|list|all> [options]
-  node scripts/brain-connect.mjs --agent <name|list|all> [options]
+  ./scripts/connect-agent.sh --agent <name|clis|all|list> [options]
+  node scripts/brain-connect.mjs --agent <name|clis|all|list> [options]
 
 Options:
-  -a, --agent <name>           Target agent (${AGENTS_META.map((a) => a.id).join(', ')}, list, all)
+  -a, --agent <name[,name2]>   Target agent (${AGENTS_META.map((a) => a.id).join(', ')}, clis, all, list)
+                               Aliases: antigravity-cli/agy, codex-cli, cursor-cli/cursor-agent,
+                               opencode-cli, grok-cli, claude/claude-cli, gemini, copilot-cli/github-copilot-cli
   -u, --url <url>              Brain server URL (default: $BRAIN_URL or ${DEFAULT_URL})
   -k, --api-key <key>          Optional Bearer API key (default: $BRAIN_API_KEY)
   -t, --transport <mode>       Transport: "http" (Streamable HTTP) or "stdio" (Node bridge)
+      --install-cli            Install missing CLI binaries for selected target(s) before configuring Brain
+      --upgrade-cli            Install missing or upgrade existing CLI binaries to latest release
+      --cli-status             Probe installed status, version, and binary path for supported AI CLIs
       --install-scheduler      Also install/update a periodic background conversation harvester
       --uninstall-scheduler    Remove the periodic background conversation harvester
       --scheduler-status       Show current background conversation harvester schedule status
       --interval-minutes <n>   Harvester schedule interval in minutes, 1..1439 (default: 5)
-      --dry-run                Preview exact actions without modifying any files (DEFAULT)
-      --apply                  Write/merge configuration files safely (creates .bak backups)
+      --dry-run                Preview exact actions without modifying any files or installing binaries (DEFAULT)
+      --apply                  Execute CLI installers (if requested) and write/merge config files safely (.bak backups)
   -h, --help                   Show this help message
 
 Examples:
-  ./scripts/connect-agent.sh --agent list
-  ./scripts/connect-agent.sh --agent antigravity --dry-run
-  ./scripts/connect-agent.sh --agent claude-code --apply
+  node scripts/brain-connect.mjs --cli-status
+  node scripts/brain-connect.mjs --agent clis --install-cli --url http://127.0.0.1:8787 --dry-run
+  node scripts/brain-connect.mjs --agent antigravity-cli,codex-cli,cursor-cli,opencode,grok-cli,claude-code,gemini-cli,copilot-cli --install-cli --apply
   ./scripts/connect-agent.sh --agent all --install-scheduler --url http://127.0.0.1:8787 --apply
   node scripts/brain-connect.mjs --scheduler-status
 `);
@@ -1050,12 +1124,53 @@ function buildAgentPlan(agentId, opts) {
     case 'grok': {
       const grokDir = path.join(home, '.grok');
       if (fs.existsSync(grokDir) || opts.explicitAgent) {
+        const grokHookDir = path.join(grokDir, 'hooks', 'brain');
+        const grokPromptMjs = path.join(grokHookDir, 'user-prompt-submit.mjs');
+        const grokStopMjs = path.join(grokHookDir, 'stop-reminder.mjs');
+        actions.push(
+          buildCopyFileAction(
+            grokPromptMjs,
+            'claude-code/hooks/user-prompt-submit.mjs',
+            'Install Grok CLI UserPromptSubmit hook',
+            true,
+            true,
+          ),
+        );
+        actions.push(
+          buildCopyFileAction(
+            grokStopMjs,
+            'claude-code/hooks/stop-reminder.mjs',
+            'Install Grok CLI Stop hook',
+            true,
+            true,
+          ),
+        );
+
+        const grokPromptCmd = `node "${grokPromptMjs.replace(/\\/g, '/')}" --agent grok --url "${opts.baseUrl}"`;
+        const grokStopCmd = `node "${grokStopMjs.replace(/\\/g, '/')}" --agent grok --url "${opts.baseUrl}"`;
+        const grokHooksToml = [
+          '',
+          '[[hooks.UserPromptSubmit]]',
+          'matcher = ""',
+          '  [[hooks.UserPromptSubmit.hooks]]',
+          '  type = "command"',
+          `  command = '${grokPromptCmd.replace(/'/g, "''")}'`,
+          '  timeout = 10',
+          '',
+          '[[hooks.Stop]]',
+          'matcher = ""',
+          '  [[hooks.Stop.hooks]]',
+          '  type = "command"',
+          `  command = '${grokStopCmd.replace(/'/g, "''")}'`,
+          '  timeout = 10',
+        ].join('\n');
+
         const tomlTarget = path.join(grokDir, 'config.toml');
         const existingToml = fs.existsSync(tomlTarget) ? fs.readFileSync(tomlTarget, 'utf8') : '';
-        const tomlBlock = buildTomlBrainBlock(transport, opts, 'grok');
+        const tomlBlock = `${buildTomlBrainBlock(transport, opts, 'grok')}\n${grokHooksToml}`;
         const mergedToml = mergeFencedBlock(existingToml, tomlBlock, TOML_START, TOML_END);
         actions.push({
-          kind: `Merge Grok CLI config.toml (${transport})`,
+          kind: `Merge Grok CLI config.toml & hooks (${transport})`,
           target: tomlTarget,
           content: mergedToml,
           preview: `${TOML_START}\n${tomlBlock}\n${TOML_END}`,
@@ -1092,6 +1207,172 @@ function buildAgentPlan(agentId, opts) {
           customInstructions.trim(),
         ].join('\n'),
       );
+      break;
+    }
+
+    case 'opencode': {
+      const ocConfigDir = path.join(home, '.config', 'opencode');
+      const ocDataDir = path.join(home, '.local', 'share', 'opencode');
+      const ocProbe = probeCliBinary('opencode');
+      if (!fs.existsSync(ocConfigDir) && !fs.existsSync(ocDataDir) && !ocProbe.installed && !opts.explicitAgent) {
+        notes.push('  OpenCode directory/binary not found; skipping (pass --agent opencode or --install-cli to install).');
+        break;
+      }
+
+      const isLegacyV1 = Boolean(ocProbe.version && /^1\./.test(ocProbe.version.replace(/^opencode\s+/i, '')));
+      const cfgTarget = path.join(ocConfigDir, 'opencode.json');
+      const remoteEntry = {
+        type: 'remote',
+        url: opts.mcpUrl,
+        ...(isLegacyV1 ? { enabled: true } : {}),
+        ...(opts.apiKey ? { headers: { Authorization: `Bearer ${opts.apiKey}` } } : {}),
+      };
+      const localEntry = {
+        type: 'local',
+        command: ['node', STDIO_BRIDGE_PATH],
+        ...(isLegacyV1 ? { enabled: true } : {}),
+        environment: {
+          BRAIN_URL: opts.baseUrl,
+          ...(opts.apiKey ? { BRAIN_API_KEY: opts.apiKey } : {}),
+        },
+      };
+      const serverEntry = transport === 'stdio' ? localEntry : remoteEntry;
+
+      actions.push(
+        buildJsonMergeAction(
+          cfgTarget,
+          (cfg) => {
+            cfg.$schema = cfg.$schema || 'https://opencode.ai/config.json';
+            cfg.mcp = cfg.mcp && typeof cfg.mcp === 'object' ? cfg.mcp : {};
+            if (isLegacyV1 && !cfg.mcp.servers) {
+              cfg.mcp.brain = serverEntry;
+            } else {
+              if (cfg.mcp.brain) delete cfg.mcp.brain;
+              cfg.mcp.servers = cfg.mcp.servers && typeof cfg.mcp.servers === 'object' ? cfg.mcp.servers : {};
+              cfg.mcp.servers.brain = serverEntry;
+            }
+          },
+          `Merge OpenCode MCP server (${transport})`,
+          Boolean(opts.apiKey),
+        ),
+      );
+      actions.push(
+        buildMarkdownMergeAction(
+          path.join(ocConfigDir, 'AGENTS.md'),
+          'opencode/AGENTS.md',
+          'Merge OpenCode global AGENTS.md',
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          path.join(ocConfigDir, 'skills', 'brain-memory', 'SKILL.md'),
+          'opencode/SKILL.md',
+          'Install OpenCode Skill',
+        ),
+      );
+      notes.push(`  Next: Run 'opencode mcp list' to verify 'brain' is connected.`);
+      break;
+    }
+
+    case 'copilot': {
+      const copilotDir = process.env.COPILOT_HOME || path.join(home, '.copilot');
+      const copilotProbe = probeCliBinary('copilot');
+      if (!fs.existsSync(copilotDir) && !copilotProbe.installed && !opts.explicitAgent) {
+        notes.push('  ~/.copilot directory/binary not found; skipping (pass --agent copilot or --install-cli to install).');
+        break;
+      }
+
+      const mcpTarget = path.join(copilotDir, 'mcp-config.json');
+      const serverCfg =
+        transport === 'stdio'
+          ? {
+              type: 'local',
+              ...makeStdioServerEntry(opts.baseUrl, opts.apiKey),
+              tools: ['*'],
+            }
+          : {
+              type: 'http',
+              url: opts.mcpUrl,
+              tools: ['*'],
+              ...(opts.apiKey ? { headers: { Authorization: `Bearer ${opts.apiKey}` } } : {}),
+            };
+      actions.push(
+        buildJsonMergeAction(
+          mcpTarget,
+          (cfg) => {
+            cfg.mcpServers = cfg.mcpServers || {};
+            cfg.mcpServers.brain = serverCfg;
+          },
+          `Merge GitHub Copilot CLI MCP server (${transport})`,
+          Boolean(opts.apiKey),
+        ),
+      );
+      actions.push(
+        buildMarkdownMergeAction(
+          path.join(copilotDir, 'copilot-instructions.md'),
+          'copilot/copilot-instructions.md',
+          'Merge GitHub Copilot CLI global instructions',
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          path.join(copilotDir, 'skills', 'brain-memory', 'SKILL.md'),
+          'copilot/SKILL.md',
+          'Install GitHub Copilot CLI Skill',
+        ),
+      );
+
+      const copilotHookDir = path.join(copilotDir, 'hooks', 'brain');
+      const copilotPromptMjs = path.join(copilotHookDir, 'user-prompt-submit.mjs');
+      const copilotStopMjs = path.join(copilotHookDir, 'stop-reminder.mjs');
+      actions.push(
+        buildCopyFileAction(
+          copilotPromptMjs,
+          'claude-code/hooks/user-prompt-submit.mjs',
+          'Install GitHub Copilot CLI UserPromptSubmit hook',
+          true,
+          true,
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          copilotStopMjs,
+          'claude-code/hooks/stop-reminder.mjs',
+          'Install GitHub Copilot CLI Stop hook',
+          true,
+          true,
+        ),
+      );
+
+      const copilotPromptCmd = `node "${copilotPromptMjs.replace(/\\/g, '/')}" --agent copilot --url "${opts.baseUrl}"`;
+      const copilotStopCmd = `node "${copilotStopMjs.replace(/\\/g, '/')}" --agent copilot --url "${opts.baseUrl}"`;
+      actions.push(
+        buildJsonMergeAction(
+          path.join(copilotDir, 'hooks', 'brain-hooks.json'),
+          (cfg) => {
+            cfg.version = cfg.version || 1;
+            cfg.hooks = cfg.hooks || {};
+            const ensureCopilotHook = (eventName, commandStr, marker) => {
+              cfg.hooks[eventName] = Array.isArray(cfg.hooks[eventName]) ? cfg.hooks[eventName] : [];
+              let found = false;
+              for (const h of cfg.hooks[eventName]) {
+                if (typeof h?.command === 'string' && h.command.includes(marker)) {
+                  h.command = commandStr;
+                  h.type = 'command';
+                  found = true;
+                }
+              }
+              if (!found) {
+                cfg.hooks[eventName].push({ type: 'command', command: commandStr });
+              }
+            };
+            ensureCopilotHook('UserPromptSubmit', copilotPromptCmd, 'hooks/brain/user-prompt-submit');
+            ensureCopilotHook('Stop', copilotStopCmd, 'hooks/brain/stop-reminder');
+          },
+          'Register GitHub Copilot CLI hooks',
+        ),
+      );
+      notes.push(`  Next: Run 'copilot' and enter '/mcp' to verify 'brain' is active.`);
       break;
     }
 
@@ -1185,6 +1466,518 @@ function buildAgentPlan(agentId, opts) {
   return { actions, notes };
 }
 
+// ---------------------------------------------------------------------------
+// Cross-Platform CLI Binary Detector & Official Installer (--install-cli)
+// ---------------------------------------------------------------------------
+const NPM_PACKAGE_BY_AGENT = {
+  codex: '@openai/codex',
+  opencode: '@opencode/cli',
+  'gemini-cli': '@google/gemini-cli',
+  copilot: '@github/copilot',
+  'claude-code': '@anthropic-ai/claude-code',
+};
+
+function tryFastNpmShimVersion(binPath, agentId) {
+  const pkgName = NPM_PACKAGE_BY_AGENT[agentId];
+  if (!pkgName || !fs.existsSync(binPath)) return null;
+  const binDir = path.dirname(binPath);
+  const candidates = [
+    path.join(binDir, 'node_modules', ...pkgName.split('/'), 'package.json'),
+    path.join(binDir, '..', 'lib', 'node_modules', ...pkgName.split('/'), 'package.json'),
+  ];
+  for (const pkgJsonPath of candidates) {
+    if (!fs.existsSync(pkgJsonPath)) continue;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+      if (pkg?.version) return `${pkgName}@${pkg.version}`;
+    } catch {
+      // fall through to --version execution
+    }
+  }
+  return null;
+}
+
+function execBinaryProbe(binPath, args = ['--version'], agentId = '') {
+  if (args.length === 1 && args[0] === '--version' && agentId) {
+    const fastVer = tryFastNpmShimVersion(binPath, agentId);
+    if (fastVer) {
+      return { ok: true, version: fastVer, rawOutput: fastVer, status: 0 };
+    }
+  }
+  const isWin = process.platform === 'win32';
+  let res;
+  if (isWin && /\.(cmd|bat)$/i.test(binPath)) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const quotedArgs = args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ');
+    res = spawnSync(comspec, ['/d', '/s', '/c', `""${binPath}" ${quotedArgs}"`], {
+      windowsVerbatimArguments: true,
+      encoding: 'utf8',
+      timeout: 25000,
+    });
+  } else {
+    res = spawnSync(binPath, args, {
+      encoding: 'utf8',
+      timeout: 25000,
+    });
+  }
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+  const ok =
+    res.status === 0 &&
+    !/was not found|not installed|command not found|is not recognized/i.test(combined);
+  const firstLine = combined
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean) || '';
+  return { ok, version: firstLine, rawOutput: combined, status: res.status };
+}
+
+function locatePathMatches(binName) {
+  if (process.platform === 'win32') {
+    const res = spawnSync('where.exe', [binName], { encoding: 'utf8', timeout: 5000 });
+    if (res.status !== 0) return [];
+    return (res.stdout || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/\.ps1$/i.test(l));
+  }
+  const res = spawnSync('sh', ['-c', `which -a ${binName} 2>/dev/null || command -v ${binName} 2>/dev/null`], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  if (res.status !== 0) return [];
+  return (res.stdout || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
+function findWindowsGitBash() {
+  if (process.platform !== 'win32') return null;
+  const candidates = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'bash.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Git', 'bin', 'bash.exe'),
+    path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'Git', 'bin', 'bash.exe'),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+function hasNpm() {
+  const probe = process.platform === 'win32'
+    ? locatePathMatches('npm').find((p) => /\.(cmd|exe)$/i.test(p))
+    : locatePathMatches('npm')[0];
+  if (!probe) return false;
+  return execBinaryProbe(probe, ['--version']).ok;
+}
+
+function getCliCandidates(agentId) {
+  const home = os.homedir();
+  const isWin = process.platform === 'win32';
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const npmWinBin = path.join(appData, 'npm');
+  const localBin = path.join(home, '.local', 'bin');
+
+  const list = [];
+  const pushIfExists = (...paths) => {
+    for (const p of paths) {
+      if (p && fs.existsSync(p)) list.push(p);
+    }
+  };
+
+  switch (agentId) {
+    case 'antigravity':
+      if (isWin) {
+        pushIfExists(
+          path.join(localBin, 'agy.exe'),
+          path.join(localBin, 'agy.cmd'),
+          path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
+          path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
+          path.join(localAppData, 'Antigravity', 'bin', 'agy.exe'),
+        );
+      } else {
+        pushIfExists(path.join(localBin, 'agy'), '/usr/local/bin/agy');
+      }
+      list.push(...locatePathMatches('agy'));
+      break;
+    case 'claude-code':
+      if (isWin) {
+        pushIfExists(path.join(localBin, 'claude.exe'), path.join(npmWinBin, 'claude.cmd'));
+      } else {
+        pushIfExists(path.join(localBin, 'claude'));
+      }
+      list.push(...locatePathMatches('claude'));
+      break;
+    case 'codex':
+      if (isWin) pushIfExists(path.join(npmWinBin, 'codex.cmd'));
+      else pushIfExists(path.join(localBin, 'codex'));
+      list.push(...locatePathMatches('codex'));
+      break;
+    case 'cursor':
+      if (isWin) {
+        pushIfExists(
+          path.join(localAppData, 'cursor-agent', 'cursor-agent.cmd'),
+          path.join(localAppData, 'cursor-agent', 'cursor-agent.exe'),
+          path.join(localBin, 'cursor-agent.cmd'),
+          path.join(localBin, 'cursor-agent.exe'),
+        );
+      } else {
+        pushIfExists(
+          path.join(localBin, 'cursor-agent'),
+          path.join(home, '.local', 'share', 'cursor-agent', 'cursor-agent'),
+        );
+      }
+      list.push(...locatePathMatches('cursor-agent'));
+      break;
+    case 'opencode':
+      if (isWin) {
+        pushIfExists(
+          path.join(npmWinBin, 'opencode.cmd'),
+          path.join(home, '.opencode', 'bin', 'opencode.exe'),
+        );
+      } else {
+        pushIfExists(
+          path.join(home, '.opencode', 'bin', 'opencode'),
+          path.join(localBin, 'opencode'),
+        );
+      }
+      list.push(...locatePathMatches('opencode'));
+      break;
+    case 'grok':
+      if (isWin) {
+        pushIfExists(path.join(home, '.grok', 'bin', 'grok.exe'));
+      } else {
+        pushIfExists(path.join(home, '.grok', 'bin', 'grok'), path.join(localBin, 'grok'));
+      }
+      list.push(...locatePathMatches('grok'));
+      break;
+    case 'gemini-cli':
+      if (isWin) pushIfExists(path.join(npmWinBin, 'gemini.cmd'));
+      else pushIfExists(path.join(localBin, 'gemini'));
+      list.push(...locatePathMatches('gemini'));
+      break;
+    case 'copilot':
+      // Check npm global bin BEFORE generic PATH so VS Code's uninstalled copilot-shim does not shadow @github/copilot
+      if (isWin) pushIfExists(path.join(npmWinBin, 'copilot.cmd'));
+      else pushIfExists(path.join(localBin, 'copilot'));
+      list.push(...locatePathMatches('copilot'));
+      break;
+    default:
+      break;
+  }
+
+  return [...new Set(list)];
+}
+
+function getCliInstallerSpec(agentId) {
+  const isWin = process.platform === 'win32';
+  const gitBash = findWindowsGitBash();
+  const npmAvailable = hasNpm();
+
+  switch (agentId) {
+    case 'antigravity':
+      return {
+        id: 'antigravity',
+        label: 'Antigravity CLI (agy)',
+        binary: 'agy',
+        installDisplay: isWin
+          ? 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://antigravity.google/cli/install.ps1 | iex"'
+          : 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+        selfUpdateArgs: ['update'],
+        runInstall: () =>
+          isWin
+            ? spawnSync(
+                'powershell.exe',
+                ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://antigravity.google/cli/install.ps1 | iex'],
+                { encoding: 'utf8', stdio: 'inherit', timeout: 300000 },
+              )
+            : spawnSync('bash', ['-lc', 'curl -fsSL https://antigravity.google/cli/install.sh | bash'], {
+                encoding: 'utf8',
+                stdio: 'inherit',
+                timeout: 300000,
+              }),
+      };
+    case 'claude-code':
+      return {
+        id: 'claude-code',
+        label: 'Claude Code CLI (claude)',
+        binary: 'claude',
+        installDisplay: isWin
+          ? 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"'
+          : 'curl -fsSL https://claude.ai/install.sh | bash',
+        selfUpdateArgs: ['update'],
+        runInstall: () => {
+          const primary = isWin
+            ? spawnSync(
+                'powershell.exe',
+                ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex'],
+                { encoding: 'utf8', stdio: 'inherit', timeout: 300000 },
+              )
+            : spawnSync('bash', ['-lc', 'curl -fsSL https://claude.ai/install.sh | bash'], {
+                encoding: 'utf8',
+                stdio: 'inherit',
+                timeout: 300000,
+              });
+          if (primary.status === 0 || !npmAvailable) return primary;
+          return runNpmGlobalInstall('@anthropic-ai/claude-code@latest');
+        },
+      };
+    case 'codex':
+      return {
+        id: 'codex',
+        label: 'OpenAI Codex CLI (codex)',
+        binary: 'codex',
+        installDisplay: 'npm install -g @openai/codex@latest',
+        runInstall: () => runNpmGlobalInstall('@openai/codex@latest'),
+      };
+    case 'cursor':
+      return {
+        id: 'cursor',
+        label: 'Cursor CLI (cursor-agent)',
+        binary: 'cursor-agent',
+        installDisplay: isWin
+          ? "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm 'https://cursor.com/install?win32=true' | iex\""
+          : 'curl -fsSL https://cursor.com/install | bash',
+        runInstall: () =>
+          isWin
+            ? spawnSync(
+                'powershell.exe',
+                ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "irm 'https://cursor.com/install?win32=true' | iex"],
+                { encoding: 'utf8', stdio: 'inherit', timeout: 300000 },
+              )
+            : spawnSync('bash', ['-lc', 'curl -fsSL https://cursor.com/install | bash'], {
+                encoding: 'utf8',
+                stdio: 'inherit',
+                timeout: 300000,
+              }),
+      };
+    case 'opencode':
+      return {
+        id: 'opencode',
+        label: 'OpenCode CLI (opencode)',
+        binary: 'opencode',
+        installDisplay:
+          isWin || npmAvailable
+            ? 'npm install -g @opencode/cli@latest'
+            : 'curl -fsSL https://opencode.ai/v2/install | bash',
+        runInstall: () => {
+          if (isWin || npmAvailable) {
+            return runNpmGlobalInstall('@opencode/cli@latest');
+          }
+          return spawnSync('bash', ['-lc', 'curl -fsSL https://opencode.ai/v2/install | bash'], {
+            encoding: 'utf8',
+            stdio: 'inherit',
+            timeout: 300000,
+          });
+        },
+      };
+    case 'grok':
+      return {
+        id: 'grok',
+        label: 'Grok CLI (grok)',
+        binary: 'grok',
+        installDisplay:
+          isWin && gitBash
+            ? `"${gitBash}" -lc "curl -fsSL https://x.ai/cli/install.sh | bash"`
+            : 'curl -fsSL https://x.ai/cli/install.sh | bash',
+        selfUpdateArgs: ['update'],
+        runInstall: () => {
+          if (isWin) {
+            if (!gitBash) {
+              console.error('  Git Bash not found on Windows; install Git for Windows to run https://x.ai/cli/install.sh.');
+              return { status: 1 };
+            }
+            return spawnSync(gitBash, ['-lc', 'curl -fsSL https://x.ai/cli/install.sh | bash'], {
+              encoding: 'utf8',
+              stdio: 'inherit',
+              timeout: 300000,
+            });
+          }
+          return spawnSync('bash', ['-lc', 'curl -fsSL https://x.ai/cli/install.sh | bash'], {
+            encoding: 'utf8',
+            stdio: 'inherit',
+            timeout: 300000,
+          });
+        },
+      };
+    case 'gemini-cli':
+      return {
+        id: 'gemini-cli',
+        label: 'Gemini CLI (gemini)',
+        binary: 'gemini',
+        installDisplay: 'npm install -g @google/gemini-cli@latest',
+        runInstall: () => runNpmGlobalInstall('@google/gemini-cli@latest'),
+      };
+    case 'copilot':
+      return {
+        id: 'copilot',
+        label: 'GitHub Copilot CLI (copilot)',
+        binary: 'copilot',
+        installDisplay: 'npm install -g @github/copilot@latest',
+        runInstall: () => runNpmGlobalInstall('@github/copilot@latest'),
+      };
+    default:
+      return null;
+  }
+}
+
+function runNpmGlobalInstall(pkgSpec) {
+  const isWin = process.platform === 'win32';
+  const npmBin = isWin
+    ? locatePathMatches('npm').find((p) => /\.(cmd|exe)$/i.test(p)) || 'npm.cmd'
+    : locatePathMatches('npm')[0] || 'npm';
+
+  const invokeNpm = (extraArgs) => {
+    const args = ['install', '-g', ...extraArgs, pkgSpec];
+    if (isWin && /\.cmd$/i.test(npmBin)) {
+      const comspec = process.env.ComSpec || 'cmd.exe';
+      return spawnSync(comspec, ['/d', '/s', '/c', `""${npmBin}" ${args.join(' ')}"`], {
+        windowsVerbatimArguments: true,
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout: 300000,
+      });
+    }
+    return spawnSync(npmBin, args, {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 300000,
+    });
+  };
+
+  let res = invokeNpm([]);
+  if (res.status !== 0 && !isWin && /EACCES|permission denied/i.test(`${res.stderr || ''}${res.stdout || ''}`)) {
+    const userPrefix = path.join(os.homedir(), '.local');
+    fs.mkdirSync(path.join(userPrefix, 'bin'), { recursive: true });
+    console.log(`  [npm] Global prefix requires root; falling back to user prefix ${userPrefix}`);
+    res = invokeNpm(['--prefix', userPrefix]);
+  }
+  if (res.stdout && res.stdout.trim()) {
+    console.log(
+      res.stdout
+        .trim()
+        .split(/\r?\n/)
+        .slice(-6)
+        .map((l) => `    ${l}`)
+        .join('\n'),
+    );
+  }
+  if (res.status !== 0 && res.stderr && res.stderr.trim()) {
+    console.error(
+      res.stderr
+        .trim()
+        .split(/\r?\n/)
+        .slice(-8)
+        .map((l) => `    ${l}`)
+        .join('\n'),
+    );
+  }
+  return res;
+}
+
+function probeCliBinary(agentId) {
+  const spec = getCliInstallerSpec(agentId);
+  if (!spec) return { supported: false, installed: false, binary: null, path: null, version: null };
+
+  const candidates = getCliCandidates(agentId);
+  for (const candidate of candidates) {
+    const probe = execBinaryProbe(candidate, ['--version'], agentId);
+    if (probe.ok) {
+      return {
+        supported: true,
+        installed: true,
+        binary: spec.binary,
+        label: spec.label,
+        path: candidate,
+        version: probe.version,
+        installCommand: spec.installDisplay,
+      };
+    }
+  }
+  return {
+    supported: true,
+    installed: false,
+    binary: spec.binary,
+    label: spec.label,
+    path: null,
+    version: null,
+    installCommand: spec.installDisplay,
+  };
+}
+
+function printCliStatus(targetIds) {
+  const cliIds = (targetIds.length > 0 ? targetIds : CLI_AGENT_IDS).filter((id) =>
+    CLI_AGENT_IDS.includes(id),
+  );
+  console.log('\n=== [cli-status] Installed AI CLI Binaries ===');
+  for (const id of cliIds) {
+    const info = probeCliBinary(id);
+    const pad = ' '.repeat(Math.max(1, 15 - id.length));
+    if (info.installed) {
+      console.log(`  [installed] ${id}${pad}${info.version} (${info.path})`);
+    } else {
+      console.log(`  [missing]   ${id}${pad}install via: ${info.installCommand}`);
+    }
+  }
+}
+
+function executeCliInstallPlan(targetIds, opts) {
+  const cliIds = targetIds.filter((id) => CLI_AGENT_IDS.includes(id));
+  if (cliIds.length === 0) return;
+
+  const modeLabel = opts.apply ? 'APPLY' : 'DRY-RUN';
+  console.log(`\n=== [cli-installers] (${modeLabel}${opts.upgradeCli ? ', upgrade=true' : ''}) ===`);
+
+  const failures = [];
+  for (const id of cliIds) {
+    const spec = getCliInstallerSpec(id);
+    const before = probeCliBinary(id);
+
+    if (before.installed && !opts.upgradeCli) {
+      console.log(`  [ok] ${spec.label} already installed: ${before.version} (${before.path})`);
+      continue;
+    }
+
+    if (!opts.apply) {
+      if (before.installed && opts.upgradeCli) {
+        const upCmd = spec.selfUpdateArgs
+          ? `"${before.path}" ${spec.selfUpdateArgs.join(' ')}`
+          : spec.installDisplay;
+        console.log(`  [preview] Upgrade ${spec.label} (current: ${before.version}) -> ${upCmd}`);
+      } else {
+        console.log(`  [preview] Install ${spec.label} -> ${spec.installDisplay}`);
+      }
+      continue;
+    }
+
+    console.log(
+      `  [${before.installed ? 'upgrading' : 'installing'}] ${spec.label} ...`,
+    );
+    let res;
+    if (before.installed && opts.upgradeCli && spec.selfUpdateArgs) {
+      const selfRes = execBinaryProbe(before.path, spec.selfUpdateArgs);
+      res = selfRes.ok ? { status: 0 } : spec.runInstall();
+    } else {
+      res = spec.runInstall();
+    }
+
+    const after = probeCliBinary(id);
+    if (res?.status === 0 && after.installed) {
+      console.log(`  [installed] ${spec.label} -> ${after.version} (${after.path})`);
+    } else if (after.installed) {
+      console.log(`  [installed] ${spec.label} -> ${after.version} (${after.path})`);
+    } else {
+      console.error(`  [failed] ${spec.label} did not verify after install (${spec.installDisplay})`);
+      failures.push(id);
+    }
+  }
+
+  if (failures.length > 0) {
+    console.warn(
+      `  Warning: ${failures.length} CLI binary install(s) failed (${failures.join(', ')}); continuing with Brain config setup.`,
+    );
+  }
+}
+
 function runHarvesterSchedulerAction(opts) {
   const modeLabel = opts.schedulerStatus ? 'STATUS' : opts.apply ? 'APPLY' : 'DRY-RUN';
   console.log(`\n=== [harvester-scheduler] (${modeLabel}) ===`);
@@ -1238,7 +2031,7 @@ function main() {
   const hasSchedulerFlag =
     opts.installScheduler || opts.uninstallScheduler || opts.schedulerStatus;
 
-  if (opts.help || (!opts.agent && !hasSchedulerFlag)) {
+  if (opts.help || (!opts.agent && !hasSchedulerFlag && !opts.cliStatus)) {
     printHelp();
     process.exit(opts.help ? 0 : 1);
   }
@@ -1252,7 +2045,9 @@ function main() {
     ? []
     : opts.agent === 'all'
       ? AGENTS_META.map((a) => a.id)
-      : [opts.agent];
+      : opts.agent === 'clis'
+        ? [...CLI_AGENT_IDS]
+        : opts.agentList || [opts.agent];
 
   for (const id of targetIds) {
     if (!AGENTS_META.some((a) => a.id === id)) {
@@ -1262,10 +2057,21 @@ function main() {
     }
   }
 
-  if (targetIds.length > 0 || !opts.schedulerStatus) {
+  if (opts.cliStatus) {
+    printCliStatus(targetIds);
+    if (!opts.agent && !hasSchedulerFlag && !opts.installCli) {
+      process.exit(0);
+    }
+  }
+
+  if (targetIds.length > 0 || (hasSchedulerFlag && !opts.schedulerStatus)) {
     console.log(
       `Brain Connector | Mode: ${opts.apply ? 'APPLY (writing files)' : 'DRY-RUN (no files modified)'} | URL: ${opts.mcpUrl}`,
     );
+  }
+
+  if (opts.installCli) {
+    executeCliInstallPlan(targetIds, opts);
   }
 
   for (const id of targetIds) {
@@ -1277,7 +2083,7 @@ function main() {
     runHarvesterSchedulerAction(opts);
   }
 
-  if (!opts.schedulerStatus || targetIds.length > 0) {
+  if ((!opts.schedulerStatus && !opts.cliStatus) || targetIds.length > 0) {
     if (!opts.apply) {
       console.log('\nDry-run complete. Re-run with --apply to write local agent configs safely.');
     } else {

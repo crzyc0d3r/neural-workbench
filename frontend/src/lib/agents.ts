@@ -82,6 +82,26 @@ const AGENT_MAP: Record<string, AgentMeta> = {
     dot: 'bg-indigo-500 dark:bg-indigo-400',
     hex: '#4f46e5',
   },
+  opencode: {
+    id: 'opencode',
+    label: 'OpenCode',
+    shortLabel: 'OPC',
+    bg: 'bg-cyan-50 dark:bg-cyan-500/14',
+    border: 'border-cyan-200 dark:border-cyan-400/30',
+    text: 'text-cyan-700 dark:text-cyan-300',
+    dot: 'bg-cyan-500 dark:bg-cyan-400',
+    hex: '#0891b2',
+  },
+  copilot: {
+    id: 'copilot',
+    label: 'GitHub Copilot',
+    shortLabel: 'CPL',
+    bg: 'bg-emerald-50 dark:bg-emerald-500/14',
+    border: 'border-emerald-200 dark:border-emerald-400/30',
+    text: 'text-emerald-700 dark:text-emerald-300',
+    dot: 'bg-emerald-600 dark:bg-emerald-400',
+    hex: '#10b981',
+  },
   windsurf: {
     id: 'windsurf',
     label: 'Windsurf',
@@ -182,9 +202,11 @@ export const KNOWN_AGENTS = [
   'claude-code',
   'claude-desktop',
   'cursor',
+  'opencode',
   'windsurf',
   'codex',
   'gemini-cli',
+  'copilot',
   'm365-email',
 ] as const;
 
@@ -213,6 +235,8 @@ export function getAgentMeta(agent?: string | null): AgentMeta {
     return AGENT_MAP.claude;
   }
   if (key.includes('cursor')) return AGENT_MAP.cursor;
+  if (key.includes('opencode')) return AGENT_MAP.opencode;
+  if (key.includes('copilot')) return AGENT_MAP.copilot;
   if (key.includes('windsurf')) return AGENT_MAP.windsurf;
   if (key.includes('codex')) return AGENT_MAP.codex;
   if (key.includes('gemini')) return AGENT_MAP['gemini-cli'];
@@ -468,7 +492,7 @@ export const WORKSPACE_META: Record<WorkspaceId, WorkspaceSectionMeta> = {
     id: 'setup',
     group: 'Integrations',
     title: 'Agent Setup',
-    subtitle: 'One-click MCP configs, CLI installer & API keys for 9 agents',
+    subtitle: 'One-click MCP configs, CLI installers & API keys for 11 agents',
   },
 };
 

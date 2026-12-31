@@ -74,11 +74,12 @@ The sidebar groups 11 views. Open the [illustrated tour](docs/workbench.md) for 
 
 ## Connect your agents
 
-Choose **Agent Setup** for nine client tabs, including Codex CLI, Claude Code, Claude Desktop, ChatGPT, Grok, Antigravity, Gemini CLI, Cursor and Windsurf. The installer also supports Cline and Continue.
+Choose **Agent Setup** for eleven client tabs, including Codex CLI, Claude Code, Claude Desktop, ChatGPT, Grok (CLI & Web), Antigravity (App & `agy` CLI), OpenCode CLI, Gemini CLI, GitHub Copilot CLI, Cursor (IDE & `cursor-agent` CLI) and Windsurf. The installer also supports Cline and Continue, and can install missing AI CLI binaries automatically with `--install-cli`.
 
 ```sh
 node scripts/brain-connect.mjs --agent list
-node scripts/brain-connect.mjs --agent codex --url http://127.0.0.1:8787 --dry-run
+node scripts/brain-connect.mjs --cli-status
+node scripts/brain-connect.mjs --agent clis --install-cli --url http://127.0.0.1:8787 --dry-run
 ```
 
 Review the preview before replacing `--dry-run` with `--apply`. The installer uses the server base URL. Clients that connect directly over HTTP use `http://127.0.0.1:8787/mcp`. See [connecting agents and importing history](docs/agents.md) for configuration files, hooks, credentials and history imports.

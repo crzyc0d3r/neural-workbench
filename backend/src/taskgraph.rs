@@ -318,6 +318,22 @@ fn is_privileged_agent_type(agent_type: &str) -> bool {
             | "gemini_cli"
             | "aider"
             | "agy"
+            | "antigravity-cli"
+            | "antigravity_cli"
+            | "cursor"
+            | "cursor-cli"
+            | "cursor_cli"
+            | "cursor-agent"
+            | "cursor_agent"
+            | "opencode"
+            | "opencode-cli"
+            | "opencode_cli"
+            | "grok"
+            | "grok-cli"
+            | "grok_cli"
+            | "copilot"
+            | "copilot-cli"
+            | "copilot_cli"
             | "custom"
             | "custom_cli"
             | "custom-cli"
@@ -1688,11 +1704,15 @@ fn deterministic_graph_agent_output(
 
 fn map_agent_type_to_cli(agent_type: &str) -> Option<&'static str> {
     match agent_type.trim().to_lowercase().as_str() {
-        "codex" => Some("codex"),
+        "codex" | "codex-cli" | "codex_cli" => Some("codex"),
         "claude" | "claude-code" | "claude_code" => Some("claude"),
         "gemini" | "gemini-cli" | "gemini_cli" => Some("gemini"),
         "aider" => Some("aider"),
-        "agy" => Some("agy"),
+        "agy" | "antigravity-cli" | "antigravity_cli" => Some("agy"),
+        "cursor-agent" | "cursor_agent" | "cursor-cli" | "cursor_cli" => Some("cursor-agent"),
+        "opencode" | "opencode-cli" | "opencode_cli" => Some("opencode"),
+        "grok" | "grok-cli" | "grok_cli" => Some("grok"),
+        "copilot" | "copilot-cli" | "copilot_cli" => Some("copilot"),
         "custom" | "custom_cli" | "custom-cli" => Some("custom"),
         _ => None,
     }

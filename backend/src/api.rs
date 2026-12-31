@@ -1774,10 +1774,10 @@ pub async fn setup_configs_handler(
     let agents = json!([
         {
             "id": "antigravity",
-            "name": "Antigravity",
+            "name": "Antigravity (App & agy CLI)",
             "transport": "streamable-http / stdio",
             "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent antigravity --url {} --apply", base),
+            "cli_command": format!("./scripts/connect-agent.sh --agent antigravity --install-cli --url {} --apply", base),
             "config_snippet": serde_json::to_string_pretty(&json!({
                 "mcpServers": {
                     "brain": {
@@ -1793,7 +1793,7 @@ pub async fn setup_configs_handler(
             "name": "Claude Code",
             "transport": "streamable-http / stdio",
             "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent claude-code --url {} --apply", base),
+            "cli_command": format!("./scripts/connect-agent.sh --agent claude-code --install-cli --url {} --apply", base),
             "config_snippet": serde_json::to_string_pretty(&json!({
                 "mcpServers": {
                     "brain": {
@@ -1835,21 +1835,21 @@ pub async fn setup_configs_handler(
         },
         {
             "id": "grok",
-            "name": "Grok",
-            "transport": "remote-https + OAuth 2.1",
+            "name": "Grok (CLI + Web)",
+            "transport": "streamable-http / remote-https + OAuth 2.1",
             "mcp_url": remote_mcp_url,
             "remote_url": remote_mcp_url,
             "oauth_info": format!("{}/.well-known/oauth-protected-resource", remote_base),
-            "cli_command": format!("./scripts/connect-agent.sh --agent grok --url {}", remote_base),
-            "config_snippet": format!("Remote MCP Server URL: {}\nOAuth Discovery: {}/.well-known/oauth-protected-resource\nAuth: OAuth 2.1 (PKCE S256) or Bearer API Key", remote_mcp_url, remote_base),
+            "cli_command": format!("./scripts/connect-agent.sh --agent grok --install-cli --url {} --apply", base),
+            "config_snippet": format!("[mcp_servers.brain]\nurl = \"{}\"\n\n# Remote Web / xAI API:\n# MCP URL: {}\n# OAuth Discovery: {}/.well-known/oauth-protected-resource", mcp_url, remote_mcp_url, remote_base),
             "instructions": agent_loop_instructions("grok")
         },
         {
             "id": "cursor",
-            "name": "Cursor",
+            "name": "Cursor (IDE & cursor-agent CLI)",
             "transport": "streamable-http",
             "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent cursor --url {} --apply", base),
+            "cli_command": format!("./scripts/connect-agent.sh --agent cursor --install-cli --url {} --apply", base),
             "config_snippet": serde_json::to_string_pretty(&json!({
                 "mcpServers": {
                     "brain": {
@@ -1859,6 +1859,26 @@ pub async fn setup_configs_handler(
                 }
             })).unwrap_or_default(),
             "instructions": agent_loop_instructions("cursor")
+        },
+        {
+            "id": "opencode",
+            "name": "OpenCode CLI",
+            "transport": "streamable-http / stdio",
+            "mcp_url": mcp_url,
+            "cli_command": format!("./scripts/connect-agent.sh --agent opencode --install-cli --url {} --apply", base),
+            "config_snippet": serde_json::to_string_pretty(&json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "servers": {
+                        "brain": {
+                            "type": "remote",
+                            "url": mcp_url,
+                            "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
+                        }
+                    }
+                }
+            })).unwrap_or_default(),
+            "instructions": agent_loop_instructions("opencode")
         },
         {
             "id": "windsurf",
@@ -1881,7 +1901,7 @@ pub async fn setup_configs_handler(
             "name": "Codex CLI",
             "transport": "streamable-http",
             "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent codex --url {} --apply", base),
+            "cli_command": format!("./scripts/connect-agent.sh --agent codex --install-cli --url {} --apply", base),
             "config_snippet": format!("[mcp_servers.brain]\nurl = \"{}\"\nbearer_token_env_var = \"BRAIN_API_KEY\"\n", mcp_url),
             "instructions": agent_loop_instructions("codex")
         },
@@ -1890,7 +1910,7 @@ pub async fn setup_configs_handler(
             "name": "Gemini CLI",
             "transport": "streamable-http",
             "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent gemini-cli --url {} --apply", base),
+            "cli_command": format!("./scripts/connect-agent.sh --agent gemini-cli --install-cli --url {} --apply", base),
             "config_snippet": serde_json::to_string_pretty(&json!({
                 "mcpServers": {
                     "brain": {
@@ -1900,6 +1920,24 @@ pub async fn setup_configs_handler(
                 }
             })).unwrap_or_default(),
             "instructions": agent_loop_instructions("gemini-cli")
+        },
+        {
+            "id": "copilot",
+            "name": "GitHub Copilot CLI",
+            "transport": "streamable-http / stdio",
+            "mcp_url": mcp_url,
+            "cli_command": format!("./scripts/connect-agent.sh --agent copilot --install-cli --url {} --apply", base),
+            "config_snippet": serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "brain": {
+                        "type": "http",
+                        "url": mcp_url,
+                        "tools": ["*"],
+                        "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
+                    }
+                }
+            })).unwrap_or_default(),
+            "instructions": agent_loop_instructions("copilot")
         }
     ]);
 
