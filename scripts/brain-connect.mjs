@@ -1569,6 +1569,25 @@ function hasNpm() {
   return execBinaryProbe(probe, ['--version']).ok;
 }
 
+function runWindowsPowerShellInstaller(commandExpr) {
+  const pwshBin = locatePathMatches('pwsh').find((p) => /\.exe$/i.test(p));
+  if (pwshBin) {
+    return spawnSync(
+      pwshBin,
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', commandExpr],
+      { encoding: 'utf8', stdio: 'inherit', timeout: 300000 },
+    );
+  }
+  // Strip inherited PowerShell 7 PSModulePath so Windows PowerShell 5.1 auto-loads Microsoft.PowerShell.Utility (Get-FileHash, Expand-Archive)
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.PSModulePath;
+  return spawnSync(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', commandExpr],
+    { env: cleanEnv, encoding: 'utf8', stdio: 'inherit', timeout: 300000 },
+  );
+}
+
 function getCliCandidates(agentId) {
   const home = os.homedir();
   const isWin = process.platform === 'win32';
@@ -1576,6 +1595,7 @@ function getCliCandidates(agentId) {
   const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const npmWinBin = path.join(appData, 'npm');
   const localBin = path.join(home, '.local', 'bin');
+  const npmGlobalBin = path.join(home, '.npm-global', 'bin');
 
   const list = [];
   const pushIfExists = (...paths) => {
@@ -1588,6 +1608,8 @@ function getCliCandidates(agentId) {
     case 'antigravity':
       if (isWin) {
         pushIfExists(
+          path.join(localAppData, 'agy', 'bin', 'agy.exe'),
+          path.join(localAppData, 'agy', 'bin', 'agy.cmd'),
           path.join(localBin, 'agy.exe'),
           path.join(localBin, 'agy.cmd'),
           path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
@@ -1603,13 +1625,13 @@ function getCliCandidates(agentId) {
       if (isWin) {
         pushIfExists(path.join(localBin, 'claude.exe'), path.join(npmWinBin, 'claude.cmd'));
       } else {
-        pushIfExists(path.join(localBin, 'claude'));
+        pushIfExists(path.join(localBin, 'claude'), path.join(npmGlobalBin, 'claude'));
       }
       list.push(...locatePathMatches('claude'));
       break;
     case 'codex':
       if (isWin) pushIfExists(path.join(npmWinBin, 'codex.cmd'));
-      else pushIfExists(path.join(localBin, 'codex'));
+      else pushIfExists(path.join(localBin, 'codex'), path.join(npmGlobalBin, 'codex'));
       list.push(...locatePathMatches('codex'));
       break;
     case 'cursor':
@@ -1617,6 +1639,10 @@ function getCliCandidates(agentId) {
         pushIfExists(
           path.join(localAppData, 'cursor-agent', 'cursor-agent.cmd'),
           path.join(localAppData, 'cursor-agent', 'cursor-agent.exe'),
+          path.join(localAppData, 'cursor-agent', 'agent.cmd'),
+          path.join(localAppData, 'cursor-agent', 'agent.exe'),
+          path.join(localAppData, 'Programs', 'cursor-agent', 'cursor-agent.cmd'),
+          path.join(localAppData, 'Programs', 'cursor-agent', 'cursor-agent.exe'),
           path.join(localBin, 'cursor-agent.cmd'),
           path.join(localBin, 'cursor-agent.exe'),
         );
@@ -1638,6 +1664,7 @@ function getCliCandidates(agentId) {
         pushIfExists(
           path.join(home, '.opencode', 'bin', 'opencode'),
           path.join(localBin, 'opencode'),
+          path.join(npmGlobalBin, 'opencode'),
         );
       }
       list.push(...locatePathMatches('opencode'));
@@ -1652,13 +1679,13 @@ function getCliCandidates(agentId) {
       break;
     case 'gemini-cli':
       if (isWin) pushIfExists(path.join(npmWinBin, 'gemini.cmd'));
-      else pushIfExists(path.join(localBin, 'gemini'));
+      else pushIfExists(path.join(localBin, 'gemini'), path.join(npmGlobalBin, 'gemini'));
       list.push(...locatePathMatches('gemini'));
       break;
     case 'copilot':
       // Check npm global bin BEFORE generic PATH so VS Code's uninstalled copilot-shim does not shadow @github/copilot
       if (isWin) pushIfExists(path.join(npmWinBin, 'copilot.cmd'));
-      else pushIfExists(path.join(localBin, 'copilot'));
+      else pushIfExists(path.join(localBin, 'copilot'), path.join(npmGlobalBin, 'copilot'));
       list.push(...locatePathMatches('copilot'));
       break;
     default:
@@ -1680,16 +1707,12 @@ function getCliInstallerSpec(agentId) {
         label: 'Antigravity CLI (agy)',
         binary: 'agy',
         installDisplay: isWin
-          ? 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://antigravity.google/cli/install.ps1 | iex"'
+          ? 'pwsh -NoProfile -ExecutionPolicy Bypass -Command "irm https://antigravity.google/cli/install.ps1 | iex"'
           : 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
         selfUpdateArgs: ['update'],
         runInstall: () =>
           isWin
-            ? spawnSync(
-                'powershell.exe',
-                ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://antigravity.google/cli/install.ps1 | iex'],
-                { encoding: 'utf8', stdio: 'inherit', timeout: 300000 },
-              )
+            ? runWindowsPowerShellInstaller('irm https://antigravity.google/cli/install.ps1 | iex')
             : spawnSync('bash', ['-lc', 'curl -fsSL https://antigravity.google/cli/install.sh | bash'], {
                 encoding: 'utf8',
                 stdio: 'inherit',
@@ -1702,16 +1725,12 @@ function getCliInstallerSpec(agentId) {
         label: 'Claude Code CLI (claude)',
         binary: 'claude',
         installDisplay: isWin
-          ? 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"'
+          ? 'pwsh -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"'
           : 'curl -fsSL https://claude.ai/install.sh | bash',
         selfUpdateArgs: ['update'],
         runInstall: () => {
           const primary = isWin
-            ? spawnSync(
-                'powershell.exe',
-                ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex'],
-                { encoding: 'utf8', stdio: 'inherit', timeout: 300000 },
-              )
+            ? runWindowsPowerShellInstaller('irm https://claude.ai/install.ps1 | iex')
             : spawnSync('bash', ['-lc', 'curl -fsSL https://claude.ai/install.sh | bash'], {
                 encoding: 'utf8',
                 stdio: 'inherit',
@@ -1735,15 +1754,11 @@ function getCliInstallerSpec(agentId) {
         label: 'Cursor CLI (cursor-agent)',
         binary: 'cursor-agent',
         installDisplay: isWin
-          ? "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm 'https://cursor.com/install?win32=true' | iex\""
+          ? "pwsh -NoProfile -ExecutionPolicy Bypass -Command \"irm 'https://cursor.com/install?win32=true' | iex\""
           : 'curl -fsSL https://cursor.com/install | bash',
         runInstall: () =>
           isWin
-            ? spawnSync(
-                'powershell.exe',
-                ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "irm 'https://cursor.com/install?win32=true' | iex"],
-                { encoding: 'utf8', stdio: 'inherit', timeout: 300000 },
-              )
+            ? runWindowsPowerShellInstaller("irm 'https://cursor.com/install?win32=true' | iex")
             : spawnSync('bash', ['-lc', 'curl -fsSL https://cursor.com/install | bash'], {
                 encoding: 'utf8',
                 stdio: 'inherit',
