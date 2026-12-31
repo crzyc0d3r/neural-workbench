@@ -3,8 +3,9 @@
  * Brain Universal Cross-Agent Connector & Installer
  *
  * Safely configures local AI agents (Antigravity, Claude Code, Claude Desktop,
- * Cursor, Windsurf, OpenAI Codex CLI, Gemini CLI) and prints remote HTTPS +
- * OAuth 2.1 / Custom Instructions setup for web agents (ChatGPT, Grok).
+ * Cursor, Windsurf, OpenAI Codex CLI, Gemini CLI, Grok CLI, Cline, Continue) and
+ * prints remote HTTPS + OAuth 2.1 / Custom Instructions setup for web agents
+ * (ChatGPT, Grok).
  *
  * Safe by default: runs in --dry-run mode unless --apply is explicitly passed.
  * When --apply modifies an existing file, a timestamped .bak backup is created.
@@ -36,6 +37,8 @@ const AGENT_ALIASES = {
   'codex-cli': 'codex',
   claude: 'claude-code',
   agy: 'antigravity',
+  'grok-cli': 'grok',
+  'claude-dev': 'cline',
 };
 
 const AGENTS_META = [
@@ -51,7 +54,7 @@ const AGENTS_META = [
     name: 'Claude Code',
     type: 'local',
     defaultTransport: 'http',
-    summary: 'MCP config (~/.claude.json) + Skill + CLAUDE.md + UserPromptSubmit/Stop Hooks',
+    summary: 'MCP config (~/.claude.json) + Skill + CLAUDE.md + Cross-Platform Node Hooks',
   },
   {
     id: 'claude-desktop',
@@ -69,10 +72,10 @@ const AGENTS_META = [
   },
   {
     id: 'grok',
-    name: 'Grok',
-    type: 'web',
+    name: 'Grok (CLI + Web)',
+    type: 'local',
     defaultTransport: 'http',
-    summary: 'Remote HTTPS MCP Connector / xAI API MCP Tool + Custom Instructions',
+    summary: 'Grok CLI (~/.grok/config.toml + Skill + Rule) + Remote HTTPS / xAI API guide',
   },
   {
     id: 'cursor',
@@ -101,6 +104,20 @@ const AGENTS_META = [
     type: 'local',
     defaultTransport: 'http',
     summary: 'MCP config (~/.gemini/settings.json) + Global GEMINI.md',
+  },
+  {
+    id: 'cline',
+    name: 'Cline (VS Code / Cursor)',
+    type: 'local',
+    defaultTransport: 'stdio',
+    summary: 'MCP stdio config (cline_mcp_settings.json in VS Code / Cursor globalStorage)',
+  },
+  {
+    id: 'continue',
+    name: 'Continue',
+    type: 'local',
+    defaultTransport: 'stdio',
+    summary: 'MCP stdio config (~/.continue/config.json) + Skill (~/.continue/skills/brain-memory)',
   },
 ];
 
@@ -132,6 +149,7 @@ function parseCli(argv) {
     transport: null, // 'http' | 'stdio' | null (use agent default)
     apply: false,
     dryRun: true,
+    explicitAgent: false,
     help: false,
   };
 
@@ -180,6 +198,7 @@ function parseCli(argv) {
 
   if (opts.agent) {
     const lower = opts.agent.toLowerCase();
+    opts.explicitAgent = lower !== 'all' && lower !== 'list';
     opts.agent = AGENT_ALIASES[lower] || lower;
   }
 
@@ -207,7 +226,7 @@ Examples:
   ./scripts/connect-agent.sh --agent antigravity --dry-run
   ./scripts/connect-agent.sh --agent claude-code --apply
   ./scripts/connect-agent.sh --agent claude-desktop --url http://127.0.0.1:8787 --apply
-  ./scripts/connect-agent.sh --agent chatgpt --url https://brain.yourdomain.com
+  ./scripts/connect-agent.sh --agent grok --url http://127.0.0.1:8787 --apply
   ./scripts/connect-agent.sh --agent all --dry-run
 `);
 }
@@ -227,16 +246,30 @@ function readIntegrationFile(relPath) {
   return fs.readFileSync(path.join(INTEGRATIONS_DIR, relPath), 'utf8');
 }
 
-function getClaudeDesktopConfigPath() {
+function getAppConfigRoot() {
   const home = os.homedir();
   if (process.platform === 'darwin') {
-    return path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
+    return path.join(home, 'Library', 'Application Support');
   }
   if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
-    return path.join(appData, 'Claude', 'claude_desktop_config.json');
+    return process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   }
-  return path.join(home, '.config', 'Claude', 'claude_desktop_config.json');
+  return path.join(home, '.config');
+}
+
+function getClaudeDesktopConfigPath() {
+  return path.join(getAppConfigRoot(), 'Claude', 'claude_desktop_config.json');
+}
+
+function getClineConfigPaths(explicit = false) {
+  const root = getAppConfigRoot();
+  const candidates = [
+    path.join(root, 'Cursor', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'),
+    path.join(root, 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'),
+  ];
+  const existing = candidates.filter((p) => fs.existsSync(p) || fs.existsSync(path.dirname(p)));
+  if (existing.length > 0) return existing;
+  return explicit ? [candidates[1]] : [];
 }
 
 function makeStdioServerEntry(baseUrl, apiKey, extra = {}) {
@@ -270,7 +303,11 @@ function backupFile(filePath, restrictPerms = false) {
     }
   }
   if (shouldRestrict) {
-    fs.chmodSync(backupPath, 0o600);
+    try {
+      fs.chmodSync(backupPath, 0o600);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
   }
   return backupPath;
 }
@@ -279,7 +316,8 @@ function readJsonSafe(filePath) {
   if (!fs.existsSync(filePath)) {
     return { exists: false, data: {} };
   }
-  const raw = fs.readFileSync(filePath, 'utf8').trim();
+  // Strip leading UTF-8 BOM (\uFEFF) common in Windows PowerShell-edited JSON files
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim();
   if (!raw) {
     return { exists: true, data: {} };
   }
@@ -291,19 +329,20 @@ function readJsonSafe(filePath) {
 }
 
 function mergeFencedBlock(existingContent, blockBody, startMarker, endMarker) {
+  const cleanedExisting = (existingContent || '').replace(/^\uFEFF/, '');
   const wrapped = `${startMarker}\n${blockBody.trim()}\n${endMarker}\n`;
-  if (!existingContent || !existingContent.trim()) {
+  if (!cleanedExisting.trim()) {
     return wrapped;
   }
-  const startIdx = existingContent.indexOf(startMarker);
-  const endIdx = existingContent.indexOf(endMarker);
+  const startIdx = cleanedExisting.indexOf(startMarker);
+  const endIdx = cleanedExisting.indexOf(endMarker);
   if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-    const before = existingContent.slice(0, startIdx);
-    const after = existingContent.slice(endIdx + endMarker.length).replace(/^\r?\n/, '');
+    const before = cleanedExisting.slice(0, startIdx);
+    const after = cleanedExisting.slice(endIdx + endMarker.length).replace(/^\r?\n/, '');
     return `${before}${wrapped}${after}`;
   }
-  const sep = existingContent.endsWith('\n') ? '\n' : '\n\n';
-  return `${existingContent}${sep}${wrapped}`;
+  const sep = cleanedExisting.endsWith('\n') ? '\n' : '\n\n';
+  return `${cleanedExisting}${sep}${wrapped}`;
 }
 
 function previewSnippet(content, maxLines = 18) {
@@ -335,11 +374,16 @@ function executePlan(agentId, actions, notes, opts) {
     if (exists && action.backup !== false) {
       bak = backupFile(action.target, hasSecret);
     }
-    fs.writeFileSync(action.target, action.content, 'utf8');
-    if (action.executable) {
-      fs.chmodSync(action.target, 0o755);
-    } else if (hasSecret) {
-      fs.chmodSync(action.target, 0o600);
+    const outContent = action.forceLf ? action.content.replace(/\r\n/g, '\n') : action.content;
+    fs.writeFileSync(action.target, outContent, 'utf8');
+    try {
+      if (action.executable) {
+        fs.chmodSync(action.target, 0o755);
+      } else if (hasSecret) {
+        fs.chmodSync(action.target, 0o600);
+      }
+    } catch {
+      // ignore chmod no-op on Windows
     }
     console.log(
       `  [written] ${action.kind} -> ${action.target}${hasSecret && !action.executable ? ' (mode 0600)' : ''}${bak ? ` (backup: ${bak})` : ''}`,
@@ -379,16 +423,43 @@ function buildMarkdownMergeAction(target, integrationRelPath, label) {
   };
 }
 
-function buildCopyFileAction(target, integrationRelPath, label, executable = false) {
+function buildCopyFileAction(target, integrationRelPath, label, executable = false, forceLf = false) {
   const content = readIntegrationFile(integrationRelPath);
   return {
     kind: label,
     target,
-    content,
+    content: forceLf ? content.replace(/\r\n/g, '\n') : content,
     preview: content,
     executable,
+    forceLf,
     backup: true,
   };
+}
+
+function buildTomlBrainBlock(transport, opts, mode = 'codex') {
+  if (transport === 'stdio') {
+    return [
+      '[mcp_servers.brain]',
+      'command = "node"',
+      `args = [${JSON.stringify(STDIO_BRIDGE_PATH)}]`,
+      '',
+      '[mcp_servers.brain.env]',
+      `BRAIN_URL = ${JSON.stringify(opts.baseUrl)}`,
+      ...(opts.apiKey ? [`BRAIN_API_KEY = ${JSON.stringify(opts.apiKey)}`] : []),
+    ].join('\n');
+  }
+  if (mode === 'grok') {
+    return [
+      '[mcp_servers.brain]',
+      `url = ${JSON.stringify(opts.mcpUrl)}`,
+      ...(opts.apiKey ? [`headers = { "Authorization" = ${JSON.stringify(`Bearer ${opts.apiKey}`)} }`] : []),
+    ].join('\n');
+  }
+  return [
+    '[mcp_servers.brain]',
+    `url = ${JSON.stringify(opts.mcpUrl)}`,
+    ...(opts.apiKey ? ['bearer_token_env_var = "BRAIN_API_KEY"'] : []),
+  ].join('\n');
 }
 
 function buildAgentPlan(agentId, opts) {
@@ -479,24 +550,52 @@ function buildAgentPlan(agentId, opts) {
         ),
       );
 
-      const hookPromptPath = path.join(home, '.claude', 'hooks', 'brain', 'user-prompt-submit.sh');
-      const hookStopPath = path.join(home, '.claude', 'hooks', 'brain', 'stop-reminder.sh');
+      // Install both POSIX .sh (LF-normalized) and cross-platform Node .mjs hooks (safe on Windows cmd.exe/pwsh + Unix)
+      const hookDir = path.join(home, '.claude', 'hooks', 'brain');
+      const hookPromptSh = path.join(hookDir, 'user-prompt-submit.sh');
+      const hookStopSh = path.join(hookDir, 'stop-reminder.sh');
+      const hookPromptMjs = path.join(hookDir, 'user-prompt-submit.mjs');
+      const hookStopMjs = path.join(hookDir, 'stop-reminder.mjs');
+
       actions.push(
         buildCopyFileAction(
-          hookPromptPath,
+          hookPromptSh,
           'claude-code/hooks/user-prompt-submit.sh',
-          'Install UserPromptSubmit hook',
+          'Install UserPromptSubmit shell hook (LF)',
+          true,
           true,
         ),
       );
       actions.push(
         buildCopyFileAction(
-          hookStopPath,
+          hookStopSh,
           'claude-code/hooks/stop-reminder.sh',
-          'Install Stop reminder hook',
+          'Install Stop reminder shell hook (LF)',
+          true,
           true,
         ),
       );
+      actions.push(
+        buildCopyFileAction(
+          hookPromptMjs,
+          'claude-code/hooks/user-prompt-submit.mjs',
+          'Install cross-platform UserPromptSubmit Node hook',
+          true,
+          true,
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          hookStopMjs,
+          'claude-code/hooks/stop-reminder.mjs',
+          'Install cross-platform Stop reminder Node hook',
+          true,
+          true,
+        ),
+      );
+
+      const promptCmd = `node "${hookPromptMjs.replace(/\\/g, '/')}"`;
+      const stopCmd = `node "${hookStopMjs.replace(/\\/g, '/')}"`;
 
       const settingsTarget = path.join(home, '.claude', 'settings.json');
       actions.push(
@@ -504,25 +603,33 @@ function buildAgentPlan(agentId, opts) {
           settingsTarget,
           (cfg) => {
             cfg.hooks = cfg.hooks || {};
-            const ensureHook = (eventName, commandPath) => {
+            const ensureHook = (eventName, commandStr, legacySuffix) => {
               cfg.hooks[eventName] = Array.isArray(cfg.hooks[eventName])
                 ? cfg.hooks[eventName]
                 : [];
-              const already = cfg.hooks[eventName].some(
-                (entry) =>
-                  Array.isArray(entry?.hooks) &&
-                  entry.hooks.some((h) => h?.command === commandPath),
-              );
-              if (!already) {
+              let updatedExisting = false;
+              for (const entry of cfg.hooks[eventName]) {
+                if (!Array.isArray(entry?.hooks)) continue;
+                for (const h of entry.hooks) {
+                  if (
+                    typeof h?.command === 'string' &&
+                    (h.command === commandStr || h.command.endsWith(legacySuffix))
+                  ) {
+                    h.command = commandStr;
+                    updatedExisting = true;
+                  }
+                }
+              }
+              if (!updatedExisting) {
                 cfg.hooks[eventName].push({
-                  hooks: [{ type: 'command', command: commandPath }],
+                  hooks: [{ type: 'command', command: commandStr }],
                 });
               }
             };
-            ensureHook('UserPromptSubmit', hookPromptPath);
-            ensureHook('Stop', hookStopPath);
+            ensureHook('UserPromptSubmit', promptCmd, 'user-prompt-submit.sh');
+            ensureHook('Stop', stopCmd, 'stop-reminder.sh');
           },
-          'Register Claude Code hooks',
+          'Register cross-platform Claude Code hooks',
         ),
       );
       notes.push(
@@ -630,25 +737,8 @@ function buildAgentPlan(agentId, opts) {
     case 'codex': {
       const tomlTarget = path.join(home, '.codex', 'config.toml');
       const existingToml = fs.existsSync(tomlTarget) ? fs.readFileSync(tomlTarget, 'utf8') : '';
-      let tomlBlock;
+      const tomlBlock = buildTomlBrainBlock(transport, opts, 'codex');
       const tomlHasSecret = transport === 'stdio' && Boolean(opts.apiKey);
-      if (transport === 'stdio') {
-        tomlBlock = [
-          '[mcp_servers.brain]',
-          'command = "node"',
-          `args = [${JSON.stringify(STDIO_BRIDGE_PATH)}]`,
-          '',
-          '[mcp_servers.brain.env]',
-          `BRAIN_URL = ${JSON.stringify(opts.baseUrl)}`,
-          ...(opts.apiKey ? [`BRAIN_API_KEY = ${JSON.stringify(opts.apiKey)}`] : []),
-        ].join('\n');
-      } else {
-        tomlBlock = [
-          '[mcp_servers.brain]',
-          `url = ${JSON.stringify(opts.mcpUrl)}`,
-          ...(opts.apiKey ? ['bearer_token_env_var = "BRAIN_API_KEY"'] : []),
-        ].join('\n');
-      }
       const mergedToml = mergeFencedBlock(existingToml, tomlBlock, TOML_START, TOML_END);
       actions.push({
         kind: `Merge Codex config.toml (${transport})`,
@@ -734,28 +824,128 @@ function buildAgentPlan(agentId, opts) {
     }
 
     case 'grok': {
+      const grokDir = path.join(home, '.grok');
+      if (fs.existsSync(grokDir) || opts.explicitAgent) {
+        const tomlTarget = path.join(grokDir, 'config.toml');
+        const existingToml = fs.existsSync(tomlTarget) ? fs.readFileSync(tomlTarget, 'utf8') : '';
+        const tomlBlock = buildTomlBrainBlock(transport, opts, 'grok');
+        const mergedToml = mergeFencedBlock(existingToml, tomlBlock, TOML_START, TOML_END);
+        actions.push({
+          kind: `Merge Grok CLI config.toml (${transport})`,
+          target: tomlTarget,
+          content: mergedToml,
+          preview: `${TOML_START}\n${tomlBlock}\n${TOML_END}`,
+          backup: true,
+          containsSecret: Boolean(opts.apiKey),
+        });
+        actions.push(
+          buildCopyFileAction(
+            path.join(grokDir, 'skills', 'brain-memory', 'SKILL.md'),
+            'grok/SKILL.md',
+            'Install Grok CLI Skill',
+          ),
+        );
+        actions.push(
+          buildCopyFileAction(
+            path.join(grokDir, 'rules', 'brain-memory.md'),
+            'grok/always-on-rule.md',
+            'Install Grok CLI Always-On Rule',
+          ),
+        );
+      }
+
       const remoteUrl = opts.baseUrl.startsWith('https://')
         ? opts.mcpUrl
         : 'https://brain.yourdomain.com/mcp';
       const customInstructions = readIntegrationFile('grok/custom-instructions.md');
       notes.push(
         [
-          '  Grok is a cloud web/API agent (no local files modified).',
+          '  Grok Web / xAI Responses API remote setup:',
+          `  - Remote MCP Server URL (HTTPS): ${remoteUrl}`,
+          '  - Auth: OAuth 2.1 or Bearer API key (create in Brain Web UI -> Agent Setup Hub)',
+          '  - Full guide: integrations/grok/mcp-connector-guide.md',
           '',
-          '  1. Expose Brain over HTTPS with AUTH_MODE=secured:',
-          '     - Cloudflare Tunnel: docker compose --profile tunnel up -d --build',
-          '     - Caddy Auto-TLS:    docker compose --profile caddy up -d --build',
-          '',
-          '  2. Connect Grok MCP Connector or xAI Responses API MCP tool:',
-          `     - MCP Server URL: ${remoteUrl}`,
-          '     - Auth: OAuth 2.1 or Bearer API key (create in Brain Web UI -> Agent Setup Hub)',
-          '',
-          '  3. Full guide: integrations/grok/mcp-connector-guide.md',
-          '',
-          '  4. Paste Custom Instructions:',
           customInstructions.trim(),
         ].join('\n'),
       );
+      break;
+    }
+
+    case 'cline': {
+      const clinePaths = getClineConfigPaths(opts.explicitAgent);
+      if (clinePaths.length === 0) {
+        notes.push('  Cline extension directory not found in VS Code or Cursor globalStorage; skipping.');
+        break;
+      }
+      const serverCfg = {
+        ...makeStdioServerEntry(opts.baseUrl, opts.apiKey),
+        disabled: false,
+        autoApprove: [
+          'memory_resume',
+          'memory_recall',
+          'memory_store_turn',
+          'memory_update_handoff',
+          'memory_graph_query',
+          'memory_list_timeline',
+        ],
+      };
+      for (const targetPath of clinePaths) {
+        actions.push(
+          buildJsonMergeAction(
+            targetPath,
+            (cfg) => {
+              cfg.mcpServers = cfg.mcpServers || {};
+              cfg.mcpServers.brain = serverCfg;
+            },
+            'Merge Cline MCP stdio server',
+            Boolean(opts.apiKey),
+          ),
+        );
+      }
+      notes.push('  Next: Reload Cline MCP Servers panel in VS Code / Cursor to verify Brain tools.');
+      break;
+    }
+
+    case 'continue': {
+      const contDir = path.join(home, '.continue');
+      if (!fs.existsSync(contDir) && !opts.explicitAgent) {
+        notes.push('  ~/.continue directory not found; skipping.');
+        break;
+      }
+      const cfgTarget = path.join(contDir, 'config.json');
+      actions.push(
+        buildJsonMergeAction(
+          cfgTarget,
+          (cfg) => {
+            cfg.experimental = cfg.experimental || {};
+            const list = Array.isArray(cfg.experimental.modelContextProtocolServers)
+              ? cfg.experimental.modelContextProtocolServers
+              : [];
+            const filtered = list.filter(
+              (s) =>
+                s?.transport?.args?.[0] !== STDIO_BRIDGE_PATH &&
+                s?.transport?.url !== opts.mcpUrl,
+            );
+            filtered.push({
+              transport: {
+                type: 'stdio',
+                ...makeStdioServerEntry(opts.baseUrl, opts.apiKey),
+              },
+            });
+            cfg.experimental.modelContextProtocolServers = filtered;
+          },
+          'Merge Continue MCP stdio server',
+          Boolean(opts.apiKey),
+        ),
+      );
+      actions.push(
+        buildCopyFileAction(
+          path.join(contDir, 'skills', 'brain-memory', 'SKILL.md'),
+          'continue/SKILL.md',
+          'Install Continue Skill',
+        ),
+      );
+      notes.push('  Next: Reload Continue in your IDE to load the Brain MCP server and skill.');
       break;
     }
 

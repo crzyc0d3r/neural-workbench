@@ -94,7 +94,7 @@ The universal installer previews every change by default (`--dry-run`). Add `--a
 For existing transcripts across one or more machines on Tailscale:
 
 ```sh
-# Import local Antigravity, Claude Code, Codex, and Gemini CLI histories (idempotent)
+# Import local Antigravity, Claude Code, Claude Desktop, Codex (JSONL + SQLite), Cursor, Grok CLI, and Gemini CLI histories (idempotent, includes WSL on Windows)
 node scripts/harvest-local.mjs --url http://127.0.0.1:8787
 
 # Harvest this machine + all SSH-reachable machines belonging to your Tailscale user

@@ -84,6 +84,7 @@ COPY --from=backend-builder /app/out/lib/ /usr/local/lib/
 RUN ldconfig
 
 COPY --from=frontend-builder /app/frontend/dist /app/static
+COPY scripts/harvest-local.mjs /app/static/harvest.mjs
 
 ENV STATIC_DIR=/app/static \
     FASTEMBED_CACHE_DIR=/app/models \
