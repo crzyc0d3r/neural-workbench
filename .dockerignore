@@ -10,4 +10,5 @@ models
 .fastembed_cache
 pgdata
 tests
+benchmarks
 *.log
