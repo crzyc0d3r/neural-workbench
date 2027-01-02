@@ -70,12 +70,17 @@ export BRAIN_URL=http://127.0.0.1:8787
 curl -qfsS "$BRAIN_URL/api/health"
 curl -qfsS "$BRAIN_URL/api/auth/me"
 curl -qsS -o /dev/null -w 'REST %{http_code}\n' "$BRAIN_URL/api/status"
-curl -qsS -o /dev/null -w 'MCP %{http_code}\n' -H 'Content-Type: application/json' \
+curl -qsS -o /dev/null -w 'MCP POST %{http_code}\n' -H 'Content-Type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$BRAIN_URL/mcp"
+curl -qsS -o /dev/null -w 'MCP GET %{http_code}\n' "$BRAIN_URL/mcp"
+curl -qsS --max-time 3 -o /dev/null -w 'MCP SSE %{http_code}\n' \
+  -H 'Accept: text/event-stream' "$BRAIN_URL/mcp"
 curl -qfsS "$BRAIN_URL/.well-known/oauth-protected-resource"
 ```
 
-Expect `db: "connected"` and `pgvectorscale: true` with the bundled database, then `auth_mode: "secured"` and `authenticated: false`. The two protected requests should both return `401` at Brain. A browser GET to `/mcp` returns `405` and does not test authorization. The advertised resource should use your public HTTPS host and end in `/mcp`. If anonymous status or tool discovery returns `200`, take the public route offline and recheck the effective settings. A public health check only establishes database connectivity. A redirect to an upstream login page requires a separate check at the origin.
+Expect `db: "connected"` and `pgvectorscale: true` with the bundled database, then `auth_mode: "secured"` and `authenticated: false`. The advertised resource should use your public HTTPS host and end in `/mcp`. A public health check only establishes database connectivity.
+
+In secured mode, expect `401` at Brain for REST status, MCP POST and both MCP GET requests. The same MCP access policy covers JSON guidance and the event stream. If any of these four anonymous requests returns `200`, take the public route offline and recheck the effective settings. A redirect to an upstream login page requires a separate check at the origin.
 
 Next use **Agent Setup** to create a normal client key with `mcp` and `api` only. Load it privately into `BRAIN_CLIENT_TOKEN` in a separate shell, set `BRAIN_URL` to the trusted origin, and run the following commands from the repository root with shell tracing off.
 
@@ -89,6 +94,8 @@ BRAIN_API_KEY="$BRAIN_CLIENT_TOKEN" node scripts/check-brain.mjs --url "$BRAIN_U
 ```
 
 Expect `status 200`, `auth/keys 403` and successful MCP discovery. A `401` indicates an absent, invalid or expired credential. A `403` means Brain recognized the credential but denied this operation. If listing keys succeeds with the proposed client credential, investigate its scopes and the access mode before distributing it.
+
+Use the same client key for the [time-limited GET probes](mcp-protocol.md#check-the-mcp-transport). Expect JSON guidance by default and keepalive comments only when requesting SSE. Verify tools with the POST discovery check above. Live Workbench events use the separate `/ws` route.
 
 ## Security model in `AUTH_MODE=secured`
 

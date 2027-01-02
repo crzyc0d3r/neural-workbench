@@ -58,11 +58,12 @@ pub struct AppState {
     pub worker_notify: Arc<Notify>,
     pub ws: WsHub,
     pub monitor: operations::Monitor,
+    pub mcp_streams: mcp::Streams,
     pub ws_tickets: WsTicketStore,
     pub task_cancels: Arc<RwLock<HashMap<Uuid, watch::Sender<bool>>>>,
 }
 
-fn build_cors_layer(config: &Config) -> CorsLayer {
+fn allowed_origins(config: &Config) -> Vec<HeaderValue> {
     let mut origin_strings: HashSet<String> = HashSet::new();
     let p = config.port;
     origin_strings.insert(format!("http://localhost:{p}"));
@@ -80,13 +81,15 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
         origin_strings.insert(extra.clone());
     }
 
-    let allowed: Vec<HeaderValue> = origin_strings
+    origin_strings
         .into_iter()
         .filter_map(|o| HeaderValue::from_str(&o).ok())
-        .collect();
+        .collect()
+}
 
+fn build_cors_layer(config: &Config) -> CorsLayer {
     CorsLayer::new()
-        .allow_origin(AllowOrigin::list(allowed))
+        .allow_origin(AllowOrigin::list(allowed_origins(config)))
         .allow_methods([
             Method::GET,
             Method::HEAD,
@@ -152,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
         worker_notify: Arc::new(Notify::new()),
         ws: WsHub::new(256),
         monitor: operations::Monitor::default(),
+        mcp_streams: mcp::Streams::default(),
         ws_tickets: WsTicketStore::default(),
         task_cancels: Arc::new(RwLock::new(HashMap::new())),
         config: config.clone(),

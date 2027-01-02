@@ -1,6 +1,6 @@
 use axum::{
     extract::State,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
+
+mod stream;
+pub use stream::{mcp_get, Streams};
 
 use crate::{
     auth::{require_mcp_auth, AuthPrincipal},
@@ -88,13 +91,12 @@ fn err_rpc(id: Option<Value>, code: i32, message: impl Into<String>, session_id:
     resp
 }
 
-pub async fn mcp_get() -> Response {
-    (
-        StatusCode::METHOD_NOT_ALLOWED,
-        [(header::ALLOW, "POST, DELETE")],
-        Json(json!({ "error": "Use POST /mcp for JSON-RPC Streamable HTTP requests" })),
-    )
-        .into_response()
+fn session_id(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("mcp-session-id")?
+        .to_str()
+        .ok()
+        .filter(|s| !s.trim().is_empty())
 }
 
 pub async fn mcp_delete(
@@ -102,6 +104,9 @@ pub async fn mcp_delete(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     require_mcp_auth(&state, &headers).await?;
+    if let Some(session) = session_id(&headers) {
+        state.mcp_streams.close(session);
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -114,10 +119,7 @@ pub async fn mcp_post(
 
     let operation = operation_name(&req);
     let mut failed = false;
-    let session_id = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
+    let session_id = session_id(&headers)
         .map(String::from)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
@@ -217,6 +219,9 @@ pub async fn mcp_post(
             json!({ "resources": mcp_resources_list() }),
             &session_id,
         ),
+        // All Brain resource URIs are fixed. Clients enumerate templates
+        // separately from resources during capability discovery.
+        "resources/templates/list" => ok_rpc(id, json!({ "resourceTemplates": [] }), &session_id),
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             match read_resource(&state, uri).await {
@@ -252,6 +257,7 @@ fn operation_name(req: &JsonRpcRequest) -> &'static str {
         "tools/list" => "tools/list",
         "ping" => "ping",
         "resources/list" => "resources/list",
+        "resources/templates/list" => "resources/templates/list",
         "resources/read" => "resources/read",
         "prompts/list" => "prompts/list",
         "prompts/get" => "prompts/get",

@@ -261,7 +261,34 @@ The response includes `result.protocolVersion`, `result.serverInfo`, `result.cap
 - Send one JSON-RPC object per `POST /mcp` with `Content-Type: application/json`. In secured mode, provide a Bearer token with [MCP access](deployment-security.md). The server checks access at the MCP endpoint. An API key needs `mcp` or `admin`. OAuth `mcp`, `read` and `write` each permit the ordinary tools, including memory writes and deletions. Restrict tool approvals at the client. An OAuth token cannot authorize rename application.
 - Start with `initialize`. The server selects `2024-11-05` when explicitly requested and otherwise returns `2025-03-26`. Carry the response's `Mcp-Session-Id` forward and send `notifications/initialized`. Notifications return HTTP 202.
 - Discover schemas with `tools/list`. Inspect both the JSON-RPC `error` and `result.isError` on a tool call. HTTP 200 can carry a failure. Successful calls include a text representation and `result.structuredContent`.
-- `DELETE /mcp` returns 204 after authentication. `GET /mcp` returns 405. The Workbench activity stream uses `/ws`.
+- Discover the four fixed resource URIs with `resources/list`. Brain has no parameterized resource URIs, so `resources/templates/list` returns an empty `resourceTemplates` array.
+- Close the session with `DELETE /mcp`. It returns HTTP 204 after authentication and closes listeners for the supplied `Mcp-Session-Id`.
+
+### Check the MCP transport
+
+`GET /mcp` uses the same access rules as POST. In secured mode, an anonymous browser visit returns HTTP 401. Once access is granted, a normal browser visit or plain curl request returns HTTP 200 with brief JSON instructions.
+
+To open a server-sent events (SSE) stream, explicitly include `text/event-stream` in `Accept`. The server returns HTTP 200 and sends a comment immediately, then a keepalive comment every 15 seconds. The stream carries no activity events and supports no replay. Use the [Workbench WebSocket](reference.md#dashboard-sessions-and-live-events) at `/ws` for live activity.
+
+Analytics records the initial connection as `stream/open` and a plain GET as `endpoint/info`. Keepalives do not count as tool calls. An untrusted browser `Origin` on GET returns 403. Check `PUBLIC_URL` and `CORS_ALLOW_ORIGINS` for the intended origin. A server with 512 open MCP listeners returns 503 with `Retry-After` for additional streams. Disconnect unused listeners or close the associated sessions.
+
+For a secured server, set `BRAIN_URL` to the trusted base URL without `/mcp` and load a client key with the `mcp` scope into `BRAIN_CLIENT_TOKEN`. Run these probes with shell tracing off. They pass the token through standard input.
+
+```sh
+printf 'Authorization: Bearer %s\n' "${BRAIN_CLIENT_TOKEN:?Load a client key first}" |
+  curl -qfsS --max-time 5 -H @- -w '\n%{http_code} %{content_type}\n' "$BRAIN_URL/mcp"
+printf 'Authorization: Bearer %s\n' "${BRAIN_CLIENT_TOKEN:?Load a client key first}" |
+  curl -qfsS --no-buffer --max-time 18 -H @- -H 'Accept: text/event-stream' \
+    -w '\n%{http_code} %{content_type}\n' "$BRAIN_URL/mcp"
+```
+
+Expect `200 application/json` for the first request. For the second, look for two lines beginning with `:` about 15 seconds apart and `200 text/event-stream`. Curl exits with code 28 when the time limit closes the open stream. A timeout without the comments does not confirm streaming. Compare the origin and proxy responses if the comments arrive late or together.
+
+GET checks the transport only. Verify the tool catalog with `tools/list` over POST or run the [discovery check](../scripts/check-brain.mjs) from the repository root. It reads the static guide without calling tools or reading memories.
+
+```sh
+BRAIN_API_KEY="${BRAIN_CLIENT_TOKEN:?Load a client key first}" node scripts/check-brain.mjs --url "$BRAIN_URL"
+```
 
 ### Read a handoff from Node
 

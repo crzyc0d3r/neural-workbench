@@ -52,7 +52,9 @@ A reverse proxy can impose a lower limit. Use raw file endpoints for large origi
 | `GET/POST /api/auth/keys`, `DELETE /api/auth/keys/{id}` | List, issue or revoke API keys as an admin. |
 | `GET /api/setup/configs` | Generate agent instructions and config snippets. The optional `url` overrides the base URL. |
 | `POST /api/auth/ws-ticket`, `GET /ws` | Issue a single-use ticket, then upgrade at `/ws?ticket=…` within 30 seconds. |
-| `POST/DELETE /mcp` | Send JSON-RPC or close a session. `GET /mcp` returns `405`. See the [MCP guide](mcp-protocol.md). |
+| `POST /mcp` | Send JSON-RPC. Use `initialize` and `tools/list` for [tool discovery](mcp-protocol.md#streamable-http). |
+| `GET /mcp` | Same access rules as POST. Returns HTTP 200 with JSON endpoint guidance (`endpoint/info`). Explicit `Accept: text/event-stream` opens an HTTP 200 SSE stream (`stream/open`) with an immediate comment and keepalives every 15 seconds. No `/ws` activity or replay. See the [transport probes](mcp-protocol.md#check-the-mcp-transport). |
+| `DELETE /mcp` | Close a session. Returns HTTP 204 after authentication. |
 
 Read `GET /api/analytics/operations` for the current server. The following fields have different lifetimes.
 
