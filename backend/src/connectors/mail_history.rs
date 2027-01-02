@@ -179,12 +179,33 @@ fn invalid_link() -> AppError {
     AppError::BadGateway("Unexpected Microsoft Graph mail continuation link.".into())
 }
 
+// Graph can return the same collection in OData key syntax even if the
+// original request used path segments. Accept only that exact folder and
+// path prefix. We still issue requests against our configured path below.
+fn same_graph_collection(expected: &str, candidate: &str) -> bool {
+    if expected == candidate {
+        return true;
+    }
+    let Some((base, suffix)) = expected.rsplit_once("/mailFolders/") else {
+        return false;
+    };
+    let Some(folder) = suffix.strip_suffix("/messages") else {
+        return false;
+    };
+    if folder.is_empty() || folder.contains('/') {
+        return false;
+    }
+    let key = folder.replace('\'', "''");
+    candidate == format!("{base}/mailFolders('{key}')/messages")
+        || candidate == format!("{base}/mailFolders(%27{key}%27)/messages")
+}
+
 // Graph continuation URLs are opaque. Check them both on receipt and again
 // on resume, and only ever put the query on our configured collection URL.
 fn graph_link(collection: &url::Url, link: &str) -> AppResult<url::Url> {
     let parsed = url::Url::parse(link).map_err(|_| invalid_link())?;
     if parsed.origin() != collection.origin()
-        || parsed.path() != collection.path()
+        || !same_graph_collection(collection.path(), parsed.path())
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.fragment().is_some()
@@ -468,6 +489,25 @@ mod tests {
             imap_search(38, Some(51), day, day).unwrap(),
             "UID SEARCH UID 39:51 SINCE 29-Feb-2024 BEFORE 01-Mar-2024"
         );
+    }
+
+    #[test]
+    fn graph_accepts_same_folder_odata_keys_but_pins_the_request_destination() {
+        let url = url::Url::parse("https://graph.microsoft.com/v1.0/me/mailFolders/Inbox/messages")
+            .unwrap();
+        for folder in ["mailFolders('Inbox')", "mailFolders(%27Inbox%27)"] {
+            let link = format!("https://graph.microsoft.com/v1.0/me/{folder}/messages?$skip=50&$skiptoken=a%2Bb%2F%3D");
+            let next = graph_link(&url, &link).unwrap();
+            assert_eq!(next.path(), url.path());
+            assert_eq!(next.query(), Some("$skip=50&$skiptoken=a%2Bb%2F%3D"));
+        }
+        for path in [
+            "/v1.0/me/mailFolders('Other')/messages",
+            "/v1.0/users/another/mailFolders('Inbox')/messages",
+            "/v1.0/me/mailFolders('Inbox')/contacts",
+        ] {
+            assert!(graph_link(&url, &format!("https://graph.microsoft.com{path}?x")).is_err());
+        }
     }
 
     #[test]

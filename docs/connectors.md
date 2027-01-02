@@ -65,6 +65,8 @@ All three modes contact the provider. They cover only what the configured accoun
 
 A batch holds 1–200 records. Brain starts with the configured message or item limit, defaulting to 50. Providers can return smaller batches. The job checkpoints each completed batch. Brain saves a separate starting point for future incremental checks only after a successful unrestricted scan on a source that supports it. A first incremental check can require a full listing.
 
+Plaud history requests up to 10 recordings per provider page and spaces out MCP calls. If Plaud limits traffic, Brain waits and retries the individual read before falling back to a batch retry. A batch may spend several minutes fetching transcript sections before the scanned count advances.
+
 ### Keep a connector up to date
 
 Select **Keep up to date automatically** on an unrestricted job to make future scheduled checks incremental. The option is off by default. Clear the dates and total limit to enable it. After success, each scheduled check starts a new incremental job at the same batch size. For sources without a change feed, plan for the cost of rescanning the source on each check.
@@ -76,7 +78,7 @@ Select **Keep up to date automatically** on an unrestricted job to make future s
 - **Scanned** counts listed records in completed batches. **Source listing** appears when a count is available and can include records outside the date range. A completed job can still have more upstream records if it reached the scan limit.
 - **Processed** counts saved outcomes across **Created**, **Updated** and **Skipped**. Updated includes records queued for reindexing. Skipped duplicates can still gain files. Processed can briefly lead Scanned while a batch is being saved.
 - **Deferred** counts records such as unfinished transcripts. Run another scan when they are ready. **Failed attempts** counts batch failures, including attempts that later succeeded.
-- **Pause job** lets an in-flight batch finish. **Resume job** continues from the saved position. On restart the server can repeat an incomplete batch. It records each saved outcome with the memory to avoid counting the same memory twice within that batch.
+- **Pause job** lets an in-flight batch finish. **Resume job** continues from the saved position. On restart the server can repeat an incomplete batch. Replaying the same batch does not double-count saved outcomes. If the source itself lists a record twice, the repeat counts as skipped.
 - **Cancel job → Confirm cancellation** keeps committed work and ends the job. A cancelled job cannot resume. Active and paused jobs block **Sync**, connector edits and removal. To change the source, finish or cancel the job before editing.
 - For **Retrying**, check the next attempt time. On **Failed**, correct the cause and resume if the source is unchanged. For sign-in errors, reconnect the existing account with the key action. If the mailbox, query, file or checkpoint changed, start a new job. Use the [history API](reference.md#connector-history-jobs) for scripted control.
 

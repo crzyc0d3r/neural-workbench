@@ -79,6 +79,10 @@ test('history paging, pause, resume, dates, incremental updates and cancellation
   await finished();
   assert.deepEqual([job.scanned,job.updated,job.skipped,job.created],[8,1,6,0]);
   assert.equal((await command({action:'unfollow',id:job.id})).follow_updates,false);
+  await request(path,{config:{recordings:[recordings[0], recordings[0]]}},200,'PATCH');
+  job=await start({batch_size:2});
+  await finished();
+  assert.deepEqual([job.scanned,job.processed,job.created,job.skipped],[2,2,0,2]);
   job=await start({batch_size:1});
   await command({action:'cancel',id:job.id});
   await until(j=>j.status==='cancelled');
@@ -105,6 +109,7 @@ test('Graph keeps its checkpoint through throttling and retries only the failed 
       from:{emailAddress:{address:'history@example.invalid'}},
     }));
     const n = new URL(url);
+    n.pathname = "/v1.0/me/mailFolders('Inbox')/messages";
     n.searchParams.set('$skip','2');
     res.end(JSON.stringify({value,'@odata.count':4,...(step ? {} : {'@odata.nextLink':n.toString()})}));
   });
@@ -137,4 +142,71 @@ test('Graph keeps its checkpoint through throttling and retries only the failed 
     await wait(250);
   }
   assert.fail('Graph did not recover from a rate limit');
+});
+
+test('IMAP recovers pre-cursor history and carries new UID overflow to the next sync', {skip: !allowed}, async t => {
+  const {createServer} = await import('node:net');
+  const tag = randomUUID();
+  let high = 7;
+  const fetched = [];
+  const mail = uid => [
+    'From: test@example.invalid', 'To: inbox@example.invalid',
+    'Date: Tue, 03 Nov 2026 12:00:00 +0000', 'Subject: Fixture ' + uid,
+    'Message-ID: <' + tag + '-' + uid + '@example.invalid>', '', 'Synthetic message ' + uid, '',
+  ].join('\r\n');
+  const server = createServer(socket => {
+    socket.write('* OK Test server\r\n');
+    let input='';
+    socket.on('data', data => {
+      input += data.toString();
+      while (input.includes('\r\n')) {
+        const index = input.indexOf('\r\n');
+        const command = input.slice(0,index);
+        input = input.slice(index+2);
+        const seq=command.split(' ')[0];
+        if (command.includes(' SELECT ')) socket.write('* OK [UIDVALIDITY 483] mailbox\r\n');
+        if (command.includes(' UID SEARCH ')) {
+          const range = command.match(/UID SEARCH UID (\d+):(\d+|\*)/);
+          const low = range ? Number(range[1]) : 1;
+          const end = !range || range[2]==='*' ? high : Number(range[2]);
+          const ids = Array.from({length:high}, (_,i)=>i+1).filter(n=>n>=low && n<=end);
+          socket.write('* SEARCH ' + ids.join(' ') + '\r\n');
+        }
+        if (command.includes(' UID FETCH ')) {
+          const ids=command.split(' ')[3].split(',').map(Number);
+          fetched.push(...ids);
+          for (const uid of ids) {
+            const body=mail(uid);
+            socket.write('* ' + uid + ' FETCH (UID ' + uid + ' BODY[] {' +
+              Buffer.byteLength(body) + '}\r\n' + body + ')\r\n');
+          }
+        }
+        socket.write(seq + ' OK done\r\n');
+      }
+    });
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const c=await request('',{name:'Mailbox '+tag,connector_type:'email_imap',enabled:false,
+    topic_slug:'imap-test-'+tag,config:{host:'127.0.0.1',port:server.address().port,tls:false,
+      username:'inbox@example.invalid',password:'fixture',max_messages:3}},201);
+  const path='/'+c.id;
+  t.after(async()=>{await request(path,null,200,'DELETE').catch(()=>{});});
+  assert.equal((await request(path+'/sync',{})).memories_created,3);
+  assert.deepEqual(fetched.splice(0),[5,6,7]);
+  const job=await request(path+'/history',{action:'start',mode:'full',batch_size:3});
+  let j;
+  for (let i=0;i<100;i++) {
+    j=(await request('')).sync_jobs.find(row=>row.id===job.id);
+    assert.ok(!j.failed, JSON.stringify(j));
+    if (j.status==='completed') break;
+    await wait(250);
+  }
+  assert.equal(j.status,'completed');
+  assert.deepEqual([j.scanned,j.created,j.skipped],[7,4,3]);
+  assert.deepEqual(fetched.splice(0),[1,2,3,4,5,6,7]);
+  high=12;
+  assert.equal((await request(path+'/sync',{})).memories_created,3);
+  assert.equal((await request(path+'/sync',{})).memories_created,2);
+  assert.deepEqual(fetched,[8,9,10,11,12]);
 });
