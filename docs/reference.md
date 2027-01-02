@@ -12,6 +12,16 @@ Use `Content-Type: application/json` for JSON bodies. Application errors have th
 
 [Operations](#dashboard-sessions-and-live-events) · [OAuth](#oauth-discovery-and-consent) · [Memory](#search-graph-and-conversations) · [Files](#file-attachments) · [Code](#projects-workspaces-and-code) · [Automation](#workflows-agents-and-schedules) · [Ingestion](#connectors-import-and-backup)
 
+### Choose the interface
+
+| Task | First request | Save for the next step |
+| --- | --- | --- |
+| Store an external event and follow its conversation | [`POST /api/memories`](#retry-a-delivery-without-duplicating-it) | Persist the delivery key, returned `thread_id` and ordered `memory_ids`. Use the thread ID in [MCP resume](mcp-protocol.md#read-a-handoff-from-node). |
+| Keep an original with an existing message | [Upload the bytes to the memory](#file-attachments) | Save the attachment `id` for downloads. Verify bytes using `blob_hash`. |
+| Publish a versioned file for a project | [PUT a workspace blob](#projects-workspaces-and-code) | Save the new snapshot ID for repeatable reads. Refresh the ID before the next write. |
+| Check if the service can accept work | [`GET /api/health`, then `GET /api/status`](#dashboard-sessions-and-live-events) | Check the database probe, active embedding device and queue. Verify specific writes by ID. |
+| Import revisions from an upstream provider | [Configure a custom connector](connectors.md) | Retain the connector UUID and stable record IDs. Use a revision-specific ID when every version must remain available. |
+
 ### Access and request limits
 
 In secured mode, the [authentication handler](../backend/src/auth.rs) accepts an admin session, an active API key or an OAuth access token. Most REST routes check whether the caller is authenticated. The `api` scope is not a read-only boundary. Explicit admin checks apply to key management, backup export and restore, attachment removal, rename application and the privileged operations described below. In `local_open`, a request without a key is treated as an administrator. Keep that mode on trusted loopback interfaces.
@@ -78,6 +88,8 @@ curl -fsS http://127.0.0.1:8787/api/search \
 
 The response separates ranked `results` from `matched_nodes`. Use `results[].memory.id` for attachments or edits and `results[].memory.thread_id` for conversation context. Search accepts `date_from` and `date_to`. Graph and timeline requests use `from` and `to`. Use `YYYY-MM-DD` for dates.
 
+To debug a miss, try `{"query":"","topic":"demo-map","limit":5}` to list the newest matching messages. A topic must resolve to a slug or name. An unknown topic returns an empty list. Then try a distinctive term in `keyword` mode and inspect `memory.embedding_status` before relying on `vector`. Each ranked hit exposes `fts_score`, `vector_score`, `graph_score` and `combined_score`. Use these values to understand the ranking. They do not estimate the probability that a result is correct. See [how fusion works](architecture.md#hybrid-reciprocal-rank-fusion-rrf-search) and [how relevance is measured](../benchmarks/retrieval.md).
+
 | Method & path | Role |
 | --- | --- |
 | `POST /api/search` | Choose `hybrid` (default), `vector`, `keyword` or `graph`. Filter by `agent`, `topic`, `memory_type`, dates, `pinned_only` or `include_private`. The limit defaults to 10 and caps at 100. |
@@ -105,6 +117,54 @@ To store a test conversation, POST the following JSON to `/api/memories`. Save t
 
 **Private records.** Search and timeline filter private content by default. Direct thread reads and handoff prompts can include private messages. Review the output before forwarding it. [Privacy and capture limits](mcp-protocol.md#privacy-escape-hatch) apply even with secured access.
 
+### Before merging threads
+
+The [merge operation](../backend/src/core.rs) moves messages into the target, reorders them by creation time and prior turn index, and deletes the source threads. Save the target UUID for all future writes. Previously saved source UUIDs can create new threads if a client keeps writing to them.
+
+Check ownership, privacy and active writers first. The target keeps its current goal, summary and privacy setting. The server combines agent names, decisions and next steps, dropping exact duplicates from incoming lists. A superseded decision can reappear. Merging private work into a public target can also expose handoff fields and messages whose own private flag is off. Review the merged lists, correct them if needed and refresh attachment IDs. A thread-level file with identical name and bytes can collapse into an existing link.
+
+### Retry a delivery without duplicating it
+
+For an integration, generate a durable ID for each upstream event **before** sending it. On `POST /api/memories`, the duplicate key is the pair `(memory_type, external_id)` across the database. Include a source namespace in the ID. Using the same key in a different thread, project or client can still match the original event. Without an external ID, repeating a successful write can create a second message.
+
+This Bash example needs Node 22+. Set `BRAIN_URL` to the base URL of a **disposable instance** and set `BRAIN_API_KEY` in your environment if required. It creates a single fictional note and sends the same request twice. The exported UUID remains available to the [read-only MCP example](mcp-protocol.md#read-a-handoff-from-node).
+
+```sh
+export THREAD_ID="$(node -p 'crypto.randomUUID()')"
+node --input-type=module <<'JS'
+const { BRAIN_URL, BRAIN_API_KEY, THREAD_ID } = process.env;
+if (!BRAIN_URL || !THREAD_ID) throw Error("Set BRAIN_URL and THREAD_ID");
+const url = BRAIN_URL.replace(/\/+$/, "") + "/api/memories";
+const headers = { "Content-Type": "application/json" };
+if (BRAIN_API_KEY) headers.Authorization = "Bearer " + BRAIN_API_KEY;
+const body = JSON.stringify({
+  source_agent: "trail-map-client", topic: "demo-map", thread_id: THREAD_ID,
+  memory_type: "note", external_id: "trail-map:" + THREAD_ID + ":decision-1",
+  content: "Store trailhead coordinates in decimal degrees.",
+  handoff: { key_decisions: ["Use decimal degrees"] }
+});
+async function send() {
+  const response = await fetch(url, {
+    method: "POST", headers, body, redirect: "error", signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) throw Error("Memory write failed with HTTP " + response.status);
+  return response.json();
+}
+const first = await send();
+const retry = await send();
+if (first.skipped || !retry.skipped || first.thread_id !== THREAD_ID ||
+    retry.thread_id !== THREAD_ID || first.memory_ids.length !== 1 ||
+    first.memory_ids[0] !== retry.memory_ids[0]) throw Error("Unexpected delivery result");
+console.log({ thread: THREAD_ID, memory: first.memory_ids[0], retrySkipped: retry.skipped });
+JS
+```
+
+Both requests return **HTTP 201**. Check `skipped` to distinguish them. The sequential retry above returns the first stored message ID. A paired exchange can therefore return two IDs on first delivery and one on replay. Concurrent duplicate requests can also return a skipped result with an empty ID list. If the response is lost or incomplete, reconcile against the known thread and event ID before continuing. Generating a new UUID on retry would create another event.
+
+A skipped delivery preserves the original text and handoff. It can still attach newly supplied files. Use `PATCH /api/memories/{id}` for an intentional edit, or store a new revision under a new event ID to preserve history. For multi-record deliveries, see [the connector retry tests](../benchmarks/connectors.md#independent-checks-on-the-real-server).
+
+**Read after write.** The commit precedes embedding. `GET /api/threads/{id}` returns the new record in `memories[]` immediately. Match its ID and check `embedding_status` for `pending`, `processing`, `ready` or `failed`. When vector readiness is essential, bound the wait and investigate failures instead of resubmitting the message. Other writers can keep a global queue busy even when your own record is ready.
+
 ### File attachments
 
 | Endpoint | Behavior |
@@ -116,7 +176,7 @@ To store a test conversation, POST the following JSON to `/api/memories`. Save t
 | `GET /api/attachments/{id}` | Retrieve original bytes. HEAD returns headers only. |
 | `DELETE /api/attachments/{id}` | Remove this link as admin. Other links remain available. |
 
-Use `include_private=true` for an authorized private listing, read or deletion. Files inherit thread and memory privacy. Attachment IDs are distinct from hashes. Repeating the same name and bytes on the same owner reuses the attachment. Different bytes create a separate link.
+Use `include_private=true` for an authorized private listing, read or deletion. Files inherit thread and memory privacy. Links moved from a private source thread during a merge also retain a private-origin flag. Attachment IDs are distinct from hashes. Repeating the same name and bytes on the same owner reuses the attachment. Different bytes create a separate link.
 
 Raw uploads accept one file up to 64 MiB or the configured import limit, whichever is lower. Send a file name without path separators for conversation attachments. Workspace uploads use relative forward-slash paths. Downloads support one HTTP byte range and return an ETag and `X-Blob-Hash` containing SHA-256. A partial response uses HTTP 206. An unsatisfiable range returns 416. To resume safely, send the quoted ETag in `If-Range`. A changed ETag yields the full current file with HTTP 200.
 
@@ -129,7 +189,15 @@ curl -fsSI "http://127.0.0.1:8787/api/attachments/$ATTACHMENT_ID"
 curl -fsS --range 0-4095 "http://127.0.0.1:8787/api/attachments/$ATTACHMENT_ID" -o report-first-4k.bin
 ```
 
-The range example retrieves up to 4,096 bytes.
+The range example retrieves up to 4,096 bytes. For resumable downloads of attachments or workspace files, keep the ETag from the first response. Send `Range: bytes=4096-` and `If-Range` with that quoted ETag only after saving exactly 4,096 bytes.
+
+| Response to a range request | Client action |
+| --- | --- |
+| `206 Partial Content` | Verify that `Content-Range` starts at the saved byte count and that the ETag matches. Append only the expected range. |
+| `200 OK` | The server returned a complete file. Replace the partial copy after verification. Appending would corrupt it. |
+| `416 Range Not Satisfiable` | Compare the length in `Content-Range: bytes */N` with the local length. A complete or zero-byte file needs a hash check. Otherwise refresh metadata and retry from a valid offset. |
+
+Verify SHA-256 over the **complete original** against `X-Blob-Hash` before publishing the file. For a repeatable workspace read, pin the same `snapshot_id` on each request. Raw uploads require a complete body and reject `Content-Range`.
 
 ### Projects, workspaces and code
 
@@ -296,6 +364,8 @@ The [Docker launcher](../scripts/start.sh) explicitly chooses Compose files. To 
 
 ## Running tests
 
+Use [architecture benchmarks](../benchmarks/README.md) to compare implementations on the same inputs. The [measured baseline](../benchmarks/baseline.md) covers ranking, index choices, code impact, handoffs, ingestion, storage, recovery and workflow execution. For a local scorer check, run `python3 -m unittest discover -s benchmarks -t .` with Python 3.11+, SQLite FTS5 and Node 22+. The complete performance suite creates private Docker instances for its own data. The integration suite below uses the instance you name.
+
 ### End-to-end Docker integration suite
 
 Use a **disposable local stack** with the local embedding provider. The [Node 22 suite](../tests/e2e.mjs) writes records, exercises restore, schedules tasks and runs a concurrent write benchmark. It checks PostgreSQL through `docker compose exec` in this repository. Make sure that Compose project and `BRAIN_URL` target the same test stack.
@@ -338,7 +408,7 @@ For the ignored Candle and fastembed comparison, run `cargo test --manifest-path
 
 Run `node --test tests/documentation.mjs` after editing a guide. It checks internal links, section names, screenshot references, JSON examples and coverage of the HTTP and MCP interfaces.
 
-The [workbench tour](workbench.md) follows the [sidebar](../frontend/src/components/Sidebar.tsx). To refresh a screen, open the current frontend with fictional data, choose a theme and use a desktop viewport wide enough to show the relevant controls. Save a legible PNG in [screens](screens). Keep the visible controls and example values consistent with the walkthrough. Check the frame for credentials, account names and private content before publishing.
+The [workbench tour](workbench.md) follows the [sidebar](../frontend/src/components/Sidebar.tsx). To refresh a screen, open the current frontend with fictional data, choose a theme and use a desktop viewport wide enough to show the relevant controls. Capture both themes. Store the dark PNG in [screens](screens) and its light counterpart with the same name in [screens/light](screens/light). Link the pair in the [gallery](gallery.md) and use a light fallback with a dark picture source in the guide. Keep the visible controls and example values consistent with the walkthrough. Check the frame for credentials, account names and private content before publishing.
 
 The browser suite captures selected test states in both themes. Its filenames and examples differ from the guide images. For diagrams, use the [architecture SVG](architecture.svg) as a style reference. Keep labels as text, supply a title and description, and check each diagram at README width.
 
@@ -356,6 +426,7 @@ The browser suite captures selected test states in both themes. Its filenames an
 | [Task graph](../backend/src/taskgraph.rs) · [Workflow providers](../backend/src/workflow_providers.rs) | Graph execution, scheduler, models, CLIs and SQL connections. |
 | [Connectors](../backend/src/connectors.rs) · [Import/export](../backend/src/import_export.rs) · [Worker](../backend/src/worker.rs) | Ingestion, snapshots, background sync and embedding jobs. |
 | [Frontend](../frontend/src) · [Integrations](../integrations) · [Scripts](../scripts) · [Tests](../tests) | Workbench views, agent setup, local utilities and fixtures. |
+| [Benchmark runner](../benchmarks/__main__.py) · [Scoring](../benchmarks/metrics.py) · [Reports](../benchmarks/report.py) | Reproducible experiments, quality metrics and offline analysis of measurement files. |
 
 ## Troubleshooting
 

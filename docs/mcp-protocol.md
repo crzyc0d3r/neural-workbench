@@ -10,6 +10,7 @@ Point a Streamable HTTP client at `http://127.0.0.1:8787/mcp` or use the [stdio 
 | Collect evidence for a prior decision | [`memory_list_timeline` and `memory_graph_query`](#find-a-thread-and-keep-it-current) |
 | Retrieve the original document behind a message | [`memory_recall` with an attachment selector](#memory-and-thread-attachments) |
 | Review a proposed code change | [`workspace_list`, `workspace_sync_status`, then `code_graph_query`](#investigate-a-change-from-an-agent) |
+| Check a saved handoff outside a chat client | [Read a handoff from Node](#read-a-handoff-from-node) using its exact thread UUID |
 | Implement a new client | [Streamable HTTP](#streamable-http), [stdio](#using-the-stdio-bridge), [prompts and resources](#mcp-prompts-and-resources) |
 
 The Workbench also has [REST interfaces](reference.md#rest-api-endpoints) for project creation, full file transfers, source extraction, analytics, workflow execution and connector settings. Check the server's live `tools/list` before relying on a capability. A client may cache a previous catalog. Run `node scripts/check-brain.mjs` with the intended server environment to check discovery without reading any conversation.
@@ -83,6 +84,41 @@ If you have only a clue such as a date or a project name, start with a small rea
 **Keep the ID.** Without `thread_id`, a write can reuse a thread with the same topic, date and privacy setting, also matching `thread_title` when supplied. To start a distinct conversation use a distinct title. To continue after midnight, pass the returned UUID and the original topic. Verify IDs before writing because a previously unseen UUID can start a thread.
 
 **Update the whole list.** Submitted `key_decisions` and `open_next_steps` replace the corresponding lists. Include prior entries that still apply. Omit a list to preserve it or use `[]` to clear it. The top-level turn `summary` is saved on the last message and becomes the rolling summary unless you supply `handoff.summary`. Use `memory_update_handoff` for a correction without another message. After a timeout, check recent messages before retrying a write to avoid duplicates.
+
+### Continue a thread without losing decisions
+
+Suppose a second agent checks the first marker. It now knows two decisions. It also knows the original next step is complete. Pass the updated fields **inside `handoff`** on the next stored exchange.
+
+```json
+{
+  "source_agent": "cursor",
+  "topic": "demo-map",
+  "thread_id": "<thread UUID>",
+  "user_message": "The marker is correct. Use five decimal places.",
+  "assistant_message": "I recorded the precision and marked the first marker as checked.",
+  "handoff": {
+    "key_decisions": ["Store coordinates in decimal degrees", "Use five decimal places"],
+    "open_next_steps": [],
+    "summary": "The first marker is correct. Coordinate precision is fixed."
+  }
+}
+```
+
+Omitting `current_goal` keeps the goal from the original handoff. For a correction to the handoff alone, pass fields **at the top level** of `memory_update_handoff` arguments, for example `{"thread_id":"<thread UUID>","open_next_steps":["Check all remaining markers"]}`. That tool returns the updated thread. Re-read the current lists before editing a shared thread. A second writer can replace a list since the last read. Coordinate simultaneous edits and verify the final state with an exact resume.
+
+The [handoff experiment](../benchmarks/continuity.md#what-survives-a-context-budget) shows why this matters. In the [standard run](../benchmarks/baseline.md#agent-handoff-and-write-visibility), complete fields retained all 18 scripted decisions under a 192-byte limit. Sending just the most recent amendment retained three. This tests explicit decision records and a fixed byte budget. A language model may interpret prose differently.
+
+### Identify the right record
+
+| Value | Meaning | Common mistake |
+| --- | --- | --- |
+| `Mcp-Session-Id` header | Transport session | Treating a reconnect as a new conversation. Resume by thread UUID even after a restart. |
+| JSON-RPC `id` | Correlates a request and reply | Reusing a request ID does not prevent duplicate stores. |
+| Store result `thread_id` or resume result `thread.id` | Shared conversation | Using the topic as a unique identifier when several threads match. |
+| Store result `memory_ids[]` | Ordered message IDs | A paired exchange produces two records. Inline files attach to the first, while turn summary and graph evidence belong to the last. |
+| Resume result `recent_memories[].id` | Original message suitable for citation or attachment lookup | `recent_turns` counts **messages**. A paired exchange can consume two slots. Results run from oldest to newest in the selected window. |
+
+Use either the pair of message fields or single `content`. When at least one message field is nonblank, the server ignores `content`. For reliable replay of external records, see [REST delivery IDs](reference.md#retry-a-delivery-without-duplicating-it). The advertised `memory_store_turn` schema has no idempotency parameter.
 
 ### Privacy escape hatch
 
@@ -188,6 +224,8 @@ Traversal defaults to three hops and accepts `depth` from 1 to 12. The default r
 
 **Reading evidence.** Definitions, containment and local Markdown links come from source. Imports use the indexed path resolution. Calls are inferred from name matches, preferring the current file, then imported files, then a unique same-language match. Ambiguous calls are omitted and counted in `stats.ambiguous_calls`. Dynamic dispatch and aliases may be missed. Legacy source and Markdown scans share a 16 MiB budget per analysis. Check `stats.skipped_files` and push a fresh snapshot to persist call sites in the index.
 
+**When selecting tests**, compare symbol impact with `{"workspace_id":"<workspace UUID>","mode":"changes","changed_paths":["src/auth.ts"]}`. Take the union of plausible tests. Check `impact.unmatched_paths` for files outside the index. If the graph is stale, truncated or misses known callers, run the broader suite. The [mutation benchmark](../benchmarks/code-graph.md) includes aliases and callbacks that a symbol-only traversal can miss.
+
 See [the code graph guide](code-graph.md) for examples of Git impact, snapshot comparisons, semantic rename and multimodal sources.
 
 ## MCP prompts and resources
@@ -224,6 +262,55 @@ The response includes `result.protocolVersion`, `result.serverInfo`, `result.cap
 - Start with `initialize`. The server selects `2024-11-05` when explicitly requested and otherwise returns `2025-03-26`. Carry the response's `Mcp-Session-Id` forward and send `notifications/initialized`. Notifications return HTTP 202.
 - Discover schemas with `tools/list`. Inspect both the JSON-RPC `error` and `result.isError` on a tool call. HTTP 200 can carry a failure. Successful calls include a text representation and `result.structuredContent`.
 - `DELETE /mcp` returns 204 after authentication. `GET /mcp` returns 405. The Workbench activity stream uses `/ws`.
+
+### Read a handoff from Node
+
+This read-only client exercises the Workbench JSON responses directly with Node 22+. Export `BRAIN_URL` as the base URL, `THREAD_ID` as a known thread UUID from the [two-client exercise](agents.md#verify-a-handoff) or the [REST retry example](reference.md#retry-a-delivery-without-duplicating-it), and `BRAIN_API_KEY` for a secured instance. The script requests up to four recent messages. It prints counts and agent names only.
+
+```sh
+node --input-type=module <<'JS'
+const { BRAIN_URL, BRAIN_API_KEY, THREAD_ID } = process.env;
+if (!BRAIN_URL || !THREAD_ID) throw Error("Set BRAIN_URL and THREAD_ID");
+const url = BRAIN_URL.replace(/\/+$/, "") + "/mcp";
+const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+if (BRAIN_API_KEY) headers.Authorization = "Bearer " + BRAIN_API_KEY;
+async function rpc(method, params, id) {
+  const response = await fetch(url, {
+    method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(15000),
+    body: JSON.stringify({ jsonrpc: "2.0", method, params, id })
+  });
+  if (!response.ok) throw Error(method + " HTTP " + response.status);
+  const session = response.headers.get("mcp-session-id");
+  if (session) headers["Mcp-Session-Id"] = session;
+  if (id === undefined) return response.body?.cancel();
+  const reply = await response.json();
+  if (reply.id !== id || reply.error || !reply.result) throw Error(method + " RPC failure");
+  if (reply.result.isError) throw Error(params.name + " failed. Check ID and visibility.");
+  return reply.result;
+}
+const init = await rpc("initialize", {
+  protocolVersion: "2025-03-26", capabilities: {},
+  clientInfo: { name: "map-review", version: "1.0" }
+}, 1);
+headers["MCP-Protocol-Version"] = init.protocolVersion;
+try {
+  await rpc("notifications/initialized", {});
+  const catalog = await rpc("tools/list", {}, 2);
+  if (!catalog.tools.some(t => t.name === "memory_resume")) throw Error("Missing memory_resume");
+  const result = await rpc("tools/call", {
+    name: "memory_resume",
+    arguments: { thread_id: THREAD_ID, target_agent: "map-review", recent_turns: 4 }
+  }, 3);
+  const { thread, recent_memories } = result.structuredContent;
+  if (thread.id !== THREAD_ID.toLowerCase()) throw Error("Unexpected thread");
+  console.log({ decisions: thread.key_decisions.length, writers: recent_memories.map(m => m.source_agent) });
+} finally {
+  await fetch(url, { method: "DELETE", headers, redirect: "error", signal: AbortSignal.timeout(5000) });
+}
+JS
+```
+
+With the unmodified REST retry example, expect one decision and one message attributed to `trail-map-client`. If discovery succeeds but the tool fails, check `result.content[0].text` in a private debugger. A missing, malformed or hidden UUID can cause a tool error. Avoid printing full responses or authorization headers in shared logs.
 
 ## Using the stdio bridge
 

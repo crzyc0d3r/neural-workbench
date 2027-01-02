@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = name => readFileSync(join(root, name), 'utf8');
 const paths = ['README.md', 'CONTRIBUTING.md', 'cloudflared/README.md'];
+for (const file of readdirSync(join(root, 'benchmarks'))) {
+  if (file.endsWith('.md')) paths.push(join('benchmarks', file));
+}
 for (const base of ['docs', 'examples', 'integrations']) {
   for (const file of readdirSync(join(root, base), {recursive: true})) {
     if (/\.mdc?$/.test(file)) paths.push(join(base, file));
@@ -33,7 +36,9 @@ test('local Markdown links, section names and screenshot references', () => {
   const errors = [];
   const referenced = new Set();
   for (const [name, text] of prose) {
-    for (const [, href] of text.matchAll(/\]\(([^\s)]+)\)/g)) {
+    const links = [...text.matchAll(/\]\(([^\s)]+)\)/g),
+      ...text.matchAll(/<(?:img|source)\b[^>]*\s(?:src|srcset)="([^"]+)"/g)];
+    for (const [, href] of links) {
       if (/^[a-z][a-z\d+.-]*:/i.test(href)) continue;
       const [file, anchor] = href.split('#');
       const target = file ? relative(root, resolve(root, dirname(name), decodeURIComponent(file))) : name;
@@ -42,10 +47,36 @@ test('local Markdown links, section names and screenshot references', () => {
       else if (anchor && headings.has(target) && !headings.get(target).has(decodeURIComponent(anchor))) errors.push(name + ' → ' + href);
     }
   }
-  for (const name of readdirSync(join(root, 'docs/screens'))) {
+  for (const name of readdirSync(join(root, 'docs/screens'), {recursive: true})) {
     if (name.endsWith('.png') && !referenced.has(join('docs/screens', name))) errors.push('Unused screenshot ' + name);
   }
   assert.deepEqual(errors, []);
+});
+
+test('gallery includes matching light and dark PNGs for every screen', () => {
+  const pngs = folder => readdirSync(join(root, folder)).filter(f => f.endsWith('.png')).sort();
+  const screens = pngs('docs/screens');
+  assert.ok(screens.length >= 11);
+  assert.deepEqual(pngs('docs/screens/light'), screens);
+  for (const file of screens) {
+    for (const prefix of ['screens/', 'screens/light/']) {
+      const path = prefix + file;
+      assert.ok(documents.get('docs/gallery.md').includes('](' + path + ')'), path);
+      const bytes = readFileSync(join(root, 'docs', path));
+      assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', path);
+      assert.ok(bytes.readUInt32BE(16) >= 1200 && bytes.readUInt32BE(20) >= 760, path);
+    }
+  }
+});
+
+test('migration plan navigation, release gates and local-only operation', () => {
+  const plan = read('docs/upgrade-plan.html');
+  const ids = [...plan.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(ids.length, new Set(ids).size);
+  for (const [, target] of plan.matchAll(/href="#([^"]+)"/g)) assert.ok(ids.includes(target), target);
+  assert.equal([...plan.matchAll(/type="checkbox"/g)].length, 16);
+  assert.doesNotMatch(plan, /<script[^>]*src=|<iframe\b|<form\b|\bfetch\(|XMLHttpRequest|WebSocket\(/);
+  assert.doesNotMatch(plan, /Private deployment snapshot|Private copy · Proposed rollout/);
 });
 
 test('JSON examples parse and code blocks close', () => {

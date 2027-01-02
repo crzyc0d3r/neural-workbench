@@ -2,49 +2,80 @@
 
 [Home](../README.md) · [Quick start](../README.md#quick-start) · [Workbench tour](workbench.md) · [Code graph guide](code-graph.md)
 
-Atlas Transit is considering a price cap on longer journeys. The two-zone fare must stay at 550 cents. How would you hand that requirement to another agent, identify the code that implements it and find a test that protects it?
+Atlas Transit charges 275 cents per zone. A rider crossing two zones pays 550 cents. Someone proposes a price cap for longer trips. How do you give another agent the decision, the code it affects and a way to check the price?
 
-This exercise uses the [small Atlas Transit project](../examples/atlas-transit) in this repository. It creates a thread, a project and a workspace on **your selected Brain server**. It requires Node.js 22 or newer, a running Workbench and a shell. No npm install, paid model or connected mailbox is needed.
+By the end, you will have a conversation with the original fare policy, a versioned copy of the [five example files](../examples/atlas-transit) and an impact report you can reproduce in a separate directory. The exercise leaves the fare calculation unchanged. You can stop after [step 1](#1-keep-the-policy-with-the-decision) for a browser-only introduction.
+
+## Before you start
+
+- Open the [Workbench](http://127.0.0.1:8787/) on a test installation you control. If needed, follow the [quick start](../README.md#quick-start). The example writes real records on the selected server. Use the fictional files here.
+- For steps 2–5, open a shell at the repository root and run `node --version`. Use Node.js 22 or later. The scripts need no package installation, model API key or connected agent.
+- Keep three identifiers handy. The **thread ID** selects the conversation, the **workspace ID** selects a machine's file history and the **snapshot ID** fixes the exact revision to review. The steps below show where each one comes from.
 
 ## 1. Keep the policy with the decision
 
-If you followed the quick start, open your `fares` conversation. Otherwise, choose **New note**, use `fares` as the topic, enter *Keep the two-zone fare at 550 cents* and choose **Save Memory**. Find it in **Conversations**.
+Open the `fares` conversation from the quick start. Starting fresh? Choose **New note**, enter `fares` under **Topic** and `Atlas fare review` under **Conversation Title**, then select the source agent. Enter *Keep the two-zone fare at 550 cents.* and choose **Save Memory**. Open **Conversations**. You can also find the message in **Search** using **Keyword FTS** and `550`, then choose **Open Thread**.
 
-1. Choose **Attach file** and select [fare-policy.md](../examples/atlas-transit/fare-policy.md). Open it from the attachment list to check the original. The paperclip on an individual message links a file specifically to that turn.
-2. In **Edit Handoff**, set the goal to *Check how a fare cap would affect longer trips.* Keep the two-zone price under decisions. Add *Trace calculateFare and run the journey tests* to the next steps. Save the handoff.
-3. Choose another agent and **Copy Handoff Prompt**. You can inspect this prompt even without another client installed. When using an MCP client, check that the resumed thread contains the decision you just wrote.
+1. In **Attachments**, choose **Attach file**, select [fare-policy.md](../examples/atlas-transit/fare-policy.md) from the checkout and confirm **Attach file**. Open the file from the list. The separate paperclip beside a message links a file just to that turn.
+2. Choose **Edit Handoff**. Fill in the four fields below. Press **Enter** or **+** after each decision and next step so it appears in the list. Choose **Save**.
+3. Select a target agent and choose **Switch Agent**. The brief should show your **Thread ID**, price and open question. Save that ID. No agent runs automatically. If you have another connected client, ask it to [resume this thread by ID](mcp-protocol.md#example-handoff) and confirm the price.
 
-A thread attachment keeps the policy with the discussion. In the next step you will also include the document in the project snapshot, so its Markdown links can help with impact analysis.
+| Handoff field | Example |
+| --- | --- |
+| Current Goal | Assess a fare cap on longer trips. |
+| Summary | The policy covers one to six zones at 275 cents per zone. A cap is under discussion. |
+| Key Decisions | Preserve the 550-cent two-zone fare. |
+| Open Next Steps | Trace calculateFare and run the journey tests. |
+
+Both **Switch Agent** and **Copy Handoff Prompt** attempt to copy the brief to your clipboard. On a real thread, check the [handoff privacy guidance](workbench.md#3-conversations) first.
+
+The attachment travels with the conversation. To trace the policy's Markdown links to source files, include the same document in the workspace below.
 
 ## 2. Create a workspace with a complete baseline
 
-Run these commands from the repository root. The scripts default to `http://127.0.0.1:8787`. Check `BRAIN_URL` before continuing if you have used another installation. For secured access, supply `BRAIN_API_KEY` in a dedicated **client** shell. Keep it out of the shell you use to start Compose.
+The scripts default to `http://127.0.0.1:8787`. Confirm that `BRAIN_URL` points to the same installation as your browser. For another server use its **base URL**, without `/mcp`. In secured mode, supply a client key with MCP and API access through `BRAIN_API_KEY` in a dedicated client shell. [Keep the key separate from the Compose shell](deployment-security.md).
 
 ```sh
 node scripts/check-brain.mjs
 node --test examples/atlas-transit/tests/trip.test.js
+```
+
+Expect the discovery check to report **14 MCP tools** and **7 code graph modes**, followed by two passing Node tests. The tests cover a two-zone trip and rejection of a zero-zone trip. If either check fails, resolve it before uploading anything.
+
+For a new exercise, create the project and register the machine workspace.
+
+```sh
 node scripts/brain-sync.mjs project create --name "Atlas Transit" --slug atlas-transit
 node scripts/brain-sync.mjs workspace init --project atlas-transit --name "Fare review" --path examples/atlas-transit
 ```
 
-Both tests should pass. Copy the **`id` of the workspace** from the last command. To resume a previous exercise, use `node scripts/brain-sync.mjs workspace list --project atlas-transit` and check its name before uploading. Choose a new workspace if the old one contains work you want to keep.
+Copy the **`id` from the workspace response**, the second command. If Atlas Transit already exists, use `node scripts/brain-sync.mjs workspace list --project atlas-transit` to find your previous workspace. If it already has the baseline, reuse its `last_snapshot_id` and continue to step 3. For a fresh start, initialize a new workspace under a distinct name.
 
-In Bash or Zsh, replace the placeholder in the first line. PowerShell users can instead set `$WS = 'your-workspace-uuid'` and run the remaining commands.
+In Bash or Zsh, replace the placeholder in the first line. In PowerShell set `$WS = 'your-workspace-uuid'` instead. Preview the files first.
 
 ```sh
 WS='your-workspace-uuid'
 node scripts/brain-sync.mjs push --workspace "$WS" --path examples/atlas-transit --all --dry-run
 ```
 
-Expect **five files**. Check for `fare-policy.md`, `package.json`, two files under `src` and one under `tests`. Stop if you see anything unexpected. A full push replaces the stored file set and can include ignored files. Use it only on the small example directory here. An ordinary incremental push in a clean Git checkout would have no changes to send.
+Check that `incremental` is `false` and the list contains **only** `fare-policy.md`, `package.json`, `src/fares.js`, `src/trip.js` and `tests/trip.test.js`. Inside a Git checkout, `brain-sync.mjs push` normally sends working-tree changes and would miss the unchanged example files. Here `--all` sends a complete baseline. It can include ignored files and removes stored paths absent from the upload. Use the example directory and an empty workspace.
 
 ```sh
 node scripts/brain-sync.mjs push --workspace "$WS" --path examples/atlas-transit --all --message "Baseline fares"
 ```
 
-In **Projects**, choose **Atlas Transit** and **Fare review**. Expand **src** in **Files** and open **fares.js**. **Changes** shows the five new paths because this is the first snapshot.
+Look for `files_synced` equal to `5`. Copy the full **`snapshot.id`** from the response. Set `SNAP` to that UUID in this shell. In PowerShell use `$SNAP = 'your-snapshot-uuid'`.
 
-![Atlas Transit folder tree and the calculation in src/fares.js](screens/workspaces.png)
+```sh
+SNAP='your-snapshot-uuid'
+```
+
+In **Projects**, choose **Atlas Transit** and **Fare review**. Expand **src** in **Files** and open **fares.js**. The calculation multiplies the zone count by 275. **Changes** shows five additions on the first snapshot.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/workspaces.png">
+  <img src="screens/light/workspaces.png" width="100%" alt="Atlas Transit folder tree and the calculation in src/fares.js">
+</picture>
 
 ## 3. Ask what a change would affect
 
@@ -54,39 +85,69 @@ Choose **Code graph**, search for `calculateFare`, select the symbol in `src/far
 node scripts/brain-sync.mjs impact --workspace "$WS" --file src/fares.js --symbol calculateFare --depth 5
 ```
 
-On the unmodified example, the report shows **two direct references, one indirect reference and one test file**. Look at the links before deciding what to change.
+The query uses the **latest** workspace graph. Compare the UUID on the first output line with `SNAP`. If another push changed it, check **Changes** before relying on this report. Here is the expected result on the unmodified example.
+
+```text
+2 direct · 1 indirect · 3 affected files · 1 test file
+  [1] src/trip.js:3 planJourney
+  [1] fare-policy.md
+  [2] tests/trip.test.js
+```
 
 | Path | Evidence | Next action |
 | --- | --- | --- |
-| [src/trip.js](../examples/atlas-transit/src/trip.js) | `planJourney` calls `calculateFare` and returns a value in cents. | Preserve the unit and check the caller. |
-| [fare-policy.md](../examples/atlas-transit/fare-policy.md) | The policy links to the calculation. | Review the written requirement with the proposed cap. |
-| [tests/trip.test.js](../examples/atlas-transit/tests/trip.test.js) | The test reaches the calculation through `planJourney`. | Run the two-zone check and add a case for journeys above the cap before shipping a new policy. |
+| [src/trip.js](../examples/atlas-transit/src/trip.js) | `planJourney` calls `calculateFare` directly and returns `fareCents`. | Check the caller and preserve the unit. |
+| [fare-policy.md](../examples/atlas-transit/fare-policy.md) | The policy links directly to the calculation. | Compare the proposed cap with the written requirement. |
+| [tests/trip.test.js](../examples/atlas-transit/tests/trip.test.js) | The test reaches the calculation indirectly through `planJourney`. | Run both cases. Add a long-trip case once someone specifies a cap. |
 
-![Impact report showing planJourney, the policy and the journey test](screens/fare-impact.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/fare-impact.png">
+  <img src="screens/light/fare-impact.png" width="100%" alt="Impact report showing planJourney, the policy and the journey test">
+</picture>
 
-The test count refers to files, so one affected test file can contain several test cases. The risk rating describes the graph. It cannot tell you whether the new business rule is correct.
+One test **file** contains two test **cases**. The graph identifies candidates to review. Its risk rating cannot tell you whether a business rule is correct. In larger projects, [aliases and callbacks can hide dependencies](../benchmarks/baseline.md#impact-analysis). Investigate partial results and run the relevant test suite even if a symbol has no reported callers.
 
 ## 4. Preview a change without writing it
 
-With `calculateFare` selected, open **Rename**, enter `estimateFare` and select **Preview edits**. The sample produces three JavaScript edits in two files. Inspect the declaration, the import and the call. The policy still mentions the old name, and the test uses the public `planJourney` function. This is why a list of affected files can be longer than a list of rename edits.
+With `calculateFare` selected, open **Rename**, enter `estimateFare` and select **Preview edits**. The sample produces three JavaScript edits in two files. Inspect the declaration, the import and the call. The policy still mentions the old name, and the test uses the public `planJourney` function. This explains why the impact report can include more files than a rename preview.
 
-Choose **Cancel** to leave this exercise unchanged. Applying a reviewed rename would create a new snapshot on Brain and require admin access in secured mode. See [rename safety and scope](code-graph.md#rename-a-symbol).
+Choose **Cancel**. Applying a reviewed rename creates a new snapshot on Brain and requires admin access in secured mode. It leaves your checkout unchanged. See [rename safety and scope](code-graph.md#rename-a-symbol).
 
 ## 5. Reproduce the result in another checkout
 
-Point the second machine at the same server. Use an empty destination and the same workspace ID. A pull can replace files and apply deletions. The dry run reports what it would write.
+Use a second machine or a separate directory on this one. On a new machine, start in a checkout of Neural Workbench, connect to the same server and set `WS` and `SNAP` to the saved UUIDs. Here `--snapshot` keeps the review on the original version even after someone pushes a new one.
+
+### Recover just the policy
+
+Use a new output filename. The preview reports the original size, snapshot and SHA-256. The actual download verifies the bytes and refuses to overwrite an existing file by default.
 
 ```sh
-node scripts/brain-sync.mjs pull --workspace "$WS" --path ../atlas-review --dry-run
-node scripts/brain-sync.mjs pull --workspace "$WS" --path ../atlas-review
+node scripts/brain-sync.mjs blob get --workspace "$WS" --path fare-policy.md --out ../fare-policy-review.md --snapshot "$SNAP" --dry-run
+node scripts/brain-sync.mjs blob get --workspace "$WS" --path fare-policy.md --out ../fare-policy-review.md --snapshot "$SNAP"
+```
+
+Check that `blob_hash` matches the preview and the recovered document specifies 550 cents. This reads the versioned project copy. The original conversation attachment is still available in **Conversations**.
+
+### Verify the complete snapshot
+
+Choose an empty or new destination. A pull can overwrite files and apply deletions. Review the preview for five files and no deletions before continuing.
+
+```sh
+node scripts/brain-sync.mjs pull --workspace "$WS" --snapshot "$SNAP" --path ../atlas-review --dry-run
+```
+
+```sh
+node scripts/brain-sync.mjs pull --workspace "$WS" --snapshot "$SNAP" --path ../atlas-review
 node --test ../atlas-review/tests/trip.test.js
 ```
 
-The same two tests should pass. Return to the conversation and append the result. A useful handoff names the snapshot, the test command, the current two-zone price and the remaining decision about the cap. Leave out any claim that the new policy has already been implemented.
+Expect `files_written` equal to `5` and both tests passing. Return to the original thread, use **Append Manual Turn** to record the result and choose **Append Turn**. Update the handoff summary with your workspace and snapshot UUIDs. Keep the 550-cent decision. Replace the completed next step with *Get the proposed cap and define the expected price for a six-zone trip.*
+
+A teammate should now be able to identify the governing policy, pull exactly the revision you tested and distinguish what passed from what still needs a decision.
 
 ## Where to go next
 
-- Watch the impact request in [Analytics → MCP traffic](workbench.md#10-analytics). The process keeps a rolling request history.
-- Try [source extraction](code-graph.md#connect-documents-and-media) on a document, image or recording. Distinguish the extracted evidence from the original file.
-- Run the [two-step workflow](workflows.md#build-a-two-step-report) to see how a saved query can become a report.
-- These sample records persist across restarts. Keep them for further exercises or remove only the example project and conversation from your test instance when finished.
+- If the project tree is empty, compare the machine and workspace ID, check `files_synced` in the push response and refresh Projects. [Troubleshoot analysis](code-graph.md#troubleshoot-analysis) if the tree is present but links are missing.
+- Rerun the impact command while watching [Analytics → MCP traffic](workbench.md#10-analytics). Find the `code_graph_query` call. The server keeps a rolling request history.
+- Try [source extraction](code-graph.md#connect-documents-and-media) on a document, image or recording, or [build a two-step workflow](workflows.md#build-a-two-step-report).
+- Sample records persist across restarts. Keep them for further exercises or remove only the example records from your test installation. Deleting a project removes all its workspaces and snapshots. Deleting a thread removes its memories and attachments.

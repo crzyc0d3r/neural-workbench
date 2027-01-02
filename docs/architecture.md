@@ -105,4 +105,8 @@ A [memory graph query](mcp-protocol.md) follows entity relationships to their su
 
 ## Measuring performance
 
+Use the [architecture benchmark suite](../benchmarks/README.md) to compare design choices on identical inputs. Start with the [measured baseline](../benchmarks/baseline.md). The [retrieval experiment](../benchmarks/retrieval.md) measures relevance against judgments. The [vector index experiment](../benchmarks/indexes.md) measures agreement with exact cosine neighbors. A high score on one can coexist with a low score on the other.
+
+The suite also compares [change impact](../benchmarks/code-graph.md), [write visibility and handoff fidelity](../benchmarks/continuity.md), [file history](../benchmarks/storage.md), [connector updates](../benchmarks/connectors.md), [workflow execution](../benchmarks/workflows.md) and [crash recovery](../benchmarks/durability.md). Each uses its own secured instance on a private Docker network. Only the crash experiment kills a service, and it targets the application container created for that experiment.
+
 The [end-to-end suite](../tests/e2e.mjs) includes a mixed REST and MCP write benchmark with 100 writes by default (`BENCH_COUNT`) and 16 concurrent workers. Run it against a disposable instance as described in the [reference](reference.md). Compare write latency and throughput separately from the time it takes the embedding queue to drain. Capture the model, active device, and dataset size with each result.

@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Architecture benchmarks · Neural Workbench</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#172337;--muted:#576879;--edge:#dce3e7;--accent:#066657;--pop:#2d50c1}
+body{margin:0;background:#f5f7f8;color:var(--ink);font:15px/1.55 system-ui,sans-serif;display:grid;grid-template-columns:234px minmax(0,1fr);min-height:100vh}
+aside{background:#121f31;color:#f8fcff;padding:32px 15px;display:flex;flex-direction:column;gap:22px}
+.brand{display:flex;gap:12px;align-items:center;font-weight:680;letter-spacing:-.55px;font-size:18px;line-height:1.16;margin:0 10px}
+.brand svg{width:35px;height:42px;flex:none}
+.label,label{font-size:11px;display:block;font-weight:700;letter-spacing:1.35px;color:var(--muted);text-transform:uppercase}
+aside .label{color:#a1b3c8;padding:0 12px;margin:16px 0 0}
+nav{display:grid;gap:4px}
+button,select{font:inherit;color:inherit;cursor:pointer;max-width:100%}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #5599f1;outline-offset:2px}
+nav button{color:#bed0e2;display:flex;align-items:center;gap:10px;padding:11px;border:0;background:none;text-align:left;font-size:14px;border-radius:6px}
+nav button:hover{background:#20364b;color:white}
+nav button[aria-current=true]{color:white;background:#21473f;box-shadow:inset 3px 0 #52ddbd}
+nav span{font:11px ui-monospace,monospace;opacity:.75}
+aside footer{padding:10px 12px;font-size:12px;color:#b9c9db;border-top:1px solid #304356;margin-top:auto}
+main{padding:30px clamp(16px,4vw,72px) 68px;max-width:1560px;width:100%;margin:0 auto;min-width:0}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.badge{font-size:12px;border:1px solid #b2ded3;padding:4px 10px;background:#e6f5ef;color:var(--accent);border-radius:6px;font-weight:620}
+.warn{background:#fff3df;color:#87431c;border-color:#e9b886}
+h1,h2,p{margin:0}
+h1{font-size:clamp(29px,3vw,44px);letter-spacing:-1.5px;line-height:1.1;margin:30px 0 10px}
+h2{font-size:18px;letter-spacing:-.45px;font-weight:650}
+p{color:var(--muted);max-width:80ch}
+#stats{margin:24px 0;display:flex;flex-wrap:wrap;gap:12px 36px}
+#stats strong{font-size:15px;display:block;margin-top:4px;font-weight:620}
+article,details{background:white;border:1px solid var(--edge);border-radius:12px;margin-top:16px;overflow:hidden}
+.inset{padding:21px 24px}
+.controls{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}
+select,main button{display:block;background:white;border-radius:6px;border:1px solid #ccd6de;padding:7px 10px;font-size:14px;letter-spacing:0;text-transform:none;font-weight:520}
+select{margin-top:5px;min-width:135px}
+label{max-width:100%}
+main button:hover{color:var(--pop);border-color:var(--pop)}
+main button{font-size:13px}
+#bars{display:grid;gap:12px;padding:12px 0 10px}
+.bar{display:grid;align-items:center;grid-template-columns:175px 1fr 95px;gap:15px;font-size:14px}
+.track{height:14px;border-radius:3px;background:#eff3f5;position:relative}
+.track i{position:absolute;top:0;height:100%;border-radius:3px;background:#6782cb}
+.track b{position:absolute;top:-2px;height:18px;width:1px;background:#303d61}
+.track em{position:absolute;top:6px;height:2px;background:#132743;box-shadow:0 0 0 1px #ffffff66}
+.track em:before,.track em:after{content:'';position:absolute;top:-3px;width:2px;height:8px;background:#132743}
+.track em:after{right:0}
+.bar:first-child i{background:#137e70}
+.bar:first-child{font-weight:650}
+.num,td{font-variant-numeric:tabular-nums;text-align:right}
+small{font-size:13px;color:var(--muted)}
+.scroll{overflow:auto;max-height:480px}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px;white-space:nowrap}
+th,td{padding:10px 14px;border-bottom:1px solid #e5eaee}
+th{background:#f1f5f7;color:#425165;font-weight:620;font-size:12px;text-align:right;position:sticky;top:0;z-index:1}
+td:first-child,th:first-child{padding-left:23px;position:sticky;left:0;text-align:left;font-weight:600;background:white;border-right:1px solid #e5eaee}
+th:first-child{z-index:2;background:#f1f5f7}
+tr:hover td{background:#f4f8fb}
+summary{font-weight:600;cursor:pointer;padding:16px 24px}
+ul{padding-left:21px;font-size:14px;color:#44546a;line-height:1.55;margin-bottom:0}
+li+li{margin-top:7px}
+pre{margin:0;padding:16px 24px;background:#edf2f6;font-size:13px;max-height:410px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+#alerts div{margin-top:14px}
+#record{max-width:100%;margin-top:6px}
+@media(max-width:900px){body{display:block}aside{gap:15px;padding:16px}.brand br{display:none}.brand svg{height:30px}nav{display:flex;overflow:auto}nav button{white-space:nowrap}aside footer,aside .label{display:none}main{padding-top:18px}.inset{padding:16px}.bar{grid-template-columns:148px 1fr 76px;gap:6px;font-size:12px}select{min-width:100px}}
+@media print{aside,button{display:none!important}body{display:block;background:white}.scroll{overflow:visible}article{break-inside:avoid}}
+</style>
+<aside>
+<div class="brand"><svg aria-hidden="true" viewBox="0 0 40 44" fill="none" stroke="#6ae0c1" stroke-width="2.2"><path d="M6 9L33 22 6 35V9M33 22V7M33 22V37"/><g fill="#152437"><circle cx="6" cy="9" r="4"/><circle cx="6" cy="35" r="4"/><circle cx="33" cy="7" r="4"/><circle cx="33" cy="37" r="4"/><circle cx="33" cy="22" r="4"/></g></svg><div>Neural<br> Workbench</div></div>
+<div class="label">Experiments</div><nav aria-label="Experiments"></nav>
+<footer>Architecture benchmarks<br>Offline report · v1</footer>
+</aside>
+<main>
+<header class="row"><div class="label" id="eyebrow"></div><span class="badge" id="status"></span></header>
+<div id="alerts"></div>
+<section id="view">
+<h1 id="title"></h1><p id="question"></p><div id="stats"></div>
+<article class="inset"><div class="row"><h2>Strategy comparison</h2><small id="guide"></small></div>
+<div class="controls" id="filters"></div><div id="bars"></div><small id="caption"></small></article>
+<article><div class="row inset"><h2>Measurements</h2><button id="save">Download suite JSON ↓</button></div><div class="scroll"><table id="grid"></table></div></article>
+<article class="inset"><h2>How to read these results</h2><ul id="notes"></ul></article>
+<details id="cases"><summary>Inspect individual observations</summary><div class="inset"><label>Record<select id="record"></select></label></div><pre id="sample"></pre></details>
+<details><summary>Checks and environment</summary><pre id="env"></pre></details>
+</section>
+</main>
+<script type="application/json" id="dataset">__EVIDENCE__</script>
+<script>
+'use strict';
+const {data,panels,errors}=JSON.parse(document.getElementById('dataset').textContent);
+const get=id=>document.getElementById(id), text=(id,value)=>get(id).textContent=value;
+function element(tag,parent,content,cls){
+  const el=document.createElement(tag);
+  if(cls) el.className=cls;
+  if(content!==undefined) el.textContent=content;
+  parent.appendChild(el); return el;
+}
+const labels={ndcg:'nDCG@10',mrr:'MRR@10',precision:'Precision@10',recall:'Recall@10',hit1:'Hit@1',delta:'Δ nDCG',lo:'95% low',hi:'95% high',p50_ms:'p50 (ms)',p95_ms:'p95 (ms)',rrf_all:'RRF · all channels',rrf_bm25_vector:'RRF · BM25 + vector',rrf_text_vector:'RRF · keyword + vector',rrf_entities_vector:'RRF · tags + vector',bm25_entities:'BM25 with tags',bm25:'BM25',brain:'Workbench',all_edits:'Edits · both languages',all:'All queries',sqlite_wal:'SQLite WAL',sqlite_memory:'SQLite in memory'};
+const label=x=>Object.hasOwn(labels,x)?labels[x]:String(x).replaceAll('_',' ').replace(/^./,s=>s.toUpperCase());
+const pretty=v=>v==null?'—':typeof v==='number'?v.toLocaleString('en-US',{maximumSignificantDigits:5}):String(v);
+const unique=values=>Array.from(new Set(values));
+const nav=document.querySelector('nav');
+text('eyebrow','Architecture benchmarks  /  '+Object.keys(data).length+' suites');
+const mock=Object.values(data).some(s=>s.environment.provider==='mock');
+text('status',errors.length?'Review required':mock?'Mock embeddings':'Recorded results');
+if(errors.length||mock)get('status').classList.add('warn');
+for(const error of errors)element('div',get('alerts'),error,'warn badge');
+if(mock)element('div',get('alerts'),'Mock embeddings test execution only. Disregard ranking quality.','warn badge');
+if(!panels.length)get('view').hidden=true;
+for(const [i,p] of panels.entries()){
+  const b=element('button',nav);
+  element('span',b,String(i+1).padStart(2,'0'));
+  b.append(p.title);
+  b.onclick=()=>location.hash=p.key;
+}
+function filter(name,options,active,fn){
+  const node=element('label',get('filters'),name);
+  const select=element('select',node);
+  options.forEach(o=>select.add(new Option(o===0?'Unlimited':label(o),o,false,o===active)));
+  select.onchange=()=>fn(options[select.selectedIndex]);
+}
+function render(){
+  const p=panels.find(v=>v.key===location.hash.slice(1))||panels[0];
+  if(!p)return;
+  const run=data[p.suite], env=run.environment;
+  [...nav.children].forEach((b,i)=>b.setAttribute('aria-current',String(panels[i]===p)));
+  text('title',p.title);text('question',p.question);
+  get('stats').replaceChildren();
+  const stats=[['Scale',label(env.scale)],['Seed',env.seed],['Strategies',unique(p.rows.map(r=>r.strategy)).length],
+    ['Embeddings',env.provider==='mock'?'Mock':env.model+' · '+env.device.toUpperCase()],['Run date',env.started.slice(0,10)]];
+  if(run.details?.queries)stats.splice(2,0,['Queries',run.details.queries.length]);
+  for(const [k,v] of stats){
+    const s=element('div',get('stats'));element('div',s,k,'label');element('strong',s,v);
+  }
+  get('notes').replaceChildren();
+  for(const note of run.notes)element('li',get('notes'),note);
+  if(run.details?.queries)element('li',get('notes'),'Wins, ties and losses count queries for hybrid against the row. An interval crossing zero leaves the direction unresolved.');
+  if(p.suite==='code_graph')element('li',get('notes'),'The combined edit view excludes deletions. Select a scenario and language for individual patterns.');
+  const meta={...run.details};
+  for(const k of ['queries','batches','histories','samples','pairs','trials','cases']) delete meta[k];
+  text('env',JSON.stringify({checks:p.checks,environment:env,setup:run.setup,
+    probes:['connectors','workflows','continuity','retrieval','cranfield','custom'].includes(p.suite)?meta:undefined},null,2));
+  get('save').onclick=()=>{
+    const a=document.createElement('a'),u=URL.createObjectURL(new Blob([JSON.stringify(run)],{type:'application/json'}));
+    a.href=u;a.download=p.suite+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
+  };
+  const scenarios=unique(p.rows.map(r=>r.scenario));
+  let scenario=scenarios.includes('wait_8')?'wait_8':scenarios[0], language, budget, metric=p.metric;
+  function draw(){
+    get('filters').replaceChildren();
+    filter('Scenario',scenarios,scenario,v=>{scenario=v;language=null;draw()});
+    let rows=p.rows.filter(r=>r.scenario===scenario);
+    for(const key of ['language','budget_bytes']){
+      if(!rows.length||!(key in rows[0]))continue;
+      const options=unique(rows.map(r=>r[key]));
+      let v=key==='language'?language:budget;
+      if(!options.includes(v))v=options[0];
+      if(options.length>1)filter(label(key),options,v,t=>{if(key==='language')language=t;else budget=t;draw()});
+      rows=rows.filter(r=>r[key]===v);
+    }
+    const fields=unique(rows.flatMap(r=>Object.keys(r))).filter(k=>!['strategy','scenario','language','budget_bytes','family'].includes(k));
+    const numeric=fields.filter(k=>rows.some(r=>typeof r[k]==='number'));
+    if(!numeric.includes(metric))metric=numeric.find(k=>new Set(rows.map(r=>r[k])).size>1)||numeric[0];
+    if(numeric.length)filter('Metric',numeric,metric,k=>{metric=k;draw()});
+    const lower=/_ms$|^stale|^shortfall|errors$|bytes$|^incomplete|_fp$|_fn$|^losses$|^truncated$/.test(metric);
+    const sorted=rows.slice().sort((a,b)=>a[metric]==null?1:b[metric]==null?-1:(a[metric]-b[metric])*(lower?1:-1));
+    const values=sorted.map(r=>r[metric]).filter(Number.isFinite);
+    const interval=metric==='delta'&&rows.some(r=>Number.isFinite(r.lo));
+    if(interval)values.push(...rows.flatMap(r=>[r.lo,r.hi]).filter(Number.isFinite));
+    const fraction=/^(ndcg|mrr|hit1|precision|recall|overlap|correctness|provenance|latest_text|latest_exact|history|original_kept|dedup_ratio)$|_(fraction|recall|precision|f1)$/.test(metric);
+    const min=Math.min(0,...values),max=Math.max(fraction?1:0,...values);
+    const range=max-min||1;
+    text('guide',label(metric)+' · '+(lower?'ascending':'descending'));
+    get('bars').replaceChildren();
+    for(const row of sorted){
+      const v=row[metric],bar=element('div',get('bars'),undefined,'bar');
+      element('div',bar,label(row.strategy));
+      const track=element('div',bar,undefined,'track');
+      if(Number.isFinite(v)){
+        const fill=element('i',track);
+        fill.style.left=(Math.min(0,v)-min)*100/range+'%';
+        fill.style.width=Math.abs(v)*100/range+'%';
+      }
+      if(min<0)element('b',track).style.left=(-min)*100/range+'%';
+      if(interval && Number.isFinite(row.lo) && row.hi>row.lo){
+        const line=element('em',track);
+        line.style.left=(row.lo-min)*100/range+'%';
+        line.style.width=(row.hi-row.lo)*100/range+'%';
+        line.title='95% interval ['+pretty(row.lo)+', '+pretty(row.hi)+']';
+      }
+      element('div',bar,pretty(v),'num');
+    }
+    text('caption',interval?'Positive values favor hybrid. Whiskers show paired 95% intervals.':
+      /_ms$/.test(metric)?'Compare times within the same measurement boundary. A dash means no measured value.':
+      fraction?'Scores range from zero to one. Results apply to this workload.':
+      'Bars start at zero. Results apply to this workload.');
+    const grid=get('grid');grid.replaceChildren();
+    const columns=unique(['strategy',metric,...fields]).filter(Boolean);
+    const h=element('tr',element('thead',grid)),body=element('tbody',grid);
+    for(const c of columns)element('th',h,label(c));
+    for(const row of sorted){
+      const tr=element('tr',body);
+      for(const c of columns)element('td',tr,c==='strategy'?label(row[c]):pretty(row[c]));
+    }
+    const d=run.details;
+    const indexCase=d.cases?.find(c=>scenario.startsWith('rows_'+c.rows+'_'));
+    let records=indexCase?indexCase.trials.filter(t=>scenario.endsWith('_'+t.pct)):
+      d?.queries||d?.samples||d?.trials||(p.key==='write'?d.batches:p.key==='handoff'?d.histories:null)
+      ||(Array.isArray(d)?d:d?.[scenario]?[d[scenario]]:[d]);
+    records=records.filter(r=>r&&(!r.scenario||r.scenario===scenario||scenario==='all_edits'&&r.scenario!=='deletion')&&
+      (!r.family||scenario==='all'||r.family===scenario||scenario==='excluding_aliases'&&r.family!=='graph_alias'||!d.queries)&&
+      (!r.language||r.language===rows[0]?.language||scenario==='all_edits'));
+    if(!records.length)records=[d];
+    const select=get('record');select.replaceChildren();
+    records.forEach((r,i)=>select.add(new Option([i+1,r.id||r.target||r.scenario,r.strategy].filter(Boolean).join(' · '),i)));
+    select.onchange=()=>text('sample',JSON.stringify(records[select.selectedIndex],null,2));
+    select.onchange();
+  }
+  draw();
+}
+addEventListener('hashchange',render);render();
+</script>
+</html>
