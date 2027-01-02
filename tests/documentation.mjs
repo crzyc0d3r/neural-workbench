@@ -74,7 +74,18 @@ test('migration plan navigation, release gates and local-only operation', () => 
   const ids = [...plan.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
   assert.equal(ids.length, new Set(ids).size);
   for (const [, target] of plan.matchAll(/href="#([^"]+)"/g)) assert.ok(ids.includes(target), target);
-  assert.equal([...plan.matchAll(/type="checkbox"/g)].length, 16);
+  const groups = [...plan.matchAll(/<input type="checkbox" id="c(\d)(\d)"/g)]
+    .map(([, scope, gate]) => scope + gate);
+  assert.deepEqual(groups, ['00', '01', '02', '03', '10', '11', '12', '13',
+    '20', '21', '22', '23', '30', '31', '32', '33']);
+  for (const target of ['scope', 'kind', 'candidate', 'fallback', 'unresolved', 'evidenceRef']) {
+    assert.ok(ids.includes(target), 'Missing rehearsal record field ' + target);
+  }
+  for (const phase of ['A0', 'A1', 'A2', 'A3', 'A4', 'A5']) {
+    assert.ok(plan.includes('<tr><td>' + phase + ' · '), 'Missing writer phase ' + phase);
+  }
+  assert.match(plan, /authorization:\s*false/);
+  assert.doesNotMatch(plan, /release:\s*['"]681a9e9['"]/);
   assert.doesNotMatch(plan, /<script[^>]*src=|<iframe\b|<form\b|\bfetch\(|XMLHttpRequest|WebSocket\(/);
   assert.doesNotMatch(plan, /Private deployment snapshot|Private copy · Proposed rollout/);
 });
