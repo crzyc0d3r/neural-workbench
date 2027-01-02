@@ -261,6 +261,7 @@ The response includes `result.protocolVersion`, `result.serverInfo`, `result.cap
 - Send one JSON-RPC object per `POST /mcp` with `Content-Type: application/json`. In secured mode, provide a Bearer token with [MCP access](deployment-security.md). The server checks access at the MCP endpoint. An API key needs `mcp` or `admin`. OAuth `mcp`, `read` and `write` each permit the ordinary tools, including memory writes and deletions. Restrict tool approvals at the client. An OAuth token cannot authorize rename application.
 - Start with `initialize`. The server selects `2024-11-05` when explicitly requested and otherwise returns `2025-03-26`. Carry the response's `Mcp-Session-Id` forward and send `notifications/initialized`. Notifications return HTTP 202.
 - Discover schemas with `tools/list`. Inspect both the JSON-RPC `error` and `result.isError` on a tool call. HTTP 200 can carry a failure. Successful calls include a text representation and `result.structuredContent`.
+- Discover the four fixed resource URIs with `resources/list`. Brain has no parameterized resource URIs, so `resources/templates/list` returns an empty `resourceTemplates` array.
 - Close the session with `DELETE /mcp`. It returns HTTP 204 after authentication and closes listeners for the supplied `Mcp-Session-Id`.
 
 ### Check the MCP transport

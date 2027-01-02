@@ -118,17 +118,24 @@ test('MCP SSE delivers only comments, allows concurrent POSTs and closes per ses
         assert.ok(elapsed >= 13_000 && elapsed <= 21_000, 'Unexpected heartbeat interval: ' + elapsed);
       })(),
       (async () => {
-        const [, tools, other] = await Promise.all([
-          rpc('notifications/initialized', session),
+        await rpc('notifications/initialized', session);
+        const [tools, other, resources, templates] = await Promise.all([
           rpc('tools/list', session, 2),
           initialize('cline-stream-test'),
+          rpc('resources/list', session, 3),
+          rpc('resources/templates/list', session, 4),
         ]);
         assert.ok(tools.result.tools.some(tool => tool.name === 'memory_recall'));
+        assert.ok(resources.result.resources.some(item => item.uri === 'brain://guide'));
+        assert.deepEqual(templates.result.resourceTemplates, []);
         assert.ok(other !== session, 'Separate initializations must have distinct sessions');
         const second = await within(4_000,
           open(t, other, 'application/json, TeXt/EvEnT-StReAm; q=0.8'), 'Missing mixed-case SSE response');
         await close(other, second);
         const after = await traffic();
+        assert.ok(after.recent.some(e => e.payload.sequence > before.sequence &&
+          e.summary === 'resources/templates/list' && e.agent === 'windsurf' &&
+          e.payload.status === 200 && !e.payload.failed), 'Expected successful template discovery');
         for (const agent of ['windsurf', 'cline']) {
           assert.ok(after.recent.some(e => e.payload.sequence > before.sequence &&
             e.summary === 'stream/open' && e.agent === agent &&

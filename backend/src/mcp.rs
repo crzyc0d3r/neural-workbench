@@ -219,6 +219,9 @@ pub async fn mcp_post(
             json!({ "resources": mcp_resources_list() }),
             &session_id,
         ),
+        // All Brain resource URIs are fixed. Clients enumerate templates
+        // separately from resources during capability discovery.
+        "resources/templates/list" => ok_rpc(id, json!({ "resourceTemplates": [] }), &session_id),
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             match read_resource(&state, uri).await {
@@ -254,6 +257,7 @@ fn operation_name(req: &JsonRpcRequest) -> &'static str {
         "tools/list" => "tools/list",
         "ping" => "ping",
         "resources/list" => "resources/list",
+        "resources/templates/list" => "resources/templates/list",
         "resources/read" => "resources/read",
         "prompts/list" => "prompts/list",
         "prompts/get" => "prompts/get",
