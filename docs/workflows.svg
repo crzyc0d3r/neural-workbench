@@ -73,7 +73,7 @@
   <rect class="right" x="526" y="202" width="440" height="244" rx="15"/>
   <text class="heading mid" x="746" y="237">Run Console</text>
   <text class="body mid" x="746" y="265">Inspect both steps in Run History.</text>
-  <text class="highlight" x="746" y="290">2 completed steps · 1 optional step</text>
+  <text class="highlight" x="746" y="290">2 steps complete · 1 optional write</text>
   <g class="icon blue" aria-label="Two completed steps followed by an optional memory write">
     <rect x="609" y="304" width="66" height="26" rx="5" fill="#91b5ff" stroke="none"/>
     <rect x="713" y="304" width="66" height="26" rx="5" fill="#91b5ff" stroke="none"/>
@@ -92,8 +92,8 @@
   <rect class="right" x="526" y="490" width="440" height="111" rx="15"/>
   <text class="branch blue" x="746" y="521">With Store Memory</text>
   <text class="result" x="746" y="556">Searchable report</text>
-  <text class="body mid" x="746" y="582">Brain saves the result as an agent_run.</text>
+  <text class="body mid" x="746" y="582">Brain saves a shared agent_run memory.</text>
 
   <path stroke="#223144" stroke-width="2" d="M50 625 H950"/>
-  <text class="body mid" x="500" y="657">The run keeps its output. Adding Store Memory also makes the report available to agents.</text>
+  <text class="body mid" x="500" y="657">Run history keeps the output. Store Memory also makes the report available through recall.</text>
 </svg>

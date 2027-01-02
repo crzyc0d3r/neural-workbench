@@ -225,6 +225,36 @@ CREATE TABLE IF NOT EXISTS code_blobs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Legacy binary rows keep base64 in content. New ones use native bytes.
+ALTER TABLE code_blobs ADD COLUMN IF NOT EXISTS binary_data BYTEA;
+
+-- A digest can be shared by attachments and workspace snapshots. Workspace
+-- versions pin their original bytes even after removal from the current tree.
+ALTER TABLE code_blobs ADD COLUMN IF NOT EXISTS attachment_only BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS file_attachments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    thread_id UUID REFERENCES threads(id) ON DELETE CASCADE,
+    memory_id UUID REFERENCES memories(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    blob_hash TEXT NOT NULL REFERENCES code_blobs(hash),
+    private_origin BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (num_nonnulls(thread_id, memory_id) = 1),
+    UNIQUE NULLS NOT DISTINCT (thread_id, memory_id, name, blob_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_file_attachments_memory ON file_attachments(memory_id);
+CREATE INDEX IF NOT EXISTS idx_file_attachments_blob ON file_attachments(blob_hash);
+
+CREATE OR REPLACE FUNCTION release_attachment_blob() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM code_blobs b WHERE b.hash=OLD.blob_hash AND b.attachment_only
+        AND NOT EXISTS (SELECT 1 FROM file_attachments a WHERE a.blob_hash=b.hash);
+    RETURN NULL;
+END;
+$$;
+CREATE OR REPLACE TRIGGER release_attachment AFTER DELETE ON file_attachments
+    FOR EACH ROW EXECUTE FUNCTION release_attachment_blob();
+
 -- 15. Workspace Snapshots (uncommitted sync checkpoints across machines)
 CREATE TABLE IF NOT EXISTS workspace_snapshots (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -258,6 +288,21 @@ CREATE TABLE IF NOT EXISTS workspace_files (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(workspace_id, file_path)
 );
+
+-- Uploaded reference material is scoped to one checkout and independent of file pushes.
+-- Retain extracted text only. Re-resolve mentions against the active symbols on each read.
+CREATE TABLE IF NOT EXISTS workspace_media (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    method TEXT NOT NULL,
+    body TEXT NOT NULL,
+    truncated BOOLEAN NOT NULL DEFAULT false,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(workspace_id, path)
+);
+ALTER TABLE workspace_media ADD COLUMN IF NOT EXISTS source_blob_hash TEXT;
 
 -- 17. Parsed Code Symbols (multi-language AST symbols linked into graph_nodes)
 CREATE TABLE IF NOT EXISTS code_symbols (

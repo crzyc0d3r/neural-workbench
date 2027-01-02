@@ -4,7 +4,7 @@
 
 Neural Workbench runs a Rust server (`brain-server`) in front of **PostgreSQL 17**. The same database holds conversations, search indexes, the knowledge graph, workspace snapshots, workflow runs, and connector state. An agent can save a decision over MCP and another can resume the thread while its vector is still being computed.
 
-![Agents and the web app connect through the Rust server. PostgreSQL makes messages available while their embeddings are pending.](architecture.svg)
+![Agents, the workbench and data sources connect to Brain. The server uses PostgreSQL for durable data and background workers for indexing, synchronization and schedules.](architecture.svg)
 
 ## One server, three interfaces
 
@@ -12,16 +12,24 @@ The [Docker build](../Dockerfile) compiles the React workbench and the Rust bina
 
 | Interface | Who uses it | Responsibilities |
 | --- | --- | --- |
-| [`/mcp`](mcp-protocol.md) | AI clients, directly or through the stdio bridge | Seven memory tools and five workspace and code tools, plus prompts and resources |
+| [`/mcp`](mcp-protocol.md) | AI clients, directly or through the stdio bridge | Seven memory tools and seven workspace and code tools, plus prompts and resources |
 | [`/api/*`](reference.md) | Web workbench, sync CLI, importers, and other HTTP clients | Read and edit data, sync workspaces, configure connectors, run workflows, and inspect status |
 | [`/ws`](../backend/src/ws.rs) | Web workbench | Stream activity events including `memory_stored`, `memory_embedded`, `workspace_pushed`, and `task_run_completed` |
 
 The [React app](../frontend/src/App.tsx) groups bursts of events before it refreshes active views. It also polls server status every ten seconds. The workflow console fetches run details from the API so you can inspect earlier results after reconnecting.
 
+### What survives a restart
+
+PostgreSQL holds the handoff, original files, source text, indexed symbols, graph links and execution records. The application process owns the [MCP traffic counters](../backend/src/operations.rs), WebSocket listeners, single-use connection tickets and live cancellation handles. Reconnect clients after restarting the application. A fresh traffic chart can coexist with years of searchable history. See the [operations guide](operations.md) for health checks, upgrades and recovery.
+
+### Where code runs
+
+The server executes scheduled workflows and provider requests. A workspace path identifies the machine that supplied the files. The server works with the uploaded snapshot and its own runtime, environment and mounted tools. A pull can write files back to the client. [Review host mounts and credentials](deployment-security.md#prepare-the-host) before granting access.
+
 ## Write path and async indexing
 
 1. An agent calls `memory_store_turn`, or a client sends `POST /api/memories`. [The storage layer](../backend/src/core.rs) resolves the topic and thread, locks the thread row with `FOR UPDATE`, and assigns the next `turn_index`. A user message and assistant reply become separate rows.
-2. In the same transaction, Brain saves the messages with `embedding_status = 'pending'`, updates agent provenance and the rolling handoff, and links graph entities and relations. PostgreSQL generates `search_tsv` from the summary and content. Once the transaction commits, keyword search can find the text.
+2. In the same transaction, Brain saves the messages with `embedding_status = 'pending'`, updates agent provenance and the rolling handoff, and links graph entities and relations. PostgreSQL generates `search_tsv` from the summary and content. Files supplied with the turn attach to the first new memory. Their bytes stay separate from the text index. Once the transaction commits, keyword search can find the message text.
 3. Brain wakes the [background worker](../backend/src/worker.rs) and records and broadcasts `memory_stored`. The client can continue without waiting for model inference.
 4. The worker claims pending memories and graph nodes in batches with `FOR UPDATE SKIP LOCKED`. Before saving a memory vector, it checks the processing state and the row's timestamp against the claim. This prevents a stale result from overwriting a concurrent edit. Successful batches emit `memory_embedded` with memory IDs and the device used.
 
@@ -29,13 +37,14 @@ The worker checks for stalled claims every 30 seconds and returns rows in `proce
 
 ## Database schema and `pgvectorscale` DiskANN
 
-Compose initializes a fresh database with [db/init.sql](../db/init.sql). On startup, [db.rs](../backend/src/db.rs) also applies idempotent schema statements to the configured database. The initialization script declares 26 tables and 43 named indexes.
+Compose initializes a fresh database with [db/init.sql](../db/init.sql). On startup, [db.rs](../backend/src/db.rs) also applies idempotent schema statements to the configured database. The initialization script declares 28 tables and 45 explicitly named indexes. Unique constraints and primary keys can create additional indexes.
 
 | Area | Tables | What they retain |
 | --- | --- | --- |
 | Conversations | `topics`, `threads`, `memories` | Topic slugs, dated handoffs, ordered messages, source, privacy, tags, text index, and vectors |
 | Knowledge graph | `graph_nodes`, `graph_edges`, `memory_entities` | Entities keyed by canonical name and type, weighted directed relations, and links to supporting memories |
-| Workspaces | `projects`, `workspaces`, `workspace_snapshots`, `workspace_files`, `code_blobs`, `code_symbols` | Snapshot manifests, current file paths, deduplicated contents, symbols, and source ranges |
+| Attachments | `file_attachments`, `code_blobs` | Original files on threads, individual memories and connector records |
+| Workspaces | `projects`, `workspaces`, `workspace_snapshots`, `workspace_files`, `code_blobs`, `code_symbols`, `workspace_media` | Snapshot manifests, current file paths, deduplicated contents, symbols, source ranges and extracted media text |
 | Workflows | `workflows`, `workflow_templates`, `workflow_model_providers`, `workflow_db_connections` | Saved graphs, custom templates, executor settings, and database connections |
 | Execution | `scheduled_tasks`, `task_runs`, `task_run_nodes` | Next trigger times, run state, per-step inputs, outputs, errors, and logs |
 | Connectors | `ingestion_connectors`, `ingestion_runs` | Source settings, synchronization status, and import counts |
@@ -73,15 +82,26 @@ For OpenAI, Gemini, or Ollama, set both `EMBEDDING_PROVIDER` and `EMBEDDING_MODE
 
 Optional enrichment runs separately. With `ENRICHMENT_PROVIDER` set to `openai`, `gemini`, or `ollama`, the worker looks for unprocessed memories without entity links and requests a summary and graph data. The default is `none`. The private flag filters memory retrieval, but the background workers can still process private text. Review provider destinations before enabling remote processing.
 
+## How the code graph relates to memory
+
+A [memory graph query](mcp-protocol.md) follows entity relationships to their supporting conversations. A [code graph query](code-graph.md) starts with one machine's workspace. It can answer which callers depend on a function even when there is no conversation about that function.
+
+1. The sync CLI sends approved changes or a full replacement. A full push can remove paths from the current tree. Snapshot manifests retain the previous content hashes for comparison.
+2. [Workspace ingestion](../backend/src/workspaces.rs) records files and parsed symbols. [Code analysis](../backend/src/code_intelligence.rs) combines import and call evidence, groups related files and traces possible flows. Impact follows incoming dependencies. The changes view uses snapshot differences or a supplied list of local paths.
+3. [Source extraction](../backend/src/code_media.rs) retains extracted text and provenance separately from the original bytes. Document references resolve against the current workspace. Treat these as supporting evidence when reviewing an impact result. Dynamic calls and unindexed files can leave gaps.
+4. An approved [semantic rename](../backend/src/code_rename.rs) requires an admin and the preview snapshot ID. The server creates a new Brain snapshot. Review and test the result in a checkout before committing it to Git.
+
 ## Workspaces, connectors, and workflows
 
-**Workspaces & Code.** [`brain-sync.mjs`](../scripts/brain-sync.mjs) sends Git working-tree changes by default in a repository. With `--all` or outside Git it walks the directory, skipping a fixed set of folders. Review the files first because that walk can include Git-ignored secrets. [The server](../backend/src/workspaces.rs) stores file contents by SHA-256, writes a snapshot manifest, and updates current paths, symbols, and graph links. [The parser](../backend/src/code_parser.rs) recognizes common patterns in TypeScript, JavaScript, Python, Rust, Go, and SQL. Check the source for dependencies it cannot resolve.
+**File storage.** The [blob reader](../backend/src/blobs.rs) resolves current or historical paths inside a workspace. It also powers [attachment downloads](../backend/src/attachments.rs) after checking the owner. SHA-256 deduplicates original bytes across both uses. New binary data uses PostgreSQL `bytea`, with a fallback for legacy base64 rows. UTF-8 files containing a zero byte are binary. Binary files and text above 2 MiB skip symbol parsing. Removing the last attachment releases its content unless shared with workspace history. Analytics → Infrastructure reports file storage including indexes and PostgreSQL overhead.
 
-**Email & Connectors.** [Connectors](../backend/src/connectors.rs) import typed memories from email, Plaud, and external MCP sources. A partial unique index on `(memory_type, external_id)` prevents duplicate records when an external ID is present. A background task checks for eligible connectors every 30 seconds. The default interval between syncs is five minutes, separate from workflow schedules.
+**Projects.** [`brain-sync.mjs`](../scripts/brain-sync.mjs) sends Git working-tree changes by default in a repository. With `--all` or outside Git it walks the directory, skipping a fixed set of folders. Review the files first because that walk can include Git-ignored secrets. [The server](../backend/src/workspaces.rs) stores file contents by SHA-256, writes a snapshot manifest, and updates current paths, symbols, and graph links. [The parser](../backend/src/code_parser.rs) recognizes common patterns in TypeScript, JavaScript, Python, Rust, Go, and SQL. A path registered on a workspace does not initiate file transfer. Review [first snapshot instructions](code-graph.md#build-a-usable-index) before syncing a clean checkout.
+
+**[Connectors](connectors.md)** import typed memories from email, Plaud and external MCP sources. Custom JSON connectors receive records from authenticated adapters and store them as notes. Each custom connector scopes external IDs to its own UUID. A partial unique index on `(memory_type, external_id)` prevents duplicate records when an external ID is present. A background task checks for eligible connectors every 30 seconds. The default interval between syncs is five minutes, separate from workflow schedules.
 
 **Workflows & Agents.** [The runner](../backend/src/taskgraph.rs) validates step dependencies, writes the run and its steps to PostgreSQL, then dispatches ready steps. It checks for due schedules every ten seconds. Workflow model and CLI choices are [configured independently](../backend/src/workflow_providers.rs) of embedding and enrichment. A **Store Memory** step sends results through the same write path with `memory_type = 'agent_run'`. See [Build a two-step report](workflows.md#build-a-two-step-report).
 
-**Backup scope.** A Brain JSON export includes conversation and graph data. The [exporter](../backend/src/import_export.rs) filters private turns by default but includes graph nodes and edges. Treat exports as sensitive. For instance recovery, back up PostgreSQL as well. Workspace blobs, workflow definitions, schedules, and connector configuration live outside the conversation export.
+**Backup scope.** A Brain JSON export includes conversations, their original attachments and graph data. JSON encodes file bytes in base64, so check the configured body limit before restoring large backups. Markdown exports omit attachments. The [exporter](../backend/src/import_export.rs) filters private turns by default but includes graph nodes and edges. Treat exports as sensitive. For instance recovery, back up PostgreSQL as well. Workspace snapshots and original project files, workflow definitions, schedules, and connector configuration live outside the conversation export. See [backup coverage](deployment-security.md#backups-and-disaster-recovery).
 
 ## Measuring performance
 

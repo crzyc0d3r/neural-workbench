@@ -1,105 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="682" viewBox="0 0 1000 682" role="img" aria-labelledby="title desc">
-  <title id="title">Neural Workbench architecture</title>
-  <desc id="desc">Agents and the web app connect to a Rust server. It saves messages in PostgreSQL before computing embeddings. In an example batch of twelve, ten vectors are ready and two are pending.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="670" viewBox="0 0 1000 670" role="img" aria-labelledby="title desc">
+  <title id="title">Neural Workbench data flow</title>
+  <desc id="desc">Agents, the browser and data sources connect to one Brain server. The server stores messages, originals and workspace snapshots in PostgreSQL. Background workers index content, synchronize connectors and run scheduled workflows.</desc>
   <defs>
     <style>
-      text { font-family: Arial, Helvetica, sans-serif; fill: #eef5ff; }
-      .heading, .branch, .start { font-size: 24px; font-weight: 700; }
-      .body, .caption { font-size: 18px; fill: #c4d4e7; }
-      .start { fill: #102239; }
-      .caption { fill: #25415e; }
-      .branch, .mid, .result, .strong, .highlight { text-anchor: middle; }
-      .strong, .highlight { font-size: 18px; font-weight: 700; fill: #d9e8fb; }
-      .highlight { fill: #ffb27a; }
-      .result { font-size: 28px; font-weight: 700; }
-      .teal { color: #51e1cb; fill: #51e1cb; }
-      .blue { color: #91b5ff; fill: #91b5ff; }
-      .amber { color: #ffb27a; fill: #ffb27a; }
-      .dark { color: #155757; }
-      .left { fill: #103632; stroke: #2c8b7b; stroke-width: 1.5; }
-      .right { fill: #182e4c; stroke: #4972a6; stroke-width: 1.5; }
-      .icon { stroke: currentColor; stroke-width: 2.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
-      .link { fill: none; stroke-width: 3; stroke-linejoin: round; }
-      .a { stroke: #51e1cb; marker-end: url(#teal-arrow); }
-      .b { stroke: #91b5ff; marker-end: url(#blue-arrow); }
+      text { font-family: Arial, Helvetica, sans-serif; fill: #edf3ff; text-anchor: middle; }
+      .header { font-size: 22px; font-weight: 700; }
+      .small { font-size: 18px; fill: #c9d9ec; }
+      .major { font-size: 26px; font-weight: 700; }
+      .label { font-size: 16px; font-weight: 700; letter-spacing: 1.4px; }
+      .mint { fill: #63e6cf; }
+      .blue { fill: #9fbcff; }
+      .amber { fill: #ffbc82; }
+      .client { fill: #172b45; stroke: #42699c; stroke-width: 1.5px; }
+      .connect { fill: none; stroke: #8eb3f4; stroke-width: 2.5px; marker-end: url(#tip); }
     </style>
-    <marker id="teal-arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="11" refX="10" refY="5" orient="auto">
-      <path d="M0 0 L10 5 L0 10 Z" fill="#51e1cb"/>
-    </marker>
-    <marker id="blue-arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="11" refX="10" refY="5" orient="auto">
-      <path d="M0 0 L10 5 L0 10 Z" fill="#91b5ff"/>
+    <marker id="tip" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto">
+      <path d="M0 0 L12 6 L0 12 Z" fill="#8eb3f4"/>
     </marker>
   </defs>
-  <rect x="1" y="1" width="998" height="680" rx="24" fill="#101c2b" stroke="#30445c" stroke-width="2"/>
-
-  <!-- One starting point, two paths -->
-  <rect x="255" y="26" width="490" height="72" rx="36" fill="#d9e8fb"/>
-  <g class="icon dark" transform="translate(311 62)">
-    <rect x="-18" y="-17" width="36" height="13" rx="3"/>
-    <rect x="-18" y="4" width="36" height="13" rx="3"/>
-    <path d="M-11 -10.5 H-9 M-11 10.5 H-9 M4 -10.5 H11 M4 10.5 H11 M0 -4 V4"/>
-  </g>
-  <text class="start" x="348" y="56">Neural Workbench</text>
-  <text class="caption" x="348" y="80">Shared memory, code and workflows</text>
-  <path class="link a" d="M435 97 V109 Q435 122 422 122 H276 Q254 122 254 143 V153"/>
-  <path class="link b" d="M565 97 V109 Q565 122 578 122 H724 Q746 122 746 143 V153"/>
-  <text class="branch teal" x="254" y="181">Clients and server</text>
-  <text class="branch blue" x="746" y="181">Storage and search</text>
-
-  <!-- Clients and server -->
-  <rect class="left" x="34" y="202" width="440" height="100" rx="15"/>
-  <g class="icon teal" transform="translate(82 252)">
-    <circle cx="-17" cy="16" r="5"/>
-    <circle cx="-3" cy="1" r="4"/>
-    <circle cx="18" cy="-18" r="5"/>
-    <path d="M-17 16 C-25 -1 -14 1 -3 1 S20 2 18 -18" stroke-dasharray="4 5"/>
-  </g>
-  <text class="heading" x="130" y="234">Agents and web app</text>
-  <text class="body" x="130" y="260">Agents call /mcp. The 11 web views</text>
-  <text class="body" x="130" y="284">use /api and listen on /ws.</text>
-  <path class="link a" d="M254 302 V340"/>
-  <rect class="left" x="34" y="346" width="440" height="100" rx="15"/>
-  <g class="icon teal" transform="translate(82 396)">
-    <circle cx="0" cy="0" r="20"/>
-    <path d="M-10 0 L-3 7 L11 -8"/>
-  </g>
-  <text class="heading" x="130" y="378">Rust server</text>
-  <text class="body" x="130" y="404">Axum receives a turn. Brain saves it</text>
-  <text class="body" x="130" y="428">before computing its vector.</text>
-  <path class="link a" d="M254 446 V484"/>
-  <rect class="left" x="34" y="490" width="440" height="111" rx="15"/>
-  <text class="branch teal" x="254" y="521">Agent access</text>
-  <text class="result" x="254" y="556">12 MCP tools</text>
-  <text class="body mid" x="254" y="582">7 for memory · 5 for workspaces and code</text>
-
-  <!-- Storage and search -->
-  <rect class="right" x="526" y="202" width="440" height="244" rx="15"/>
-  <text class="heading mid" x="746" y="237">PostgreSQL 17</text>
-  <text class="body mid" x="746" y="265">Example batch of 12 saved messages</text>
-  <text class="highlight" x="746" y="290">10 embeddings ready · 2 pending</text>
-  <g aria-label="Ten embeddings ready and two pending">
-    <rect x="571" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="601" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="631" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="661" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="691" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="721" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="751" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="781" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="811" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="841" y="307.5" width="23" height="17" class="blue"/>
-    <rect x="871" y="307.5" width="23" height="17" class="amber"/>
-    <rect x="901" y="307.5" width="23" height="17" class="amber"/>
-  </g>
-  <text class="body mid" x="746" y="359">Background indexing</text>
-  <text class="strong" x="746" y="384">pgvector + pgvectorscale</text>
-  <text class="body mid" x="746" y="421">Keyword search can find all 12 messages.</text>
-  <path class="link b" d="M746 446 V484"/>
-  <rect class="right" x="526" y="490" width="440" height="111" rx="15"/>
-  <text class="branch blue" x="746" y="521">Hybrid search</text>
-  <text class="result" x="746" y="556">One ranked list</text>
-  <text class="body mid" x="746" y="582">Vector similarity · keywords · graph links</text>
-
-  <path stroke="#223144" stroke-width="2" d="M50 625 H950"/>
-  <text class="body mid" x="500" y="657">An agent can resume a saved thread while its embeddings are still pending.</text>
+  <rect x="1" y="1" width="998" height="668" rx="24" fill="#101c2b" stroke="#2e445e"/>
+  <rect class="client" x="28" y="28" width="304" height="115" rx="15"/>
+  <text class="header" x="180" y="62">AI agents</text>
+  <text class="small" x="180" y="94">14 MCP tools</text>
+  <text class="small" x="180" y="119">Memory, code and files</text>
+  <rect class="client" x="348" y="28" width="304" height="115" rx="15"/>
+  <text class="header" x="500" y="62">Workbench</text>
+  <text class="small" x="500" y="94">React web app</text>
+  <text class="small" x="500" y="119">REST and live WebSocket</text>
+  <rect class="client" x="668" y="28" width="304" height="115" rx="15"/>
+  <text class="header" x="820" y="62">Sources</text>
+  <text class="small" x="820" y="94">CLI and adapters</text>
+  <text class="small" x="820" y="119">Snapshots, mail and media</text>
+  <path class="connect" d="M180 143 V187"/>
+  <path class="connect" d="M500 143 V187"/>
+  <path class="connect" d="M820 143 V187"/>
+  <rect x="28" y="190" width="944" height="135" rx="15" fill="#103632" stroke="#288978" stroke-width="1.5"/>
+  <text class="major mint" x="500" y="230">Brain server</text>
+  <text class="small" x="500" y="264">Rust and Axum  ·  Access checks  ·  Tool calls  ·  REST routes  ·  Events</text>
+  <text class="small" x="500" y="294">Thread handoffs  ·  Hybrid search  ·  Code analysis  ·  Workflow execution</text>
+  <path class="connect" d="M255 325 V378"/>
+  <path class="connect" d="M750 325 V378"/>
+  <rect x="28" y="381" width="452" height="190" rx="15" fill="#182e4c" stroke="#4972a6" stroke-width="1.5"/>
+  <text class="label blue" x="254" y="415">DURABLE STATE</text>
+  <text class="major" x="254" y="451">PostgreSQL 17</text>
+  <text class="small" x="254" y="484">Threads, handoffs, graph and vectors</text>
+  <text class="small" x="254" y="512">Snapshots and original files</text>
+  <text class="small" x="254" y="540">Connector settings and workflow runs</text>
+  <rect x="520" y="381" width="452" height="190" rx="15" fill="#352a29" stroke="#8c644a" stroke-width="1.5"/>
+  <text class="label amber" x="746" y="415">BACKGROUND TASKS</text>
+  <text class="major" x="746" y="451">In the server process</text>
+  <text class="small" x="746" y="484">Embedding and optional enrichment</text>
+  <text class="small" x="746" y="512">Connector syncs and schedules</text>
+  <text class="small" x="746" y="540">Local or configured remote providers</text>
+  <path class="connect" d="M520 467 H483"/>
+  <path class="connect" d="M480 490 H517"/>
+  <path stroke="#324960" stroke-width="2" d="M28 600 H972"/>
+  <text class="small" x="500" y="638">A saved turn is available for handoff and keyword search while its vector is pending.</text>
 </svg>

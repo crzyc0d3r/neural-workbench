@@ -188,7 +188,15 @@ pub struct RelationInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentInput {
+    pub name: String,
+    pub content_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreTurnInput {
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub attachments: Vec<AttachmentInput>,
     #[serde(default = "default_agent")]
     pub source_agent: String,
     #[serde(default = "default_topic")]
@@ -447,6 +455,8 @@ pub struct WorkspaceFileSummary {
     pub snapshot_id: Option<Uuid>,
     pub file_path: String,
     pub blob_hash: String,
+    pub byte_size: i32,
+    pub is_binary: bool,
     pub language: String,
     pub change_kind: String,
     pub is_deleted: bool,
@@ -532,13 +542,19 @@ pub struct PullWorkspaceQuery {
     pub path_prefix: Option<String>,
     #[serde(default)]
     pub include_deleted: bool,
+    #[serde(default)]
+    pub metadata_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullFileItem {
     pub path: String,
-    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    pub encoding: String,
     pub blob_hash: String,
+    pub byte_size: i32,
+    pub is_binary: bool,
     pub language: String,
     pub change_kind: String,
     pub is_deleted: bool,
@@ -580,6 +596,8 @@ pub struct CodeSearchQuery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeFileResponse {
+    pub content_omitted: bool,
+    pub is_binary: bool,
     pub file: WorkspaceFileSummary,
     pub content: String,
     pub symbols: Vec<CodeSymbolDto>,

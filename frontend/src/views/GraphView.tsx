@@ -115,6 +115,7 @@ interface GraphViewProps {
   refreshSignal: number;
   onOpenThread: (threadId: string) => void;
   onNavigateImport: () => void;
+  onOpenCodeGraph: (projectId: string, workspaceId: string, nodeId?: string) => void;
   onNotify: (kind: 'success' | 'error' | 'info', message: string) => void;
   onDataMutated: () => void;
 }
@@ -160,6 +161,7 @@ export function GraphView({
   refreshSignal,
   onOpenThread,
   onNavigateImport,
+  onOpenCodeGraph,
   onNotify,
   onDataMutated,
 }: GraphViewProps) {
@@ -1211,6 +1213,7 @@ export function GraphView({
     }
   };
 
+  const codeWorkspace = workspaces.find(w => w.id === inspector?.node.properties?.workspace_id);
   const activeFilterCount =
     (agentFilter ? 1 : 0) +
     (topicFilter ? 1 : 0) +
@@ -1261,7 +1264,7 @@ export function GraphView({
                   handleSelectAutocompleteNode(autocompleteMatches[0]);
                 }
               }}
-              placeholder="Find topic, person, file, symbol..."
+              placeholder="Find a node…"
               className="ui-input !w-52 sm:!w-64 !pl-8 !pr-7 !py-1.5 !text-xs !border-transparent hover:!border-[var(--border-subtle)] focus:!border-[var(--accent)] !shadow-none"
             />
             {query && (
@@ -1310,6 +1313,18 @@ export function GraphView({
             ))}
           </div>
 
+          {category === 'code' && workspaces.length > 0 && (
+            <select className="ui-select !w-auto max-w-44 !py-1.5 !text-xs" aria-label="Open a workspace code graph"
+              value="" onChange={e => {
+                const w = workspaces.find(item => item.id === e.target.value);
+                if (w) onOpenCodeGraph(w.project_id, w.id);
+              }}>
+              <option value="" disabled>Open code graph…</option>
+              {workspaces.map(w => <option key={w.id} value={w.id}>
+                {w.project_name || w.name} · {w.machine_name} / {w.name}
+              </option>)}
+            </select>
+          )}
           {/* Single Filters Popover Trigger */}
           <button
             type="button"
@@ -2070,6 +2085,13 @@ export function GraphView({
                   </div>
                 </div>
 
+                {codeWorkspace && ['code_symbol', 'code_file', 'workspace'].includes(inspector.node.node_type) &&
+                  <button className="ui-btn-secondary w-full" onClick={() => onOpenCodeGraph(
+                    codeWorkspace.project_id, codeWorkspace.id,
+                    inspector.node.node_type === 'workspace' ? undefined : inspector.node.id
+                  )}>
+                    <Code2 size={16} /> Open in code graph <ArrowRight size={14} />
+                  </button>}
                 {/* Description */}
                 {inspector.node.description && (
                   <div>

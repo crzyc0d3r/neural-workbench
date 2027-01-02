@@ -56,25 +56,25 @@ export interface CanvasThemePalette {
 export function getCanvasThemePalette(theme: ThemeMode): CanvasThemePalette {
   if (theme === 'dark') {
     return {
-      canvasBg: '#0c0d10',
-      surfaceBg: '#14161b',
-      borderSubtle: '#262a34',
+      canvasBg: '#0e1016',
+      surfaceBg: '#161922',
+      borderSubtle: '#2b3040',
       textPrimary: '#f4f4f6',
       textSecondary: '#cbd5e1',
-      textMuted: '#717888',
-      accent: '#6366f1',
+      textMuted: '#929cb2',
+      accent: '#a3a7ff',
       edgeDefault: 'rgba(161, 167, 181, 0.24)',
       edgeHighlight: 'rgba(129, 140, 248, 0.85)',
       edgeDim: 'rgba(113, 120, 136, 0.08)',
       edgeLabelBg: 'rgba(20, 22, 27, 0.92)',
       edgeLabelBorder: 'rgba(129, 140, 248, 0.4)',
       edgeLabelText: '#e0e7ff',
-      nodeRingDefault: '#0c0d10',
+      nodeRingDefault: '#0e1016',
       nodeRingActive: '#ffffff',
     };
   }
   return {
-    canvasBg: '#f8fafc',
+    canvasBg: '#f6f7fb',
     surfaceBg: '#ffffff',
     borderSubtle: '#e2e8f0',
     textPrimary: '#0f172a',

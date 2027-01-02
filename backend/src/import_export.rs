@@ -47,6 +47,8 @@ pub struct MemoryEntityRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrainSnapshot {
     #[serde(default)]
+    pub attachments: Vec<crate::attachments::BackupFile>,
+    #[serde(default)]
     pub format: String,
     #[serde(default = "default_version")]
     pub version: String,
@@ -822,6 +824,7 @@ async fn restore_snapshot(
         .await?;
     }
 
+    crate::attachments::restore(&mut tx,&snap.attachments).await?;
     tx.commit().await?;
     Ok((threads_count, memories_count, nodes_count, edges_count))
 }
@@ -1445,9 +1448,12 @@ pub async fn export_handler(
         .await?
     };
 
+    let thread_ids:Vec<_>=threads.iter().map(|t|t.id).collect();
+    let attachments=crate::attachments::export(&mut tx,&thread_ids,&exported_mem_ids,include_private).await?;
     tx.commit().await?;
 
     let snap = BrainSnapshot {
+        attachments,
         format: "brain_json".into(),
         version: "1.0".into(),
         exported_at: Utc::now(),

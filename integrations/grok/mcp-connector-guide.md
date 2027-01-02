@@ -28,7 +28,9 @@ If the client supports remote MCP, follow [Deployment and security](../../docs/d
 | OAuth authorization | Check the client and redirect URI on your Brain domain before choosing **Approve Access**. |
 | Static header, if supported | `Authorization: Bearer <key>` from **Agent Setup** → **Bearer API Key Manager** → **Create Key** |
 
-Copy the [Grok Custom Instructions](custom-instructions.md) into the client or system prompt. Keep credentials out of prompts. Verify the connection with a read before allowing writes. Brain exposes [all 12 MCP tools](../../docs/mcp-protocol.md#mcp-tools) through the same endpoint.
+Copy the [Grok Custom Instructions](custom-instructions.md) into the client or system prompt. Keep credentials out of prompts. Verify the connection with a read before allowing writes. Brain exposes [all 14 MCP tools](../../docs/mcp-protocol.md#mcp-tools) through the same endpoint.
+
+For the full [agent guide](SKILL.md), read `brain://guide` or request the `brain-loop` prompt if the client exposes these features. To check workspace access without changing code, ask Grok to select a machine with `workspace_list`, verify the snapshot with `workspace_sync_status` and run `code_graph_query` in `overview` mode. See [code analysis](../../docs/code-graph.md) for impact, source evidence and rename previews.
 
 ## 3. Continue a conversation
 

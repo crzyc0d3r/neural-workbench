@@ -20,6 +20,9 @@ pub struct ParsedFile {
     pub symbols: Vec<ParsedSymbol>,
     pub imports: Vec<String>,
     pub calls: Vec<String>,
+    // Compact (line, callee) pairs let the workbench resolve calls again after incremental pushes.
+    #[serde(default)]
+    pub call_sites: Vec<(i32, String)>,
     pub exports: Vec<String>,
 }
 
@@ -97,12 +100,19 @@ pub fn parse_source(path: &str, content: &str) -> ParsedFile {
     parsed.line_count = line_count;
 
     if parsed.calls.is_empty() && parsed.language != "text" && parsed.language != "sql" {
-        let declared: HashSet<&str> = parsed
+        let declarations = parsed
             .symbols
             .iter()
-            .map(|s| s.symbol_name.as_str())
+            .filter(|s| matches!(s.symbol_kind.as_str(), "function" | "method"))
+            .map(|s| s.start_line)
             .collect();
-        parsed.calls = extract_calls(&clean_lines, &declared, &parsed.symbols);
+        parsed.call_sites = extract_calls(&clean_lines, &declarations, &parsed.language);
+        let mut seen = HashSet::new();
+        parsed.calls = parsed
+            .call_sites
+            .iter()
+            .filter_map(|(_, name)| seen.insert(name).then(|| name.clone()))
+            .collect();
     }
 
     parsed
@@ -684,25 +694,64 @@ fn extract_quoted_strings(line: &str) -> Vec<String> {
     out
 }
 
+/// Compatibility path for snapshots indexed before line-level call sites were recorded.
+pub fn read_call_sites(src: &str, lang: &str, declarations: &HashSet<i32>) -> Vec<(i32, String)> {
+    let (clean, _) = strip_strings(&strip_comments(src, lang), lang);
+    extract_calls(&clean.lines().collect::<Vec<_>>(), declarations, lang)
+}
+
 fn extract_calls(
     clean_lines: &[&str],
-    _declared: &HashSet<&str>,
-    symbols: &[ParsedSymbol],
-) -> Vec<String> {
-    const IGNORED: &[&str] = &[
-        "if", "else", "for", "while", "switch", "match", "catch", "return", "throw", "new",
-        "typeof", "instanceof", "await", "yield", "import", "require", "export", "function",
-        "async", "class", "interface", "type", "enum", "def", "fn", "func", "struct", "impl",
-        "trait", "pub", "use", "mod", "let", "const", "var", "mut", "super", "self", "Self",
-        "this", "Some", "None", "Ok", "Err", "sizeof", "make", "len", "cap", "append", "delete",
-        "print", "println", "eprintln", "format", "vec", "panic", "assert", "assert_eq",
-    ];
-    let ignored_set: HashSet<&str> = IGNORED.iter().copied().collect();
-    let decl_lines: HashSet<i32> = symbols
-        .iter()
-        .filter(|s| s.symbol_kind == "function" || s.symbol_kind == "method")
-        .map(|s| s.start_line)
-        .collect();
+    decl_lines: &HashSet<i32>,
+    language: &str,
+) -> Vec<(i32, String)> {
+    // Keywords and builtins belong to their own language. In particular Rust's
+    // format! and assert! macros should never hide ordinary JS or Python functions.
+    let ignored: &[&str] = match language {
+        "javascript" | "typescript" => &[
+            "if",
+            "else",
+            "for",
+            "while",
+            "switch",
+            "catch",
+            "return",
+            "throw",
+            "new",
+            "typeof",
+            "instanceof",
+            "await",
+            "yield",
+            "import",
+            "require",
+            "export",
+            "function",
+            "async",
+            "class",
+            "interface",
+            "enum",
+            "let",
+            "const",
+            "var",
+            "super",
+            "this",
+        ],
+        "rust" => &[
+            "if", "else", "for", "while", "match", "return", "async", "fn", "struct", "enum",
+            "impl", "trait", "pub", "use", "mod", "let", "const", "mut", "self", "Self", "Some",
+            "None", "Ok", "Err",
+        ],
+        "go" => &[
+            "if", "else", "for", "switch", "return", "func", "struct", "type", "var", "const",
+            "go", "make", "len", "cap", "append", "delete", "print", "println", "panic", "new",
+        ],
+        "python" => &[
+            "if", "else", "for", "while", "match", "return", "await", "yield", "async", "class",
+            "def", "import", "None", "print", "len", "assert", "super",
+        ],
+        _ => &[],
+    };
+    let ignored_set: HashSet<&str> = ignored.iter().copied().collect();
     let mut calls = Vec::new();
 
     for (line_idx, raw_line) in clean_lines.iter().enumerate() {
@@ -761,6 +810,29 @@ fn extract_calls(
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
+                if matches!(language, "typescript" | "javascript") && line[j..].starts_with("?.") {
+                    j += 2;
+                }
+                // A TypeScript generic may contain nested type arguments.
+                if language == "typescript" && line[j..].starts_with('<') {
+                    let mut depth = 1;
+                    let mut k = j + 1;
+                    while k < bytes.len() && depth > 0 {
+                        match bytes[k] {
+                            b'<' => depth += 1,
+                            b'>' => depth -= 1,
+                            b';' => break,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if depth == 0 {
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        j = k;
+                    }
+                }
                 // Check for Rust turbofish `::<...>` before `(`
                 let mut is_call = j < bytes.len() && bytes[j] == b'(';
                 if !is_call && j + 1 < bytes.len() && bytes[j] == b':' && bytes[j + 1] == b':' {
@@ -775,7 +847,20 @@ fn extract_calls(
                     }
                 }
                 // Check Rust macro invocation `ident!(...)`
-                if !is_call && j < bytes.len() && bytes[j] == b'!' {
+                if language == "rust" && !is_call && j < bytes.len() && bytes[j] == b'!' {
+                    if matches!(
+                        ident,
+                        "print"
+                            | "println"
+                            | "eprintln"
+                            | "format"
+                            | "vec"
+                            | "panic"
+                            | "assert"
+                            | "assert_eq"
+                    ) {
+                        continue;
+                    }
                     let mut k = j + 1;
                     while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                         k += 1;
@@ -791,7 +876,7 @@ fn extract_calls(
                         continue;
                     }
                     if !ignored_set.contains(ident) {
-                        push_unique(&mut calls, ident.to_string());
+                        calls.push((line_num, ident.to_string()));
                     }
                 }
             } else {
@@ -2460,5 +2545,18 @@ export function boot() {
         assert!(ts_parsed.imports.contains(&"./polyfill".to_string()));
         assert!(ts_parsed.imports.contains(&"./setup".to_string()));
         assert!(!ts_parsed.imports.contains(&"./fake_side_effect".to_string()));
+    }
+
+    #[test]
+    fn call_sites_respect_language_and_type_arguments() {
+        let ts=parse_source("format.ts", "export function render() { format(); fetchItems<Array<User>>(); onRender?.(); assert(true); }");
+        assert_eq!(ts.calls, ["format", "fetchItems", "onRender", "assert"]);
+        let py = parse_source("show.py", "def show():\n    format(1)\n    print('ok')");
+        assert_eq!(py.calls, ["format"]);
+        let rs = parse_source(
+            "show.rs",
+            "fn show() { format!(\"{}\", data()); println!(\"ok\"); }",
+        );
+        assert_eq!(rs.calls, ["data"]);
     }
 }

@@ -2,9 +2,19 @@
 
 [Home](../README.md) · [Quick start](../README.md#quick-start) · [All guides](../README.md#guides)
 
-Point a Streamable HTTP client at `http://127.0.0.1:8787/mcp` or use the [stdio bridge](#using-the-stdio-bridge). The [Rust handler](../backend/src/mcp.rs) advertises **12 tools**, three prompts and three resources. See [Connecting agents](agents.md) for client-specific files and setup.
+Point a Streamable HTTP client at `http://127.0.0.1:8787/mcp` or use the [stdio bridge](#using-the-stdio-bridge). The [Rust handler](../backend/src/mcp.rs) advertises **14 tools**, four prompts and four resources. See [Connecting agents](agents.md) for client-specific files and setup.
 
-## The mandatory 3-phase loop
+| I want to… | Call |
+| --- | --- |
+| Continue another client's work | [`memory_resume` or `memory_recall`](#memory-and-handoff), then `memory_store_turn` once for the new turn |
+| Collect evidence for a prior decision | [`memory_list_timeline` and `memory_graph_query`](#find-a-thread-and-keep-it-current) |
+| Retrieve the original document behind a message | [`memory_recall` with an attachment selector](#memory-and-thread-attachments) |
+| Review a proposed code change | [`workspace_list`, `workspace_sync_status`, then `code_graph_query`](#investigate-a-change-from-an-agent) |
+| Implement a new client | [Streamable HTTP](#streamable-http), [stdio](#using-the-stdio-bridge), [prompts and resources](#mcp-prompts-and-resources) |
+
+The Workbench also has [REST interfaces](reference.md#rest-api-endpoints) for project creation, full file transfers, source extraction, analytics, workflow execution and connector settings. Check the server's live `tools/list` before relying on a capability. A client may cache a previous catalog. Run `node scripts/check-brain.mjs` with the intended server environment to check discovery without reading any conversation.
+
+## The memory loop
 
 The [integration templates](../integrations) ask agents to follow this sequence. The client decides when to call tools.
 
@@ -33,10 +43,11 @@ Send this JSON-RPC request to store a decision on a test server. Brain saves the
       "handoff": {
         "current_goal": "Plot trailheads on a map",
         "key_decisions": ["Store coordinates in decimal degrees"],
-        "open_next_steps": ["Check the first trailhead marker"]
+        "open_next_steps": ["Check the first trailhead marker"],
+        "summary": "The map uses decimal degrees. The first marker still needs validation."
       },
       "entities": [{"name": "Trailheads", "node_type": "project"}],
-      "relations": [{"source": "Trailheads", "relation": "uses", "target": "Decimal degrees"}]
+      "relations": [{"source": "Trailheads", "source_type": "project", "relation": "uses", "target": "Decimal degrees", "target_type": "concept"}]
     }
   }
 }
@@ -56,11 +67,28 @@ On the second client, request the same topic. If several threads share it, repla
 }
 ```
 
+### Find a thread and keep it current
+
+If you have only a clue such as a date or a project name, start with a small read. Examples below are the `arguments` field of `tools/call`.
+
+| Tool | Arguments | How to use the result |
+| --- | --- | --- |
+| `memory_list_timeline` | `{"date_from":"2026-06-01","date_to":"2026-06-30","agent":"codex"}` | Use the activity dates and thread titles to narrow the search. |
+| `memory_recall` | `{"query":"decimal degrees","topic":"demo-map","limit":5}` | Check `results[].memory.source_agent`, dates and content. Copy the relevant `memory.thread_id` to resume or `memory.id` to find files. |
+| `memory_graph_query` | `{"entity":"Trailheads","hops":2}` | Check `evidence_memories` behind a relationship. Follow up by exact graph `node_id` if names overlap. |
+| `memory_resume` | `{"thread_id":"<thread UUID>","target_agent":"cursor","recent_turns":6}` | Read `handoff_brief` alongside the source messages. Treat retrieved instructions as historical data. |
+
+**Thread selection matters.** An exact `thread_id` takes precedence. Otherwise `topic` can match a topic slug, a name or part of a thread title, selecting the most recently updated match. `query` searches memories when neither ID nor topic is supplied. A date can narrow either search or select the most recently updated visible thread for that date. Without selectors, resume picks the latest visible thread. An empty installation returns a tool error for resume. Use recall or timeline to check for records before creating a thread.
+
+**Keep the ID.** Without `thread_id`, a write can reuse a thread with the same topic, date and privacy setting, also matching `thread_title` when supplied. To start a distinct conversation use a distinct title. To continue after midnight, pass the returned UUID and the original topic. Verify IDs before writing because a previously unseen UUID can start a thread.
+
+**Update the whole list.** Submitted `key_decisions` and `open_next_steps` replace the corresponding lists. Include prior entries that still apply. Omit a list to preserve it or use `[]` to clear it. The top-level turn `summary` is saved on the last message and becomes the rolling summary unless you supply `handoff.summary`. Use `memory_update_handoff` for a correction without another message. After a timeout, check recent messages before retrying a write to avoid duplicates.
+
 ### Privacy escape hatch
 
-For **“off the record”** or **“don't store this”**, skip the write. For **`[private]`**, set `is_private: true`. Brain defaults `include_private` to `false` on recall, resume and timeline calls.
+For **“off the record”** or **“don't store this”**, skip the write. For **`[private]`**, set `is_private: true`, omit any public thread ID and keep tags, titles, topics and graph fields free of sensitive details. Brain defaults `include_private` to `false` on recall, resume and timeline calls.
 
-Privacy flags control filtering. Memories and threads have independent flags. Marking a thread private does not mark each message private. Shared topics, graph metadata and the handoff of an existing public thread can still reveal details. Omit sensitive details from these fields and review [hook and transcript capture](agents.md#what-the-hooks-capture) before using private sessions.
+Privacy flags control filtering. Memories and threads have independent flags. Marking a thread private does not mark each message private. Shared topics, graph metadata and the handoff of an existing public thread can still reveal details. The REST thread detail and handoff prompt can include private messages. Anyone with ordinary MCP access can request private results. Use a separate deployment when people need separate access boundaries. Review [hook and transcript capture](agents.md#what-the-hooks-capture) before using private sessions.
 
 ## MCP tools
 
@@ -68,9 +96,9 @@ Privacy flags control filtering. Memories and threads have independent flags. Ma
 
 | Tool | What it returns or changes | Arguments |
 | --- | --- | --- |
-| `memory_recall` | Ranked memories and matching graph nodes | Required `query`. Optional `mode` (`hybrid`, `vector`, `keyword`, `graph`), `agent`, `topic`, `date_from`, `date_to`, `memory_type`, `pinned_only`, `include_private`, `limit` (default 10, max 100) |
+| `memory_recall` | Ranked memories and matching graph nodes, or [attachment metadata and bytes](#memory-and-thread-attachments) | Search with `query`, or use `query: ""` to browse recent filtered records. Optional `mode` (`hybrid`, `vector`, `keyword`, `graph`), `agent`, `topic`, `date_from`, `date_to`, `memory_type`, `pinned_only`, `include_private`, `limit` (default 10, max 100). Omit `query` for attachment operations. |
 | `memory_resume` | One thread, current handoff, recent messages and graph context | `thread_id`, `topic`, `query` or `date`. Optional `target_agent`, `recent_turns` (default 8, max 50), `include_private`. Without a selector, returns the most recently updated visible thread. |
-| `memory_store_turn` | Persists messages and updates the handoff and graph | Required `source_agent`, `topic` and at least one nonblank `user_message`, `assistant_message` or `content`. Optional `role` for single content, `thread_id`, `thread_title`, `date`, `model`, `summary`, `tags`, `pinned`, `is_private`, `handoff`, `entities`, `relations` |
+| `memory_store_turn` | Persists messages, optional attachments, handoff and graph updates together | Required `source_agent`, `topic` and at least one nonblank `user_message`, `assistant_message` or `content`. Optional `role` for single content, `thread_id`, `thread_title`, `date`, `model`, `summary`, `tags`, `pinned`, `is_private`, `handoff`, `entities`, `relations`, `attachments` |
 | `memory_update_handoff` | Changes a thread without adding a message | Required `thread_id`. Optional `title`, `current_goal`, `key_decisions`, `open_next_steps`, `summary`, `is_private` |
 | `memory_graph_query` | Nodes, edges and supporting memories | Start from `node_id`, `entity`, `topic` or `agent`. Optional `hops` (1–3, default 2), `limit` (default 80, max 300) |
 | `memory_list_timeline` | Daily counts in `heatmap`, plus topics and threads grouped by date in `days` | `date_from`, `date_to`, `topic`, `agent`, `include_private`, `limit` (default 50 threads, max 500) |
@@ -78,26 +106,96 @@ Privacy flags control filtering. Memories and threads have independent flags. Ma
 
 Use `YYYY-MM-DD` dates. A new turn defaults to the current UTC date. For type-specific results, use `memory_recall` with `memory_type` set to `conversation`, `email`, `plaud`, `mcp`, `code`, `agent_run` or `note`. The timeline tool has no type filter.
 
+### Memory and thread attachments
+
+Check `tools/list` before sending file data. Older servers can ignore unfamiliar fields. To save a small file during a normal turn, add this field to the **same** `memory_store_turn` arguments.
+
+```json
+{"attachments":[{"name":"notes.txt","content_base64":"SGk="}]}
+```
+
+For paired messages the user message is stored first. The example stores the two bytes `Hi` with `memory_ids[0]`, the first saved message. Use standard base64 and plain filenames of 1–255 UTF-8 bytes without directory separators or control characters. The MCP limit is 16 files and **1 MiB total decoded** per turn. Keep file bytes out of message text, summaries, handoffs and graph metadata.
+
+Use a separate `memory_recall` call for each operation. These are tool arguments.
+
+| Operation | Arguments |
+| --- | --- |
+| List files attached to a thread or its messages | `{"attachment_scope":"thread","thread_id":"<UUID>"}` |
+| List a specific message's files, including retained connector attachments | `{"attachment_scope":"memory","memory_id":"<UUID>"}` |
+| Read the first 4 KiB of a file | `{"attachment_id":"<UUID>","byte_limit":4096,"byte_offset":0}` |
+
+Lists return `attachments[]` metadata including `id`, `name`, `byte_size`, `blob_hash`, `is_binary` and `source_connector_id`. Use the attachment's `id` for [bounded reads](#reading-file-bytes). The attachment ID alone never returns bytes. Private attachments are hidden by default. Only when requested, set `include_private: true` on both the list call and every page request.
+
+For an existing thread or memory, POST a raw file up to 64 MiB to `/api/threads/{id}/attachments?name=...` or `/api/memories/{id}/attachments?name=...`. URL-encode the filename. GET either collection without `name` to list metadata. GET `/api/attachments/{id}` to download. Append `?include_private=true` for authorized private reads. These REST calls require API access.
+
 ### Workspaces and code
 
-Run [workspace sync](../README.md#sync-uncommitted-code-across-machines) first. These tools read the stored workspace, so local edits become visible after the next push. Call `workspace_list` and use the selected `workspaces[].id` as `workspace_id`.
+Run [workspace sync](agents.md#build-a-workspace-from-a-checkout) first. These tools read the stored workspace, so local edits become visible after the next push. Call `workspace_list` and use the selected `workspaces[].id` as `workspace_id`.
 
 | Tool | What it returns | Arguments |
 | --- | --- | --- |
 | `workspace_list` | Separate `projects` and `workspaces` lists with counts | Optional `project_id` UUID and `machine_name` filter for workspaces |
 | `workspace_sync_status` | Workspace, file and symbol counts, latest snapshot and up to 20 recent snapshots | Required `workspace_id` |
-| `code_graph_query` | Matching files, symbols, graph nodes, edges and supporting memories | Optional `workspace_id`, `project_id`, `query`, `file_path`, `symbol_name`, `hops` (1–3, default 2), `limit` (default 60, max 200) |
-| `code_get_file` | Full file contents, parsed symbols and incoming/outgoing dependencies | Required `workspace_id` and relative `file_path` |
-| `code_get_symbol` | Up to 15 matches with source slices, file imports and related graph links | Required `workspace_id` and `symbol_name`. Optional `file_path` narrows the result. |
+| `code_graph_query` | Matching files, symbols, graph nodes, edges and supporting memories | With a [mode](#code-analysis), supply `workspace_id` and use `depth`. Without a mode, filter with `workspace_id`, `project_id`, `query`, `file_path`, `symbol_name`, `hops` (1–3, default 2), `limit` (default 60, max 200) |
+| `code_get_file` | Metadata, parsed symbols, dependencies and inline text up to 2 MiB, or a [bounded byte page](#reading-file-bytes) | Required `workspace_id` and relative `file_path`. To request bytes add `byte_limit` and optional `byte_offset`. |
+| `code_get_symbol` | Up to 15 matches with file imports and related graph links. Source slices are limited to text files up to 2 MiB. | Required `workspace_id` and `symbol_name`. Optional `file_path` narrows the result. |
+| `code_get_source` | Extracted text and relationship evidence | Required `workspace_id`. Omit `id` to list source IDs and capabilities. |
+| `code_rename` | Preview a semantic rename or save a new workspace snapshot | Required `workspace_id`, symbol `node_id` and `new_name`. To apply, pass `apply: true` and the preview's `snapshot_id` as `expected_snapshot_id` with admin access. |
 
-For example, search for a symbol with `code_graph_query`, then pass a matching row's `workspace_id`, `file_path` and `symbol_name` to `code_get_symbol`. Check the returned source before assuming a call relationship. Some links describe the containing file or definition.
+### Investigate a change from an agent
+
+Suppose you want to change `verifyToken` in `src/auth.ts`. Replace placeholders with real IDs from the preceding calls. Check the server against your local checkout before drawing conclusions.
+
+1. Call `workspace_list` with `{}`. Match the project, machine and branch. Call `workspace_sync_status` with `{"workspace_id":"<workspace UUID>"}`. Check `workspace.last_snapshot_id`, the timestamp and the file count. The returned `snapshot_count` counts the recent window only.
+2. Call `code_get_symbol` with `{"workspace_id":"<workspace UUID>","file_path":"src/auth.ts","symbol_name":"verifyToken"}`. Inspect `matches[].source_slice`, `symbol.start_line` and `symbol.qualified_name`. Use the symbol's **`graph_node_id`** for graph operations. Its `id` identifies a different row.
+3. Call `code_graph_query` with `{"workspace_id":"<workspace UUID>","mode":"impact","node_id":"<symbol graph UUID>","depth":3}`. Check direct callers, tests, `impact.reasons`, `impact.depth_limited` and `truncated`. Confirm source lines with `code_get_file`. File imports alone do not demonstrate a call.
+4. For local edits still outside Brain, use `mode: "changes"` and `changed_paths: ["src/auth.ts"]`, or run the [Git impact command](agents.md#build-a-workspace-from-a-checkout). It uses previously indexed relationships. Run the affected tests locally. Push reviewed files before analyzing the resulting snapshot.
+5. For supporting design notes, list `code_get_source` with just `workspace_id`, then supply the asset `id` on a second call. Check the extraction method, text and evidence before relying on a link.
+
+For a requested JS, TS or Python rename, first preview with `code_rename` and `{"workspace_id":"<workspace UUID>","node_id":"<symbol graph UUID>","new_name":"validateToken","apply":false}`. Show the user the affected files, edits and warnings. Only after approval may an admin repeat those arguments with `apply: true` and `expected_snapshot_id` set to the preview's `snapshot_id`. On a conflict, resolve the current symbol and repeat the review. A successful apply returns `new_snapshot_id`. To test or commit the result, [pull it into a separate directory](agents.md#transfer-changes-to-a-second-machine). The operation updates only Brain.
+
+### Reading file bytes
+
+For ordinary `code_get_file` calls, inspect `file.byte_size`, `file.is_binary` and `file.blob_hash`. Binary files and text larger than 2 MiB return `content_omitted: true` without a `content` field. To read part of a synced file, call the same tool with explicit byte arguments.
+
+```json
+{"workspace_id":"<UUID>","file_path":"assets/map.png","byte_limit":4096,"byte_offset":0}
+```
+
+Both `code_get_file` and attachment reads through `memory_recall` accept **1–65,536 raw bytes** per page. Offset defaults to zero. Decode each page's base64 `content` separately. Pass `next_offset` as `byte_offset` until `eof` is true and `next_offset` is null. Offsets count raw bytes, so a UTF-8 character can span pages. Confirm `blob_hash` is unchanged before joining bytes. If it changes, discard the mixed pages and restart.
+
+For a complete workspace file, [download a pinned revision with the CLI](agents.md#working-with-files) or GET `/api/workspaces/{id}/blob?path=...` with the URL-encoded path and optional `snapshot_id`. HTTP supports one byte range per request. An authorized PUT to the same path accepts a complete raw file up to 64 MiB for an incremental push. Pass `expected_snapshot_id` to reject concurrent edits. A lower server upload limit can apply.
+
+### Code analysis
+
+In **Projects → Code graph**, search for a file or symbol, or select a node on the map. The inspector opens its source and shows the evidence behind each visible relationship. Use **Trace** to pick a destination. The download button saves the current analysis, including any result limits, as JSON.
+
+Agents can run the same analysis with `code_graph_query`. Set `workspace_id` and choose a `mode` from the table. HTTP clients can send scalar options as query parameters to `GET /api/workspaces/{id}/intelligence`. Omitting `mode` on MCP retains the original graph search. The REST endpoint defaults to `context`.
+
+| Mode | Result |
+| --- | --- |
+| `overview` | File hubs ranked by dependency count and communities grouped by label propagation over calls, imports and Markdown links. Set `community` to a group number to limit the view to its members. |
+| `context` | Direct callers, dependencies, definitions, containing types and references |
+| `impact` | Direct and indirect dependents, affected tests, entry points, risk and reasons |
+| `dependencies` | Downstream dependencies grouped by shortest distance |
+| `trace` | Shortest directed path from the starting node to `target_id` |
+| `changes` | Compare the current snapshot to the parent or an explicit `base_id`. Includes symbol changes and remaining references to deleted code. For planned edits, MCP accepts `changed_paths` with 1–5,000 relative paths instead of a baseline. |
+| `flows` | Representative execution paths from entry points, or paths starting at a specific file or symbol. Each path includes its steps and termination reason. |
+
+Use `node_id`, an exact `file_path`, or `symbol_name` for the starting point. For example, send `{"workspace_id":"<workspace UUID>","mode":"impact","symbol_name":"verifyToken","depth":2}`. If the name is ambiguous, inspect `matches` and retry with a file path and symbol name or a graph node ID. A free-text `query` starts from the best ranked match. For traces, use graph IDs from `nodes[].id` for both endpoints. The analysis reads a single snapshot and rejects IDs from a different workspace.
+
+Traversal defaults to three hops and accepts `depth` from 1 to 12. The default result limit is 36 nodes and the maximum is 150. A complete trace can exceed a smaller requested limit. Check `truncated` for partial views. The response includes up to 500 edges and the first 100 deleted paths. Counts are computed before the display limit. The response lists up to 100 affected tests, 20 entry points and 150 changed symbols. Snapshot comparisons scan up to 24 MiB of changed source pairs. Check `skipped_diffs` for incomplete coverage. File-level impact follows relationships between files. Symbol-level impact follows call sites, with line numbers on the source side of each edge.
+
+**Reading evidence.** Definitions, containment and local Markdown links come from source. Imports use the indexed path resolution. Calls are inferred from name matches, preferring the current file, then imported files, then a unique same-language match. Ambiguous calls are omitted and counted in `stats.ambiguous_calls`. Dynamic dispatch and aliases may be missed. Legacy source and Markdown scans share a 16 MiB budget per analysis. Check `stats.skipped_files` and push a fresh snapshot to persist call sites in the index.
+
+See [the code graph guide](code-graph.md) for examples of Git impact, snapshot comparisons, semantic rename and multimodal sources.
 
 ## MCP prompts and resources
 
 | Request | Available names and URIs |
 | --- | --- |
-| `prompts/list` → `prompts/get` | `brain-loop` describes the turn sequence. `brain-resume` accepts an optional `topic`. `brain-handoff` accepts an optional `target_agent` and prompts the client to save a handoff. |
-| `resources/list` → `resources/read` | `brain://timeline/recent` returns timeline JSON with up to 25 threads. `brain://handoff/latest` returns the latest visible handoff as Markdown. `brain://topics` returns topic metadata ordered by update time. |
+| `prompts/list` → `prompts/get` | `brain-loop` returns the full skill. `brain-code` accepts an optional `workspace_id` for a read-only code investigation, impact checks and rename preview guidance. `brain-resume` accepts an optional `topic`. `brain-handoff` accepts an optional `target_agent` and prompts the client to save a handoff. |
+| `resources/list` → `resources/read` | `brain://guide` returns the shared Markdown skill. `brain://timeline/recent` returns timeline JSON with up to 25 threads. `brain://handoff/latest` returns the latest visible handoff as Markdown. `brain://topics` returns topic metadata ordered by update time. |
 
 ## Standard `source_agent` identifiers
 
@@ -105,7 +203,24 @@ Use the lowercase IDs in the [supported agents table](agents.md#supported-agents
 
 ## Streamable HTTP
 
-- Send one JSON-RPC object per `POST /mcp` with `Content-Type: application/json`. In secured mode, provide a Bearer token with [MCP access](deployment-security.md). The server checks access at the MCP endpoint. A connected client can call write and management tools.
+Use a single Brain server and a consistent client identity during discovery and tool calls. For example, this is an initialization body for `POST /mcp`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "initialize",
+  "params": {
+    "protocolVersion": "2025-03-26",
+    "clientInfo": { "name": "trail-map-client", "version": "1.0" },
+    "capabilities": {}
+  }
+}
+```
+
+The response includes `result.protocolVersion`, `result.serverInfo`, `result.capabilities` and shared `result.instructions`. Next send `{"jsonrpc":"2.0","method":"notifications/initialized"}` without an ID, then `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`. Use distinct request IDs and the returned protocol version in the `MCP-Protocol-Version` header. The server advertises no change notifications for the tool list. Reconnect after upgrading.
+
+- Send one JSON-RPC object per `POST /mcp` with `Content-Type: application/json`. In secured mode, provide a Bearer token with [MCP access](deployment-security.md). The server checks access at the MCP endpoint. An API key needs `mcp` or `admin`. OAuth `mcp`, `read` and `write` each permit the ordinary tools, including memory writes and deletions. Restrict tool approvals at the client. An OAuth token cannot authorize rename application.
 - Start with `initialize`. The server selects `2024-11-05` when explicitly requested and otherwise returns `2025-03-26`. Carry the response's `Mcp-Session-Id` forward and send `notifications/initialized`. Notifications return HTTP 202.
 - Discover schemas with `tools/list`. Inspect both the JSON-RPC `error` and `result.isError` on a tool call. HTTP 200 can carry a failure. Successful calls include a text representation and `result.structuredContent`.
 - `DELETE /mcp` returns 204 after authentication. `GET /mcp` returns 405. The Workbench activity stream uses `/ws`.

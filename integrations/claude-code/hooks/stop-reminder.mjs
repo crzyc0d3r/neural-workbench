@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Cross-platform Brain Memory turn-end / Stop hook + Automatic Fallback Ingester
- * (Claude Code, Codex, Grok CLI, Cursor, Gemini CLI).
+ * (Claude Code, Codex, Grok CLI, Cursor, Gemini CLI and Copilot).
  *
  * 1. Checks whether `memory_store_turn` was actually invoked as an MCP tool call on the
  *    completed turn (avoiding false positives from pre-turn reminder text) or whether the
@@ -17,13 +17,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { discovery, extractPromptText, extractSessionKey, isSubagent, privacy, runtimeAgent } from './user-prompt-submit.mjs';
 
 const MAX_CONTENT_CHARS = 16000;
 const TOPIC_COLORS = [
   '#6366f1', '#06b6d4', '#10b981', '#f59e0b', '#ec4899',
   '#8b5cf6', '#14b8a6', '#f97316', '#3b82f6', '#84cc16',
 ];
-const PRIVACY_RE = /off the record|\[private\]|don.?t store this|do not store|not stored in brain/i;
 const MCP_STORE_TOOL_RE =
   /"(?:tool_)?name"\s*:\s*"[^"]*memory_store_turn"|"recipient_name"\s*:\s*"[^"]*memory_store_turn"/;
 
@@ -220,6 +220,10 @@ function cleanText(text) {
       '',
     )
     .trim();
+  return s;
+}
+
+function limitContent(s) {
   if (s.length > MAX_CONTENT_CHARS) {
     s = `${s.slice(0, MAX_CONTENT_CHARS)}\n\n[...truncated during harvest...]`;
   }
@@ -290,19 +294,6 @@ function deriveSummary(text) {
   return flat.length > 220 ? `${flat.slice(0, 217)}...` : flat;
 }
 
-function extractSessionKey(obj, cwd) {
-  const raw =
-    obj.session_id ||
-    obj.sessionId ||
-    obj.conversation_id ||
-    obj.conversationId ||
-    obj.thread_id ||
-    obj.threadId ||
-    '';
-  if (typeof raw === 'string' && raw.trim()) return raw.trim();
-  return `cwd-${crypto.createHash('sha1').update(String(cwd || 'default')).digest('hex').slice(0, 12)}`;
-}
-
 function readPendingPrompt(agent, sessionKey) {
   try {
     const safeKey = sessionKey.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96);
@@ -340,6 +331,39 @@ function findCursorTranscriptById(conversationId) {
   return '';
 }
 
+// A later public Stop can replay the full transcript. Drop the entire private
+// exchange, including intermediate assistant replies, without renumbering later
+// messages (their deterministic IDs must still match the local harvester).
+function publicTranscript(session) {
+  const kept = [];
+  let start = 0;
+  let hidden = false;
+  for (const [index, message] of session.messages.entries()) {
+    if (message.role === 'user') {
+      start = kept.length;
+      hidden = false;
+    }
+    if (message.private || privacy(message.content)) {
+      hidden = true;
+      kept.length = start;
+    }
+    if (!hidden) kept.push({ ...message, content: limitContent(message.content), index });
+  }
+  if (kept.length !== session.messages.length) {
+    // Session summaries can paraphrase an omitted turn.
+    delete session.title;
+    delete session.recap;
+  }
+  return { ...session, messages: kept, isPrivateTurn: hidden };
+}
+
+// Some clients serialize tool arguments as JSON inside a JSON string.
+function markPrivateStore(messages, serializedCall) {
+  if (messages.length && /"is_private"\s*:\s*true/.test(serializedCall.replaceAll('\\"', '"'))) {
+    messages.at(-1).private = true;
+  }
+}
+
 function parseTranscriptFile(filePath, agent, defaultSessionId, defaultCwd) {
   if (!filePath || !fs.existsSync(filePath)) return null;
   let stat;
@@ -355,7 +379,6 @@ function parseTranscriptFile(filePath, agent, defaultSessionId, defaultCwd) {
   let sessionId = defaultSessionId || path.basename(filePath, path.extname(filePath));
   let cwd = defaultCwd || '';
   let storedThisTurn = false;
-  let isPrivateTurn = false;
   const messages = [];
 
   // 1. Gemini CLI JSON chat file
@@ -379,23 +402,24 @@ function parseTranscriptFile(filePath, agent, defaultSessionId, defaultCwd) {
           for (const tc of m.toolCalls) {
             if (typeof tc?.name === 'string' && tc.name.includes('memory_store_turn')) {
               calledStoreAfterLastUser = true;
+              markPrivateStore(messages, JSON.stringify(tc));
             }
           }
         }
         if (!role) continue;
-        const text = cleanText(extractBlocksText(m.content || m.text || ''));
+        const rawText = extractBlocksText(m.content || m.text || '');
+        const text = cleanText(rawText);
         if (!text) continue;
         messages.push({
           role,
+          private: privacy('', m),
           content: text,
           model: typeof m.model === 'string' ? m.model : '',
           created_at: safeIso(m.timestamp, stat.mtime),
         });
       }
       storedThisTurn = calledStoreAfterLastUser;
-      const lastTwo = messages.slice(-2).map((m) => m.content).join('\n');
-      isPrivateTurn = PRIVACY_RE.test(lastTwo);
-      return { sessionId, cwd, messages, storedThisTurn, isPrivateTurn };
+      return publicTranscript({ sessionId, cwd, messages, storedThisTurn });
     } catch {
       return null;
     }
@@ -436,6 +460,7 @@ function parseTranscriptFile(filePath, agent, defaultSessionId, defaultCwd) {
     // Detect actual MCP tool invocation of memory_store_turn
     if (MCP_STORE_TOOL_RE.test(line)) {
       calledStoreAfterLastUser = true;
+      markPrivateStore(messages, line);
     }
 
     // Codex JSONL schema
@@ -459,6 +484,7 @@ function parseTranscriptFile(filePath, agent, defaultSessionId, defaultCwd) {
       if (role === 'user') calledStoreAfterLastUser = false;
       messages.push({
         role,
+        private: privacy('', obj.payload),
         content: text,
         model: role === 'assistant' ? lastModel : '',
         created_at: safeIso(obj.timestamp, stat.mtime),
@@ -483,6 +509,7 @@ function parseTranscriptFile(filePath, agent, defaultSessionId, defaultCwd) {
       }
       messages.push({
         role: obj.type,
+        private: privacy('', obj),
         content: text,
         model: typeof obj.message.model === 'string' ? obj.message.model : '',
         created_at: safeIso(obj.timestamp, stat.mtime),
@@ -512,6 +539,7 @@ function parseTranscriptFile(filePath, agent, defaultSessionId, defaultCwd) {
       if (mtype === 'user') calledStoreAfterLastUser = false;
       messages.push({
         role: mtype,
+        private: privacy('', obj),
         content: text,
         model: typeof (msg.model || obj.model) === 'string' ? (msg.model || obj.model) : lastModel,
         created_at: safeIso(obj.timestamp, stat.mtime),
@@ -520,17 +548,14 @@ function parseTranscriptFile(filePath, agent, defaultSessionId, defaultCwd) {
   }
 
   storedThisTurn = calledStoreAfterLastUser;
-  const lastTwo = messages.slice(-2).map((m) => m.content).join('\n');
-  isPrivateTurn = PRIVACY_RE.test(lastTwo);
-  return {
+  return publicTranscript({
     sessionId,
     cwd,
     messages,
     title: String(grokSummary?.generated_title || grokSummary?.session_summary || '').trim(),
     recap: String(grokSummary?.last_recap || grokSummary?.last_turn_summary || '').trim(),
     storedThisTurn,
-    isPrivateTurn,
-  };
+  });
 }
 
 function updateInlineRollingSession(agent, sessionId, userText, assistantText, model, cwd) {
@@ -539,7 +564,7 @@ function updateInlineRollingSession(agent, sessionId, userText, assistantText, m
   const file = path.join(cacheDir, `inline-${agent}-${safeKey}.json`);
   let state = { sessionId, cwd, messages: [] };
   try {
-    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     if (fs.existsSync(file)) {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (Array.isArray(parsed?.messages)) state = parsed;
@@ -549,8 +574,8 @@ function updateInlineRollingSession(agent, sessionId, userText, assistantText, m
   }
 
   const nowIso = new Date().toISOString();
-  const cleanUser = cleanText(userText);
-  const cleanAsst = cleanText(assistantText);
+  const cleanUser = limitContent(cleanText(userText));
+  const cleanAsst = limitContent(cleanText(assistantText));
   if (!cleanUser && !cleanAsst) return null;
 
   const msgs = state.messages;
@@ -575,7 +600,7 @@ function updateInlineRollingSession(agent, sessionId, userText, assistantText, m
   state.cwd = cwd || state.cwd || '';
   state.messages = msgs.slice(-200);
   try {
-    fs.writeFileSync(file, JSON.stringify(state), 'utf8');
+    fs.writeFileSync(file, JSON.stringify(state), { encoding: 'utf8', mode: 0o600 });
   } catch {
     // ignore cache write failure
   }
@@ -628,7 +653,7 @@ function buildSingleSessionSnapshot(session, agent, host) {
   const summaryBasis = session.recap || lastAssistant?.content || firstUser?.content || title;
 
   const memories = session.messages.map((m, idx) => ({
-    id: detUuid(`memory:${threadId}:${idx}`),
+    id: detUuid(`memory:${threadId}:${m.index ?? idx}`),
     thread_id: threadId,
     topic_id: topicId,
     date_bucket: m.created_at.slice(0, 10),
@@ -637,7 +662,7 @@ function buildSingleSessionSnapshot(session, agent, host) {
     summary: idx === 0 ? deriveSummary(m.content) : '',
     source_agent: agent,
     model: m.model || '',
-    turn_index: idx,
+    turn_index: m.index ?? idx,
     token_count: Math.max(1, Math.ceil(m.content.length / 4)),
     pinned: false,
     is_private: false,
@@ -710,8 +735,6 @@ function buildSingleSessionSnapshot(session, agent, host) {
 }
 
 async function autoIngestFallback(obj, effectiveAgent, cliOpts) {
-  if (cliOpts.noIngest) return false;
-
   const cwd =
     (typeof obj.cwd === 'string' && obj.cwd) ||
     (Array.isArray(obj.workspace_roots) &&
@@ -721,7 +744,7 @@ async function autoIngestFallback(obj, effectiveAgent, cliOpts) {
 
   const sessionKey = extractSessionKey(obj, cwd);
   const pending = readPendingPrompt(effectiveAgent, sessionKey);
-  if (pending?.isPrivate) return false;
+  if (pending?.isPrivate || privacy(extractPromptText(obj), obj)) return true;
 
   const inlineUser =
     (typeof obj.prompt === 'string' && obj.prompt) ||
@@ -736,8 +759,8 @@ async function autoIngestFallback(obj, effectiveAgent, cliOpts) {
     (typeof obj.response === 'string' && obj.response) ||
     '';
 
-  if (PRIVACY_RE.test(inlineUser) || PRIVACY_RE.test(inlineAssistant)) {
-    return false;
+  if (privacy(inlineUser) || privacy(inlineAssistant)) {
+    return true;
   }
 
   let transcriptPath =
@@ -762,6 +785,7 @@ async function autoIngestFallback(obj, effectiveAgent, cliOpts) {
     }
   }
 
+  if (cliOpts.noIngest) return false;
   if (!parsed || !Array.isArray(parsed.messages) || parsed.messages.length === 0) {
     if (inlineUser && inlineAssistant) {
       parsed = updateInlineRollingSession(
@@ -794,6 +818,7 @@ async function autoIngestFallback(obj, effectiveAgent, cliOpts) {
   try {
     const res = await fetch(`${baseUrl}/api/restore`, {
       method: 'POST',
+      redirect: 'error',
       headers,
       body: JSON.stringify(snapshot),
       signal: AbortSignal.timeout(2500),
@@ -815,16 +840,12 @@ process.stdin.on('data', (chunk) => {
 process.stdin.on('end', async () => {
   let obj = {};
   try {
-    obj = JSON.parse(payload || '{}');
+    obj = JSON.parse(payload || '{}') || {};
   } catch {
     obj = {};
   }
 
-  const isGrokRuntime =
-    configuredAgent === 'grok' ||
-    typeof obj.hookEventName === 'string' ||
-    Boolean(process.env.GROK_HOOK_EVENT);
-  const effectiveAgent = isGrokRuntime ? 'grok' : configuredAgent;
+  const effectiveAgent = runtimeAgent(configuredAgent, obj);
 
   const emitCleanExit = (code = 0) => {
     if (effectiveAgent === 'gemini-cli' || effectiveAgent === 'cursor' || effectiveAgent === 'copilot') {
@@ -837,8 +858,7 @@ process.stdin.on('end', async () => {
   if (
     obj.stop_hook_active === true ||
     obj.stopHookActive === true ||
-    Boolean(obj.subagentType) ||
-    obj.is_subagent === true ||
+    isSubagent(obj) ||
     (typeof obj.reason === 'string' &&
       !['end_turn', 'complete', 'completed', 'stop'].includes(obj.reason))
   ) {
@@ -854,7 +874,7 @@ process.stdin.on('end', async () => {
 
   // Grok CLI, Cursor, Gemini CLI & Copilot CLI: allow stop cleanly without invalid decision keys
   if (
-    isGrokRuntime ||
+    effectiveAgent === 'grok' ||
     effectiveAgent === 'cursor' ||
     effectiveAgent === 'gemini-cli' ||
     effectiveAgent === 'copilot' ||
@@ -871,7 +891,11 @@ process.stdin.on('end', async () => {
   process.stdout.write(
     JSON.stringify({
       decision: 'approve',
-      systemMessage: `[Brain Memory Check — brain-memory skill] If this turn contained substantive work (and was not off-the-record), ensure memory_store_turn was called with source_agent="${effectiveAgent}", updated handoff state, and extracted entities/relations so other agents can resume seamlessly.`,
+      systemMessage: [
+        `[Brain Memory Check — brain-memory skill] If this turn was public and substantive, check that memory_store_turn ran with source_agent="${effectiveAgent}", updated handoff, entities and relations. Skip off-the-record turns and keep private turns private.`,
+        'Use memory_resume or memory_recall to recover context on the next turn.',
+        discovery,
+      ].join('\n'),
     }) + '\n',
   );
 });

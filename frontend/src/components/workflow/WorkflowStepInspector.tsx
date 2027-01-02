@@ -900,6 +900,8 @@ const BRAIN_MCP_TOOLS = [
   'code_graph_query',
   'code_get_file',
   'code_get_symbol',
+  'code_get_source',
+  'code_rename',
 ];
 
 function collectAncestors(key: string, edges: WorkflowEdgeSpec[], nodes: WorkflowNodeSpec[]): { direct: string[]; transitive: string[] } {
@@ -1789,14 +1791,16 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
             </Field>
           </Section>
         );
-      case 'graph_query':
+      case 'graph_query': {
+        const hops = Math.min(3, Math.max(1, n('hops', 1)));
+        const resultLimit = (value: number) => Math.min(100, Math.max(1, value));
         return (
           <Section title="Brain Graph Query" icon={Network} accent={color}>
             <Field label="Query">
               <BindableText value={s('query') || s('q')} onChange={(v) => set({ query: v })} placeholder="authentication flow" />
             </Field>
-            <Field label={`Hops · ${n('hops', 2)}`}>
-              <input type="range" min={1} max={4} value={n('hops', 2)} onChange={(e) => set({ hops: Number(e.target.value) })} className="w-full accent-[var(--accent)]" />
+            <Field label={`Hops · ${hops}`}>
+              <input type="range" min={1} max={3} value={hops} onChange={(e) => set({ hops: Number(e.target.value) })} className="w-full accent-[var(--accent)]" />
             </Field>
             <div className="grid grid-cols-2 gap-2">
               <Field label="File filter">
@@ -1807,10 +1811,11 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               </Field>
             </div>
             <Field label="Limit">
-              <input type="number" min={1} className={FIELD_INPUT} value={n('limit', 25)} onChange={(e) => set({ limit: Number(e.target.value) || 25 })} />
+              <input type="number" min={1} max={100} className={FIELD_INPUT} value={resultLimit(n('limit', 25))} onChange={(e) => set({ limit: resultLimit(Number(e.target.value) || 25) })} />
             </Field>
           </Section>
         );
+      }
       case 'store_memory':
         return (
           <Section title="Store to Brain Memory" icon={Save} accent={color}>

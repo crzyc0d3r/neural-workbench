@@ -15,7 +15,26 @@ RUN if [ -f pnpm-lock.yaml ]; then \
     fi
 
 COPY frontend/ ./
-RUN pnpm build
+COPY integrations/ /app/integrations/
+COPY scripts/ /app/scripts/
+RUN pnpm build \
+    && mkdir -p /app/rename \
+    && cp node_modules/typescript/lib/typescript.js node_modules/typescript/LICENSE.txt \
+          node_modules/typescript/ThirdPartyNoticeText.txt /app/rename/
+
+# Keep compilation and the runtime separate. Audio and video stay on the Brain host.
+FROM ubuntu:24.04 AS speech-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates cmake curl g++ make \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /speech
+RUN curl -fsSL --retry 3 -o source.tar.gz https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.2 \
+    && echo 'bcee25589bb8052d9e155369f6759a05729a2022d2a8085c1aa4345108523077  source.tar.gz' | sha256sum -c - \
+    && tar -xzf source.tar.gz --strip-components=1 \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DGGML_NATIVE=OFF \
+    && cmake --build build --target whisper-cli --parallel 4
+RUN curl -fsSL --retry 3 -o ggml-tiny.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin \
+    && echo '921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f  ggml-tiny.en.bin' | sha256sum -c -
 
 # =============================================================================
 # Stage 2: Build Rust Backend with Automatic CUDA + CPU Support (amd64 & arm64)
@@ -56,6 +75,7 @@ RUN mkdir -p src \
 
 # Build actual backend binary
 COPY backend/ ./
+COPY integrations/agent-instructions.md integrations/universal-skill.md /app/integrations/
 RUN touch src/main.rs \
     && cargo build --release --features cuda --bin brain-server \
     && mkdir -p /app/out/lib \
@@ -75,20 +95,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     curl \
     sqlite3 \
-    python3-minimal \
+    poppler-utils \
+    tesseract-ocr \
+    tesseract-ocr-eng \
+    ffmpeg \
+    util-linux \
+    python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 RUN mkdir -p /app/static /app/models
+
+COPY --from=speech-builder /speech/build/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=speech-builder /speech/ggml-tiny.en.bin /app/speech/ggml-tiny.en.bin
+COPY --from=speech-builder /speech/LICENSE /app/speech/whisper.cpp-LICENSE
+ENV BRAIN_WHISPER_MODEL=/app/speech/ggml-tiny.en.bin
 
 COPY --from=backend-builder /app/out/brain-server /usr/local/bin/brain-server
 COPY --from=backend-builder /app/out/lib/ /usr/local/lib/
 RUN ldconfig
 
 COPY --from=frontend-builder /app/frontend/dist /app/static
+COPY --from=frontend-builder /usr/local/bin/node /usr/local/bin/node
+COPY --from=frontend-builder /app/rename /app/rename
 COPY scripts/harvest-local.mjs /app/static/harvest.mjs
 
 ENV STATIC_DIR=/app/static \
+    BRAIN_TYPESCRIPT_LIB=/app/rename/typescript.js \
     FASTEMBED_CACHE_DIR=/app/models \
     EMBEDDING_DEVICE=auto \
     BRAIN_PORT=8787 \

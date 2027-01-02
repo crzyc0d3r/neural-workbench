@@ -241,6 +241,18 @@ export interface TimelineResponse {
   days: TimelineDay[];
 }
 
+export interface AttachmentDto {
+  id: string;
+  thread_id: string;
+  memory_id: string | null;
+  name: string;
+  byte_size: number;
+  blob_hash: string;
+  is_binary: boolean;
+  created_at: string;
+  source_connector_id: string | null;
+}
+
 export interface ThreadDetailResponse {
   thread: ThreadDto;
   topic?: TopicDto | null;
@@ -317,7 +329,62 @@ export interface AnalyticsTopTopic {
   threads: number;
 }
 
+export interface RequestCounts {
+  requests: number;
+  errors: number;
+  elapsed_ms: number;
+}
+
+export interface OperationsSnapshot {
+  sampled_at: string;
+  instance: string;
+  resident_bytes: number | null;
+  parallelism: number | null;
+  threads: number | null;
+  uptime: number;
+  version: string;
+  listeners: number;
+  active: number;
+  pool: { size: number; idle: number; max: number };
+  traffic: {
+    sequence: number;
+    minutes: (RequestCounts & { minute: number })[];
+    recent: ActivityEventDto[];
+    operations: Record<string, RequestCounts>;
+  };
+  database: {
+    connected: boolean;
+    latency_ms: number;
+    stats?: {
+      version: string;
+      bytes: number;
+      sessions: number;
+      server_connections: number;
+      max_connections: number;
+      blocked: number;
+      cache_pct: number | null;
+      commits: number;
+      rollbacks: number;
+      deadlocks: number;
+      temp_bytes: number;
+      blob_storage_bytes?: number;
+      stats_reset: string | null;
+      uptime: number;
+      vector: string | null;
+      vectorscale: string | null;
+      indexes: string[] | null;
+    } | null;
+  };
+}
+
 export interface AnalyticsResponse {
+  workload?: {
+    projects: number; workspaces: number; files: number; symbols: number; snapshots: number;
+    workflows: number; schedules: number; running: number; runs: number; failed_runs: number;
+    connectors: number; enabled: number; errors: number; ingested: number;
+    ready_nodes: number; pending_nodes: number; failed_nodes: number;
+  };
+  enrichment?: string;
   totals: {
     memories?: number;
     threads?: number;
@@ -447,6 +514,30 @@ export interface WorkspaceSnapshotDto {
   created_at: string;
 }
 
+export interface SnapshotChange {
+  path: string;
+  kind: 'added' | 'modified' | 'deleted';
+}
+
+export interface SnapshotComparison {
+  base_id: string | null;
+  snapshot_id: string;
+  changes: SnapshotChange[];
+}
+
+interface SnapshotVersion {
+  content: string | null;
+  is_binary: boolean;
+  content_omitted: boolean;
+  byte_size: number;
+}
+
+export interface SnapshotFilePair {
+  path: string;
+  before: SnapshotVersion | null;
+  after: SnapshotVersion | null;
+}
+
 export interface WorkspaceFileDto {
   id: string;
   workspace_id: string;
@@ -454,6 +545,8 @@ export interface WorkspaceFileDto {
   snapshot_id?: string | null;
   file_path: string;
   blob_hash: string;
+  byte_size: number;
+  is_binary: boolean;
   language: string;
   change_kind: string;
   is_deleted: boolean;
@@ -552,6 +645,8 @@ export interface SyncWorkspaceResponse {
 
 export interface CodeFileResponse {
   file: WorkspaceFileDto;
+  is_binary?: boolean;
+  content_omitted: boolean;
   content: string;
   symbols: CodeSymbolDto[];
   outgoing_dependencies: GraphEdgeDto[];
@@ -845,17 +940,32 @@ export interface ScheduledTaskDto {
 // R4: Ingestion Connectors & Typed Memory Ingestion
 // =============================================================================
 
+export interface ConnectorDefinition {
+  connector_type: string;
+  label: string;
+  category: string;
+  description: string;
+  default_topic: string;
+  mode: 'sync' | 'push';
+  fields: {
+    key: string;
+    label: string;
+    kind: 'text' | 'url' | 'password' | 'number' | 'json' | 'boolean';
+    placeholder: string;
+    required: boolean;
+  }[];
+}
+
+export interface ConnectorInventory {
+  connectors: IngestionConnectorDto[];
+  catalog: ConnectorDefinition[];
+  oauth_defaults?: ConnectorOAuthDefaultsDto;
+}
+
 export interface IngestionConnectorDto {
   id: string;
   name: string;
-  connector_type:
-    | 'email_m365'
-    | 'email_imap'
-    | 'email_gmail'
-    | 'email_mbox'
-    | 'plaud'
-    | 'mcp_source'
-    | string;
+  connector_type: string;
   topic_slug: string;
   config: Record<string, unknown>;
   enabled: boolean;

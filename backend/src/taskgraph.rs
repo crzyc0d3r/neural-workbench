@@ -710,8 +710,7 @@ fn validate_safe_rel_path(raw: &str) -> AppResult<PathBuf> {
 #[derive(sqlx::FromRow)]
 struct MaterializedFileRow {
     file_path: String,
-    content: String,
-    is_binary: bool,
+    content: Vec<u8>,
 }
 
 async fn resolve_working_dir(
@@ -765,19 +764,22 @@ async fn resolve_working_dir(
             cleanup_temp: true,
         };
 
-        let files = sqlx::query_as::<_, MaterializedFileRow>(
+        // Keep peak memory bounded even when a workspace contains many assets.
+        let mut files = sqlx::query_as::<_, MaterializedFileRow>(
             r#"
-            SELECT wf.file_path, cb.content, cb.is_binary
+            SELECT wf.file_path, COALESCE(cb.binary_data,
+              CASE WHEN cb.is_binary THEN decode(btrim(cb.content),'base64')
+                   ELSE convert_to(cb.content,'UTF8') END) AS content
             FROM workspace_files wf
             JOIN code_blobs cb ON cb.hash = wf.blob_hash
             WHERE wf.workspace_id = $1 AND wf.is_deleted = false
             "#,
         )
         .bind(ws_id)
-        .fetch_all(pool)
-        .await?;
+        .fetch(pool);
 
-        for f in files {
+        while let Some(result) = files.next().await {
+            let f = result?;
             let rel = match validate_safe_rel_path(&f.file_path) {
                 Ok(r) => r,
                 Err(_) => continue,
@@ -788,20 +790,9 @@ async fn resolve_working_dir(
                     .await
                     .map_err(|e| AppError::Internal(format!("Failed creating dir: {e}")))?;
             }
-            if f.is_binary {
-                if let Ok(bytes) = base64::Engine::decode(
-                    &base64::engine::general_purpose::STANDARD,
-                    f.content.trim(),
-                ) {
-                    tokio::fs::write(&target, bytes)
-                        .await
-                        .map_err(|e| AppError::Internal(format!("Failed writing file: {e}")))?;
-                }
-            } else {
-                tokio::fs::write(&target, f.content.as_bytes())
-                    .await
-                    .map_err(|e| AppError::Internal(format!("Failed writing file: {e}")))?;
-            }
+            tokio::fs::write(&target, &f.content)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed writing file: {e}")))?;
         }
 
         return Ok(guard);
@@ -1061,10 +1052,10 @@ async fn execute_graph_query_node(
     // 2. Query workspace_files + code_blobs from Postgres
     let mut files = sqlx::query_as::<_, GraphFileRow>(
         r#"
-        SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, cb.content
+        SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, left(cb.content,65536) AS content
         FROM workspace_files wf
         JOIN code_blobs cb ON cb.hash = wf.blob_hash
-        WHERE wf.is_deleted = false
+        WHERE wf.is_deleted = false AND NOT cb.is_binary AND cb.byte_size <= 2097152
           AND ($1::uuid IS NULL OR wf.workspace_id = $1)
           AND ($2::uuid IS NULL OR wf.project_id = $2)
           AND ($3::text IS NULL OR wf.file_path ILIKE $3 ESCAPE '\')
@@ -1084,10 +1075,10 @@ async fn execute_graph_query_node(
     if files.is_empty() && primary_like.is_some() {
         files = sqlx::query_as::<_, GraphFileRow>(
             r#"
-            SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, cb.content
+            SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, left(cb.content,65536) AS content
             FROM workspace_files wf
             JOIN code_blobs cb ON cb.hash = wf.blob_hash
-            WHERE wf.is_deleted = false
+            WHERE wf.is_deleted = false AND NOT cb.is_binary AND cb.byte_size <= 2097152
               AND ($1::uuid IS NULL OR wf.workspace_id = $1)
               AND ($2::uuid IS NULL OR wf.project_id = $2)
               AND ($3::text IS NULL OR wf.file_path ILIKE $3 ESCAPE '\')
@@ -1303,10 +1294,10 @@ async fn gather_graph_context(
     if !requested_paths.is_empty() && (ws_id.is_some() || proj_id.is_some()) {
         let exact_files = sqlx::query_as::<_, GraphFileRow>(
             r#"
-            SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, cb.content
+            SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, left(cb.content,65536) AS content
             FROM workspace_files wf
             JOIN code_blobs cb ON cb.hash = wf.blob_hash
-            WHERE wf.is_deleted = false
+            WHERE wf.is_deleted = false AND NOT cb.is_binary AND cb.byte_size <= 2097152
               AND ($1::uuid IS NULL OR wf.workspace_id = $1)
               AND ($2::uuid IS NULL OR wf.project_id = $2)
               AND wf.file_path = ANY($3)
@@ -1335,10 +1326,10 @@ async fn gather_graph_context(
 
         let kw_files = sqlx::query_as::<_, GraphFileRow>(
             r#"
-            SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, cb.content
+            SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, left(cb.content,65536) AS content
             FROM workspace_files wf
             JOIN code_blobs cb ON cb.hash = wf.blob_hash
-            WHERE wf.is_deleted = false
+            WHERE wf.is_deleted = false AND NOT cb.is_binary AND cb.byte_size <= 2097152
               AND ($1::uuid IS NULL OR wf.workspace_id = $1)
               AND ($2::uuid IS NULL OR wf.project_id = $2)
               AND ($3::text IS NULL OR wf.file_path ILIKE $3 ESCAPE '\' OR cb.content ILIKE $3 ESCAPE '\')
@@ -1361,10 +1352,10 @@ async fn gather_graph_context(
         if retrieved_files.is_empty() && first_like.is_some() {
             let all_ws_files = sqlx::query_as::<_, GraphFileRow>(
                 r#"
-                SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, cb.content
+                SELECT wf.id, wf.file_path, wf.language, wf.line_count, wf.graph_node_id, left(cb.content,65536) AS content
                 FROM workspace_files wf
                 JOIN code_blobs cb ON cb.hash = wf.blob_hash
-                WHERE wf.is_deleted = false
+                WHERE wf.is_deleted = false AND NOT cb.is_binary AND cb.byte_size <= 2097152
                   AND ($1::uuid IS NULL OR wf.workspace_id = $1)
                   AND ($2::uuid IS NULL OR wf.project_id = $2)
                 ORDER BY wf.updated_at DESC
@@ -2513,6 +2504,7 @@ async fn execute_store_memory_node(
     let res = store_turn(
         state,
         StoreTurnInput {
+            attachments: vec![],
             source_agent,
             topic,
             user_message: None,

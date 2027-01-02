@@ -1,460 +1,418 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  Database,
-  MessagesSquare,
-  Network,
-  GitBranch,
-  Cpu,
-  RefreshCw,
-  Radio,
-  Folder,
-  Loader2,
+  Activity, ArrowUpRight, ChevronRight, CircleAlert, Clock3, Cpu, Database,
+  FolderGit2, HardDrive, Layers, MessagesSquare, Network, Pause, Play,
+  Plug, Radio, RefreshCw, Server, Workflow, type LucideIcon,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { formatNumber, formatRelativeTime, getAgentMeta } from '../lib/agents';
-import type { ActivityEventDto, AnalyticsResponse, StatusResponse } from '../types/api';
+import { formatDateTime, formatNumber, getAgentMeta } from '../lib/agents';
+import { trafficWindow } from '../lib/traffic';
+import type { ActivityEventDto, AnalyticsResponse, OperationsSnapshot } from '../types/api';
 import type { WsStatus } from '../hooks/useBrainSocket';
-import { AgentBadge } from '../components/AgentBadge';
+import './analytics.css';
 
-export interface AnalyticsViewProps {
-  refreshSignal: number;
+interface Props {
   liveEvents: ActivityEventDto[];
   wsStatus: WsStatus;
-  onNotify: (kind: 'success' | 'error' | 'info', message: string) => void;
 }
 
-export function AnalyticsView({
-  refreshSignal,
-  liveEvents,
-  wsStatus,
-  onNotify,
-}: AnalyticsViewProps) {
-  const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
-  const [status, setStatus] = useState<StatusResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
+const tabs = ['Overview', 'MCP traffic', 'Infrastructure', 'Memory'] as const;
+type Tab = typeof tabs[number];
+const num = (n?: number | null) => n == null ? '—' : n.toLocaleString();
+const ms = (n: number) => n >= 1000 ? (n / 1000).toFixed(2) + ' s' : n.toFixed(1) + ' ms';
+const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour12: false });
+const size = (n: number) => {
+  const scale = Math.min(4, Math.floor(Math.log(Math.max(1, n)) / Math.log(1024)));
+  return (n / 1024 ** scale).toFixed(scale ? 1 : 0) + [' B', ' KiB', ' MiB', ' GiB', ' TiB'][scale];
+};
+function uptime(seconds: number) {
+  const mins = Math.floor(seconds / 60);
+  if (mins < 1) return seconds + 's';
+  if (mins < 60) return mins + 'm';
+  if (mins < 1440) return Math.floor(mins / 60) + 'h ' + mins % 60 + 'm';
+  return Math.floor(mins / 1440) + 'd ' + Math.floor(mins / 60) % 24 + 'h';
+}
 
-  const fetchAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [an, st] = await Promise.all([api.getAnalytics(), api.getStatus()]);
-      setAnalytics(an);
-      setStatus(st);
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Failed to load analytics');
-    } finally {
-      setLoading(false);
-    }
-  }, [onNotify]);
-
+// Poll the inexpensive probe independently of memory and workspace aggregates.
+// A failed refresh keeps the last sample visible, with its age and an explicit warning.
+function useSample<T>(get: () => Promise<T>, interval: number, signal: number) {
+  const [sample, setSample] = useState<T>();
+  const [error, setError] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const pending = useRef<Promise<T> | null>(null);
   useEffect(() => {
-    void fetchAll();
-  }, [fetchAll, refreshSignal]);
-
-  // Merge live WS events with server recent_activity (deduplicated)
-  const mergedActivity = useMemo(() => {
-    const combined = [...liveEvents, ...(analytics?.recent_activity || [])];
-    const seen = new Set<string>();
-    const out: ActivityEventDto[] = [];
-    for (const ev of combined) {
-      const key =
-        ev.id !== undefined ? `id:${ev.id}` : `${ev.event_type}:${ev.created_at}:${ev.summary}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(ev);
-      if (out.length >= 40) break;
+    let active = true;
+    async function read() {
+      setBusy(true);
+      const flight = pending.current ??= get();
+      try {
+        const next = await flight;
+        if (active) { setSample(next); setError(false); }
+      } catch {
+        if (active) setError(true);
+      } finally {
+        if (flight === pending.current) pending.current = null;
+        if (active) setBusy(false);
+      }
     }
-    return out;
-  }, [liveEvents, analytics]);
+    void read();
+    const timer = window.setInterval(() => { if (!document.hidden && !pending.current) void read(); }, interval);
+    const resume = () => { if (!document.hidden) void read(); };
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [get, interval, signal]);
+  return { sample, error, busy };
+}
 
-  const totalMemories = status?.counts.memories ?? analytics?.totals.memories ?? 0;
-  const totalThreads = status?.counts.threads ?? analytics?.totals.threads ?? 0;
-  const totalNodes = status?.counts.nodes ?? analytics?.totals.nodes ?? 0;
-  const totalEdges = status?.counts.edges ?? analytics?.totals.edges ?? 0;
-  const readyEmb =
-    status?.queue.ready_memories ??
-    analytics?.embedding_health?.ready_memories ??
-    analytics?.embedding_health?.ready ??
-    0;
-  const pendingEmb =
-    (status?.queue.pending_memories ??
-      analytics?.embedding_health?.pending_memories ??
-      analytics?.embedding_health?.pending ??
-      0) + (status?.queue.pending_nodes ?? analytics?.embedding_health?.pending_nodes ?? 0);
+function Metric({ icon: Icon, label, value, detail, alert = false }: {
+  icon: LucideIcon; label: string; value: ReactNode; detail: string; alert?: boolean;
+}) {
+  return <div className="metric">
+    <span><Icon size={15} />{label}</span>
+    <strong className={alert ? 'danger' : ''}>{value}</strong>
+    <small>{detail}</small>
+  </div>;
+}
 
-  const byAgent = analytics?.by_agent || [];
-  const maxAgentTurns = Math.max(1, ...byAgent.map((a) => a.turns || 0));
+type Row = [string, ReactNode];
+function Details({ rows }: { rows: Row[] }) {
+  return <dl className="details">{rows.map(([label, value]) =>
+    <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>
+  )}</dl>;
+}
 
-  const byDate = (analytics?.by_date || []).slice(-30);
-  const maxDailyTurns = Math.max(1, ...byDate.map((d) => d.turns || 0));
+function Panel({ title, icon: Icon, children, action }: {
+  title: string; icon?: LucideIcon; children: ReactNode; action?: ReactNode;
+}) {
+  return <section className="ui-card monitor-panel">
+    <header><h2>{Icon && <Icon size={16} />}{title}</h2>{action}</header>
+    {children}
+  </section>;
+}
 
-  const topTopics = analytics?.top_topics || [];
-  const maxTopicTurns = Math.max(1, ...topTopics.map((t) => t.turns || 0));
+function Empty({ children }: { children: ReactNode }) {
+  return <p className="monitor-empty">{children}</p>;
+}
 
-  const sparklinePoints = useMemo(() => {
-    if (byDate.length === 0) return '';
-    const w = 600;
-    const h = 150;
-    const step = w / Math.max(byDate.length, 1);
-    return byDate
-      .map((d, i) => {
-        const x = i * step + step / 2;
-        const y = h - 10 - (d.turns / maxDailyTurns) * (h - 24);
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
-  }, [byDate, maxDailyTurns]);
+type Point = { label: string; value: number; errors?: number };
+function Plot({ points, unit, empty, bars = false }: {
+  points: Point[]; unit: string; empty: string; bars?: boolean;
+}) {
+  const id = useId();
+  const [hover, setHover] = useState<number | null>(null);
+  const high = Math.max(0, ...points.map(p => p.value));
+  if (!high) return <div className="plot-empty"><Activity size={26} /><span>{empty}</span></div>;
+  const step = Math.max(1, 10 ** Math.floor(Math.log10(high / 4)));
+  const max = Math.ceil(high / step / 4) * step * 4;
+  const x = (i: number) => (i + (bars ? .5 : 0)) * 600 / Math.max(1, points.length - (bars ? 0 : 1));
+  const y = (v: number) => 160 - v * 160 / max;
+  const line = points.map((p, i) => x(i) + ',' + y(p.value)).join(' ');
+  const current = hover === null ? undefined : points[hover];
+  const tickCount = Math.min(5, points.length);
+  return <div className="plot" role="img" aria-label={unit + ' from ' + points[0].label + ' to ' + points.at(-1)?.label + ', peak ' + high}>
+    {[0, 1, 2, 3, 4].map(t =>
+      <div className="guide" key={t} style={{ bottom: t * 25 + '%' }}><span>{formatNumber(max * t / 4)}</span></div>
+    )}
+    <svg viewBox="0 0 600 160" preserveAspectRatio="none" aria-hidden>
+      <defs><linearGradient id={id} x1="0" x2="0" y1="0" y2="1">
+        <stop offset="0%" stopColor="var(--accent)" stopOpacity=".26" />
+        <stop offset="100%" stopColor="var(--accent)" stopOpacity=".02" />
+      </linearGradient></defs>
+      {bars ? points.map((p, i) => {
+        const w = Math.min(42, 440 / points.length);
+        return <rect key={i} x={x(i) - w / 2} y={y(p.value)} width={w} height={160 - y(p.value)}
+          rx="2" fill="var(--accent)" opacity={hover === null || i === hover ? .92 : .5} />;
+      }) : <>
+        <polygon points={'0,160 ' + line + ' 600,160'} fill={'url(#' + id + ')'} />
+        <polyline points={line} fill="none" stroke="var(--accent)" strokeWidth="2.4" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+        {points.some(p => p.errors) && <polyline points={points.map((p, i) => x(i) + ',' + y(p.errors || 0)).join(' ')}
+          fill="none" stroke="var(--danger)" strokeWidth="1.6" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />}
+      </>}
+    </svg>
+    <div className="ticks">{Array.from({ length: tickCount }, (_, i) => {
+      const j = Math.round(i * (points.length - 1) / Math.max(tickCount - 1, 1));
+      return <span key={i} style={{ left: x(j) / 6 + '%' }}>{points[j].label}</span>;
+    })}</div>
+    <div className="plot-targets" onMouseLeave={() => setHover(null)}>
+      {points.map((p, i) => <button key={i} aria-label={p.label + ', ' + num(p.value) + ' ' + unit}
+        onFocus={() => setHover(i)} onBlur={() => setHover(null)} onMouseEnter={() => setHover(i)}
+        onClick={() => setHover(i)} />)}
+    </div>
+    {current && hover !== null && <div className="plot-marker" style={{ left: x(hover) / 6 + '%' }}>
+      <i style={{ top: y(current.value) / 1.6 + '%' }} />
+      <div className={hover >= points.length / 2 ? 'flip' : ''}>
+        <small>{current.label}</small>
+        <b>{num(current.value)} {unit}</b>
+        {current.errors !== undefined && <span>{current.errors} errors</span>}
+      </div>
+    </div>}
+  </div>;
+}
 
-  return (
-    <div className="flex flex-col h-full overflow-hidden ui-canvas">
-      <header className="shrink-0 border-b ui-divider bg-[var(--bg-surface)] px-4 lg:px-6 py-3.5 flex items-center justify-between gap-3">
-        <div className="pl-9 lg:pl-0">
-          <h1 className="text-sm font-semibold text-[var(--text-primary)]">
-            Analytics & Telemetry
-          </h1>
-          <p className="text-xs text-[var(--text-muted)]">
-            Cross-agent volume, DiskANN embedding health, and real-time WebSocket stream
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => void fetchAll()}
-          className="ui-btn-secondary !py-1.5 !px-3"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>Refresh</span>
+function DatabasePanel({ snapshot, stale, expand }: {
+  snapshot: OperationsSnapshot; stale: boolean; expand?: () => void;
+}) {
+  const db = snapshot.database;
+  const s = db.stats;
+  const state = stale ? 'Stale' : !db.connected ? 'Unreachable' : !s ? 'Limited' : s.blocked > 0 ? 'Lock waits' : 'Connected';
+  return <Panel title="Database health" icon={Database} action={
+    <span className={'signal ' + (state === 'Connected' ? 'good' : !db.connected ? 'bad' : 'warn')}>{state}</span>}>
+    <div className="monitor-pad">
+      {s ? <>
+        <div className="capacity"><span>Server connections</span><b>{s.server_connections} / {s.max_connections}</b></div>
+        <progress max={s.max_connections} value={s.server_connections} aria-label="Server connections" />
+        <Details rows={[
+          ['PostgreSQL', s.version], ['Query latency', ms(db.latency_ms)],
+          ['Database size', size(s.bytes)], ['Cache hit rate', s.cache_pct == null ? '—' : s.cache_pct + '%'],
+          ...(!expand && s.blob_storage_bytes != null ? [['File storage', size(s.blob_storage_bytes)]] as Row[] : []),
+          ...(!expand ? [['Database sessions', s.sessions], ['Waiting for locks', s.blocked], ['Database uptime', uptime(s.uptime)]] as Row[] : []),
+        ]} />
+      </> : <Empty>{db.connected ? 'The probe passed. Detailed statistics are unavailable.' : 'PostgreSQL did not respond to the health check. Retrying automatically.'}</Empty>}
+      {expand && <button className="monitor-link" onClick={expand}>View infrastructure <ChevronRight size={14} /></button>}
+    </div>
+  </Panel>;
+}
+
+function Requests({ events, full = false, expand }: {
+  events: ActivityEventDto[]; full?: boolean; expand?: () => void;
+}) {
+  const [frozen, setFrozen] = useState<ActivityEventDto[] | null>(null);
+  const [filter, setFilter] = useState('');
+  const [failures, setFailures] = useState(false);
+  const rows = (frozen ?? events).filter(e => !full ||
+    ((!failures || e.payload?.failed) && (e.summary + ' ' + e.agent).toLowerCase().includes(filter.trim().toLowerCase())));
+  return <Panel title="Recent MCP requests" icon={Radio} action={<div className="flex items-center gap-2">
+    <button className="ui-btn-ghost !text-xs !p-1.5" onClick={() => setFrozen(frozen ? null : events)}>
+      {frozen ? <><Play size={13} /> Resume</> : <><Pause size={13} /> Pause</>}
+    </button>
+    {expand && <button className="monitor-link" onClick={expand}>View all <ArrowUpRight size={14} /></button>}
+  </div>}>
+    {full && <div className="monitor-filters">
+      <input type="search" aria-label="Filter operations" placeholder="Filter by operation or client" value={filter} onChange={e => setFilter(e.target.value)} className="ui-input !text-[13px] !w-60 max-w-full" />
+      <label><input type="checkbox" checked={failures} onChange={e => setFailures(e.target.checked)} /> Errors only</label>
+      <small>Latest 120 requests · {rows.length} shown</small>
+    </div>}
+    {!rows.length ? <Empty>{events.length ? 'No matching requests.' : 'Waiting for MCP requests.'}</Empty> :
+      <div className="monitor-scroll">
+        <table><thead><tr><th>Time</th><th>Operation</th>{full && <th>Client</th>}<th>Result</th><th>Latency</th></tr></thead>
+          <tbody>{rows.slice(0, full ? 120 : 6).map(e => {
+            const http = Number(e.payload?.status);
+            const failed = Boolean(e.payload?.failed);
+            return <tr key={e.id}>
+              <td title={formatDateTime(e.created_at)}>{time(e.created_at)}</td>
+              <td><code>{e.summary}</code></td>
+              {full && <td title="Reported by the client at initialization">{e.agent === 'mcp' ? '—' : getAgentMeta(e.agent).label}</td>}
+              <td><span className={'outcome ' + (failed ? 'bad' : 'good')}>{failed ? http >= 400 ? 'HTTP ' + http : 'RPC error' : 'Success'}</span></td>
+              <td>{ms(Number(e.payload?.duration_ms))}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>}
+  </Panel>;
+}
+
+function Workload({ analytics, expanded = false }: { analytics: AnalyticsResponse; expanded?: boolean }) {
+  const w = analytics.workload;
+  const health = analytics.embedding_health;
+  const failed = (n: number) => <span className={n ? 'danger' : ''}>{num(n)}</span>;
+  if (!expanded) return <Panel title="System activity" icon={Server}>
+    <div className="monitor-pad"><Details rows={[
+      ['Embeddings ready', num(health?.ready)],
+      ['Embedding queue', num(health?.pending)],
+      ['Failed embeddings', failed(health?.failed ?? 0)],
+      ['Graph nodes', num(analytics.totals.nodes)],
+      ['Graph edges', num(analytics.totals.edges)],
+      ...(w ? [['Active connectors', num(w.enabled) + ' / ' + num(w.connectors)],
+        ['Workflow & agent runs · 24h', num(w.runs)], ['Failed runs · 24h', failed(w.failed_runs)]] as Row[] : []),
+    ]} /></div>
+  </Panel>;
+  return <>
+    <Panel title="Embedding engine" icon={Cpu}><div className="monitor-pad"><Details rows={[
+      ['Provider', health?.provider], ['Model', health?.model], ['Device', health?.device?.toUpperCase()],
+      ['Enrichment', analytics.enrichment], ['Ready memories', num(health?.ready)],
+      ['Pending memories', num(health?.pending)], ['Failed memories', failed(health?.failed ?? 0)],
+      ['Ready graph nodes', num(w?.ready_nodes)], ['Pending nodes', num(w?.pending_nodes)], ['Failed nodes', num(w?.failed_nodes)],
+    ]} /></div></Panel>
+    {w && <>
+      <Panel title="Code index" icon={FolderGit2}><div className="monitor-pad"><Details rows={[
+        ['Projects', num(w.projects)], ['Workspaces', num(w.workspaces)], ['Snapshots', num(w.snapshots)],
+        ['Indexed files', num(w.files)], ['Symbols', num(w.symbols)],
+      ]} /></div></Panel>
+      <Panel title="Automations & connectors" icon={Workflow}><div className="monitor-pad"><Details rows={[
+        ['Workflows', num(w.workflows)], ['Enabled schedules', num(w.schedules)], ['Queued or running', num(w.running)],
+        ['Runs · 24h', num(w.runs)], ['Failed runs · 24h', failed(w.failed_runs)], ['Enabled connectors', w.enabled + ' / ' + w.connectors],
+        ['Connector errors', failed(w.errors)], ['Memories ingested · 24h', num(w.ingested)],
+      ]} /></div></Panel>
+    </>}
+  </>;
+}
+
+function Infrastructure({ snapshot: s, analytics, stale }: { snapshot?: OperationsSnapshot; analytics?: AnalyticsResponse; stale: boolean }) {
+  const db = s?.database.stats;
+  return <div className="monitor-cards">
+    {s && <>
+      <DatabasePanel snapshot={s} stale={stale} />
+      <Panel title="Application server" icon={Server}>
+        <div className="monitor-pad"><Details rows={[
+          ['Brain version', s.version], ['Uptime', uptime(s.uptime)], ['WebSocket clients', num(s.listeners)],
+          ['MCP requests in flight', num(s.active)], ['Pool connections', s.pool.size + ' / ' + s.pool.max],
+          ['Idle connections', num(s.pool.idle)], ['CPU parallelism', num(s.parallelism)],
+          ['Process threads', num(s.threads)], ['Resident memory', s.resident_bytes != null ? size(s.resident_bytes) : null],
+          ['Last probe', time(s.sampled_at)],
+        ]} /></div>
+      </Panel>
+    </>}
+    {db && <Panel title="PostgreSQL statistics" icon={HardDrive}>
+      <div className="monitor-pad"><Details rows={[
+        ['Commits', num(db.commits)], ['Rollbacks', num(db.rollbacks)], ['Deadlocks', num(db.deadlocks)],
+        ['Temporary files', size(db.temp_bytes)], ['Last statistics reset', formatDateTime(db.stats_reset)],
+        ['pgvector', db.vector], ['pgvectorscale', db.vectorscale || 'Not installed'],
+        ['Vector indexes', db.indexes?.map(i => <div key={i}>{i}</div>) ?? 'None detected'],
+      ]} /></div>
+    </Panel>}
+    {analytics && <Workload analytics={analytics} expanded />}
+  </div>;
+}
+
+function Memory({ data, events }: { data: AnalyticsResponse; events: ActivityEventDto[] }) {
+  const [unit, setUnit] = useState<'turns' | 'tokens'>('turns');
+  const t = data.totals;
+  const sources = [...data.by_agent].sort((a, b) => b[unit] - a[unit]);
+  const activity = [...new Map([...events, ...data.recent_activity]
+    .filter(e => e.event_type !== 'mcp_request' && e.event_type !== 'ws_connected')
+    .map(e => [e.id ?? e.created_at, e])).values()].slice(0, 40);
+  return <>
+    <div className="ui-card metrics">
+      <Metric label="Memories" icon={Layers} value={num(t.memories)} detail={num(t.tokens) + ' estimated tokens'} />
+      <Metric label="Conversations" icon={MessagesSquare} value={num(t.threads)} detail={num(t.topics) + ' topics'} />
+      <Metric label="Graph nodes" icon={Network} value={num(t.nodes)} detail={num(t.edges) + ' edges'} />
+      <Metric label="Embeddings ready" icon={Cpu} value={num(data.embedding_health?.ready)} detail={num(data.embedding_health?.pending) + ' pending'} />
+    </div>
+    <Panel title="Daily memory activity" action={<div className="segments">
+      {(['turns', 'tokens'] as const).map(u => <button key={u} aria-pressed={u === unit} onClick={() => setUnit(u)}>{u}</button>)}
+    </div>}>
+      <p className="monitor-note">Most recent 60 active dates</p>
+      <Plot bars points={data.by_date.map(d => ({ value: d[unit], label: d.date.slice(5) }))} unit={unit} empty="No stored activity for this metric." />
+    </Panel>
+    <div className="monitor-split">
+      <Panel title="Sources" icon={Plug}>
+        {!sources.length ? <Empty>No sources recorded.</Empty> : <div className="monitor-scroll">
+          <table><thead><tr><th>Source</th><th>Turns</th><th>Tokens</th><th>Threads</th></tr></thead><tbody>
+            {sources.map(row => {
+              const meta = getAgentMeta(row.agent);
+              return <tr key={row.agent}><td>{meta.label}<progress aria-label={meta.label + ' relative ' + unit}
+                style={{ accentColor: meta.hex }} max={sources[0][unit] || 1} value={row[unit]} /></td>
+                <td>{num(row.turns)}</td><td>{num(row.tokens)}</td><td>{num(row.threads)}</td></tr>;
+            })}
+          </tbody></table>
+        </div>}
+      </Panel>
+      <Panel title="Top topics">
+        {!data.top_topics.length ? <Empty>No topics recorded.</Empty> : <div className="monitor-scroll">
+          <table><thead><tr><th>Topic</th><th>Turns</th><th>Threads</th></tr></thead><tbody>
+            {data.top_topics.map(t => <tr key={t.topic_id || t.name}><td className="topic">{t.name}</td><td>{num(t.turns)}</td><td>{num(t.threads)}</td></tr>)}
+          </tbody></table>
+        </div>}
+      </Panel>
+    </div>
+    <Panel title="Activity stream" icon={Activity}>
+      {!activity.length ? <Empty>Waiting for activity.</Empty> : <div className="monitor-scroll">
+        {activity.map(e => <div key={e.id ?? e.created_at} className="activity-line">
+          <small>{formatDateTime(e.created_at)}</small><b>{getAgentMeta(e.agent).label}</b><span>{e.summary}</span>
+        </div>)}
+      </div>}
+    </Panel>
+  </>;
+}
+
+export function AnalyticsView({ liveEvents, wsStatus }: Props) {
+  const [tab, setTab] = useState<Tab>('Overview');
+  const [span, setSpan] = useState(15);
+  const [refresh, setRefresh] = useState(0);
+  const page = useRef<HTMLDivElement>(null);
+  const [reconnect, setReconnect] = useState(0);
+  const previousStatus = useRef(wsStatus);
+  useEffect(() => {
+    if (previousStatus.current !== 'connected' && wsStatus === 'connected') setReconnect(n => n + 1);
+    previousStatus.current = wsStatus;
+  }, [wsStatus]);
+  const ops = useSample(api.getOperations, 10_000, refresh + reconnect);
+  const history = useSample(api.getAnalytics, 60_000, refresh);
+  const s = ops.sample;
+  const data = history.sample;
+  const traffic = useMemo(() => s && trafficWindow(s, liveEvents, span), [s, liveEvents, span]);
+  const totals = traffic?.total;
+  const hasCalls = !!totals?.requests;
+  function navigate(next: Tab) {
+    setTab(next);
+    page.current?.scrollTo({ top: 0 });
+  }
+  const online = wsStatus === 'connected';
+  const overview = tab === 'Overview';
+  return <div ref={page} className="monitor h-full overflow-y-auto">
+    <div className="page-heading">
+      <h1>Analytics</h1>
+      <div className="flex flex-wrap items-center gap-3">
+        <span title={'WebSocket ' + wsStatus} className={'signal ' + (online ? 'good' : 'warn')}>{online ? 'Live' : 'Reconnecting'}</span>
+        {s && <small className="hidden sm:inline">Last probe {time(s.sampled_at)}</small>}
+        <button type="button" className="ui-btn-secondary" disabled={ops.busy || history.busy} onClick={() => setRefresh(r => r + 1)}>
+          <RefreshCw size={14} className={ops.busy || history.busy ? 'animate-spin' : ''}/> Refresh
         </button>
-      </header>
-
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
-        <div className="max-w-7xl mx-auto space-y-6">
-          {loading && !analytics && !status ? (
-            <div className="flex items-center justify-center py-20 gap-2 text-xs text-[var(--text-muted)]">
-              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-              <span>Loading telemetry...</span>
-            </div>
-          ) : (
-            <>
-              {/* KPI Cards */}
-              <section className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
-                <div className="ui-card p-4 space-y-1.5">
-                  <div className="flex items-center justify-between text-[var(--text-muted)]">
-                    <span className="text-xs font-medium">Total Memories</span>
-                    <Database className="h-4 w-4 text-[var(--accent)]" />
-                  </div>
-                  <div className="text-2xl font-semibold text-[var(--text-primary)] tracking-tight">
-                    {formatNumber(totalMemories)}
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    {formatNumber(analytics?.totals.tokens ?? 0)} est. tokens
-                  </div>
-                </div>
-
-                <div className="ui-card p-4 space-y-1.5">
-                  <div className="flex items-center justify-between text-[var(--text-muted)]">
-                    <span className="text-xs font-medium">Conversations</span>
-                    <MessagesSquare className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                  </div>
-                  <div className="text-2xl font-semibold text-[var(--text-primary)] tracking-tight">
-                    {formatNumber(totalThreads)}
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    {formatNumber(status?.counts.topics ?? analytics?.totals.topics ?? 0)} topics
-                  </div>
-                </div>
-
-                <div className="ui-card p-4 space-y-1.5">
-                  <div className="flex items-center justify-between text-[var(--text-muted)]">
-                    <span className="text-xs font-medium">Graph Nodes</span>
-                    <Network className="h-4 w-4 text-violet-600 dark:text-violet-400" />
-                  </div>
-                  <div className="text-2xl font-semibold text-[var(--text-primary)] tracking-tight">
-                    {formatNumber(totalNodes)}
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">Entities & symbols</div>
-                </div>
-
-                <div className="ui-card p-4 space-y-1.5">
-                  <div className="flex items-center justify-between text-[var(--text-muted)]">
-                    <span className="text-xs font-medium">Graph Edges</span>
-                    <GitBranch className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                  </div>
-                  <div className="text-2xl font-semibold text-[var(--text-primary)] tracking-tight">
-                    {formatNumber(totalEdges)}
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">Cross-memory links</div>
-                </div>
-
-                <div className="ui-card p-4 space-y-1.5 col-span-2 md:col-span-1">
-                  <div className="flex items-center justify-between text-[var(--text-muted)]">
-                    <span className="text-xs font-medium">Embeddings</span>
-                    <Cpu className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                  </div>
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-2xl font-semibold text-emerald-600 dark:text-emerald-400 tracking-tight">
-                      {formatNumber(readyEmb)}
-                    </span>
-                    <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
-                      / {pendingEmb} pending
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono text-[var(--text-muted)]">
-                    <span className="truncate">
-                      {status?.embedding_model || 'BAAI/bge-small-en-v1.5'}
-                    </span>
-                    <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[var(--accent)] uppercase shrink-0 font-semibold">
-                      {status?.embedding_device || analytics?.embedding_health?.device || 'cpu'}
-                    </span>
-                  </div>
-                </div>
-              </section>
-
-              {/* Charts Row: Daily Activity + Agent Breakdown */}
-              <section className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-                {/* Daily Activity SVG Bar + Sparkline */}
-                <div className="xl:col-span-7 ui-card p-5 flex flex-col justify-between">
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                    <div>
-                      <h2 className="ui-section-title">Daily Memory Activity</h2>
-                      <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                        Turns stored over recent days
-                      </p>
-                    </div>
-                    {hoveredDayIdx !== null && byDate[hoveredDayIdx] && (
-                      <div className="ui-badge font-mono !text-[var(--accent)] !bg-[var(--accent-soft)] !border-[var(--accent-border)]">
-                        {byDate[hoveredDayIdx].date.slice(0, 10)}: {byDate[hoveredDayIdx].turns}{' '}
-                        turns · {formatNumber(byDate[hoveredDayIdx].tokens)} tok
-                      </div>
-                    )}
-                  </div>
-
-                  {byDate.length === 0 ? (
-                    <div className="h-44 flex items-center justify-center text-xs text-[var(--text-muted)]">
-                      No daily activity data yet.
-                    </div>
-                  ) : (
-                    <div className="w-full">
-                      <svg
-                        viewBox="0 0 600 165"
-                        className="w-full h-44 overflow-visible"
-                        onMouseLeave={() => setHoveredDayIdx(null)}
-                      >
-                        {[0.25, 0.5, 0.75, 1].map((frac) => (
-                          <line
-                            key={frac}
-                            x1={0}
-                            x2={600}
-                            y1={150 - frac * 130}
-                            y2={150 - frac * 130}
-                            stroke="var(--border-subtle)"
-                            strokeDasharray="3 3"
-                          />
-                        ))}
-
-                        {byDate.map((d, i) => {
-                          const slot = 600 / Math.max(byDate.length, 1);
-                          const barW = Math.max(4, Math.min(22, slot * 0.62));
-                          const x = i * slot + (slot - barW) / 2;
-                          const barH = Math.max(3, (d.turns / maxDailyTurns) * 128);
-                          const y = 150 - barH;
-                          const isHover = hoveredDayIdx === i;
-                          return (
-                            <g
-                              key={d.date}
-                              onMouseEnter={() => setHoveredDayIdx(i)}
-                              className="cursor-pointer"
-                            >
-                              <rect
-                                x={x}
-                                y={y}
-                                width={barW}
-                                height={barH}
-                                rx={3}
-                                fill={isHover ? 'var(--accent)' : 'rgba(99, 102, 241, 0.35)'}
-                              />
-                              {(i === 0 ||
-                                i === byDate.length - 1 ||
-                                i % Math.max(1, Math.ceil(byDate.length / 6)) === 0) && (
-                                <text
-                                  x={x + barW / 2}
-                                  y={163}
-                                  textAnchor="middle"
-                                  fill="var(--text-muted)"
-                                  fontSize="9.5"
-                                  fontFamily="JetBrains Mono, monospace"
-                                >
-                                  {d.date.slice(5, 10)}
-                                </text>
-                              )}
-                            </g>
-                          );
-                        })}
-
-                        {byDate.length > 1 && (
-                          <polyline
-                            fill="none"
-                            stroke="var(--accent)"
-                            strokeWidth="2"
-                            strokeLinejoin="round"
-                            strokeLinecap="round"
-                            points={sparklinePoints}
-                            className="pointer-events-none"
-                          />
-                        )}
-                      </svg>
-                    </div>
-                  )}
-                </div>
-
-                {/* Turns & Tokens by Agent */}
-                <div className="xl:col-span-5 ui-card p-5 space-y-4">
-                  <div>
-                    <h2 className="ui-section-title">Turns & Tokens by Source</h2>
-                    <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                      Contribution across connected AI clients & feeds
-                    </p>
-                  </div>
-
-                  {byAgent.length === 0 ? (
-                    <div className="py-12 text-center text-xs text-[var(--text-muted)]">
-                      No agent telemetry yet.
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {byAgent.map((item) => {
-                        const meta = getAgentMeta(item.agent);
-                        const pct = Math.max(4, (item.turns / maxAgentTurns) * 100);
-                        return (
-                          <div key={item.agent} className="space-y-1.5">
-                            <div className="flex items-center justify-between gap-2 text-xs">
-                              <AgentBadge agent={item.agent} size="xs" />
-                              <span className="font-mono text-[11.5px] text-[var(--text-secondary)]">
-                                {item.turns} turns · {formatNumber(item.tokens)} tok ·{' '}
-                                {item.threads} thr
-                              </span>
-                            </div>
-                            <div className="h-2 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                              <div
-                                className="h-full rounded-full transition-all duration-500"
-                                style={{ width: `${pct}%`, backgroundColor: meta.hex }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </section>
-
-              {/* Bottom Row: Top Topics + Live WebSocket Feed */}
-              <section className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-                {/* Top Topics */}
-                <div className="xl:col-span-5 ui-card p-5 space-y-4">
-                  <div className="flex items-center gap-2">
-                    <Folder className="h-4 w-4 text-[var(--accent)]" />
-                    <h2 className="ui-section-title">Top Topics</h2>
-                  </div>
-
-                  {topTopics.length === 0 ? (
-                    <p className="text-xs text-[var(--text-muted)] py-8 text-center">
-                      No topics recorded yet.
-                    </p>
-                  ) : (
-                    <div className="space-y-3">
-                      {topTopics.slice(0, 10).map((t) => {
-                        const pct = Math.max(5, (t.turns / maxTopicTurns) * 100);
-                        return (
-                          <div key={t.topic_id || t.name} className="space-y-1">
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="flex items-center gap-2 text-[var(--text-primary)] font-medium truncate">
-                                <span
-                                  className="h-2 w-2 rounded-full shrink-0"
-                                  style={{ backgroundColor: t.color || '#4f46e5' }}
-                                />
-                                <span className="truncate">{t.name}</span>
-                              </span>
-                              <span className="text-[11.5px] font-mono text-[var(--text-muted)] shrink-0">
-                                {t.turns} turns · {t.threads} thr
-                              </span>
-                            </div>
-                            <div className="h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
-                              <div
-                                className="h-full rounded-full"
-                                style={{
-                                  width: `${pct}%`,
-                                  backgroundColor: t.color || '#4f46e5',
-                                }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                {/* Live WebSocket Activity Feed */}
-                <div className="xl:col-span-7 ui-card p-5 flex flex-col">
-                  <div className="flex items-center justify-between gap-2 mb-4">
-                    <div className="flex items-center gap-2">
-                      <Radio
-                        className={`h-4 w-4 ${
-                          wsStatus === 'connected'
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-[var(--text-muted)]'
-                        }`}
-                      />
-                      <h2 className="ui-section-title">Live Activity Feed</h2>
-                    </div>
-                    <span
-                      className={`text-[11px] font-mono px-2.5 py-0.5 rounded-full border ${
-                        wsStatus === 'connected'
-                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700 dark:bg-emerald-500/12 dark:border-emerald-500/30 dark:text-emerald-300'
-                          : 'bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-muted)]'
-                      }`}
-                    >
-                      /ws · {wsStatus}
-                    </span>
-                  </div>
-
-                  {mergedActivity.length === 0 ? (
-                    <p className="text-xs text-[var(--text-muted)] py-8 text-center">
-                      Waiting for live memory events over WebSocket...
-                    </p>
-                  ) : (
-                    <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                      {mergedActivity.map((ev, idx) => (
-                        <div
-                          key={ev.id ?? `${ev.created_at}-${idx}`}
-                          className="flex items-start justify-between gap-3 ui-subtle px-3 py-2.5"
-                        >
-                          <div className="flex items-start gap-2.5 min-w-0">
-                            <AgentBadge agent={ev.agent} size="xs" className="mt-0.5" />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="text-[10.5px] font-mono uppercase font-semibold text-[var(--accent)]">
-                                  {ev.event_type}
-                                </span>
-                              </div>
-                              <p className="text-xs text-[var(--text-primary)] leading-snug break-words mt-0.5">
-                                {ev.summary}
-                              </p>
-                            </div>
-                          </div>
-                          <span className="text-[11px] text-[var(--text-muted)] shrink-0 whitespace-nowrap">
-                            {formatRelativeTime(ev.created_at)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </section>
-            </>
-          )}
-        </div>
       </div>
     </div>
-  );
+    <div className="page-body monitor-stack">
+      <nav aria-label="Analytics sections" className="monitor-tabs">
+        {tabs.map(t => <button key={t} aria-current={tab === t ? 'page' : undefined} onClick={() => navigate(t)}>{t}</button>)}
+      </nav>
+      {(ops.error || history.error) && <div role="alert" className="monitor-error">
+        <CircleAlert size={16} />
+        {[ops.error && 'Live metrics', history.error && 'Memory statistics'].filter(Boolean).join(' and ')} unavailable. Any previous results may be stale. Retrying automatically.
+      </div>}
+      {((tab === 'Memory' ? !data && history.busy : !s && ops.busy)) && <Empty>Loading analytics…</Empty>}
+      {(overview || tab === 'MCP traffic') && <>
+        {traffic && totals && s && <>
+          <div className="ui-card metrics">
+            <Metric icon={Radio} label="MCP requests" value={num(totals.requests)} detail={'Last ' + span + ' minutes'} />
+            <Metric icon={Clock3} label="Mean latency" value={hasCalls ? ms(totals.elapsed_ms / totals.requests) : '—'} detail={num(s.active) + ' in flight at last probe'} />
+            <Metric icon={CircleAlert} label="Error rate" value={hasCalls ? (totals.errors / totals.requests * 100).toFixed(1) + '%' : '—'}
+              detail={num(totals.errors) + ' failed requests'} alert={totals.errors > 0} />
+            {overview && data ? <Metric icon={Layers} label="Memories" value={num(data.totals.memories)}
+              detail={num(data.totals.threads) + ' conversations'} /> :
+              <Metric icon={Server} label="Since restart" value={num(traffic.sequence)} detail={uptime(s.uptime) + ' uptime'} />}
+          </div>
+          <div className={overview ? 'monitor-split' : ''}>
+            <Panel title="MCP traffic" action={<div className="segments">{[15, 30, 60].map(n =>
+              <button key={n} aria-pressed={span === n} onClick={() => setSpan(n)}>{n}m</button>)}</div>}>
+              <div className="legend"><span>Requests / min</span><span>Errors</span></div>
+              <Plot points={traffic.minutes.map(m => ({
+                label: new Date(m.minute * 60000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
+                value: m.requests, errors: m.errors,
+              }))} unit="requests" empty={'No MCP traffic in the last ' + span + ' minutes.'} />
+            </Panel>
+            {overview && <DatabasePanel snapshot={s} stale={ops.error} expand={() => navigate('Infrastructure')} />}
+          </div>
+          <div className={overview ? 'monitor-split items-start' : 'monitor-stack'}>
+            <Requests key={tab} events={traffic.recent} full={!overview} expand={overview ? () => navigate('MCP traffic') : undefined} />
+            {overview && data && <Workload analytics={data} />}
+          </div>
+          {!overview && <Panel title="Operations since restart" action={<small>Uptime {uptime(s.uptime)}</small>}>
+            {!traffic.sequence ? <Empty>No operations recorded.</Empty> : <div className="monitor-scroll"><table>
+              <thead><tr><th>Operation</th><th>Requests</th><th>Errors</th><th>Mean latency</th></tr></thead><tbody>
+                {Object.entries(traffic.operations).sort((a,b) => b[1].requests - a[1].requests).map(([name, count]) =>
+                  <tr key={name}><td><code>{name}</code></td><td>{num(count.requests)}</td><td>{num(count.errors)}</td><td>{ms(count.elapsed_ms / count.requests)}</td></tr>)}
+              </tbody>
+            </table></div>}
+          </Panel>}
+        </>}
+        {overview && !s && data && <Workload analytics={data} expanded />}
+      </>}
+      {tab === 'Infrastructure' && <Infrastructure snapshot={s} analytics={data} stale={ops.error} />}
+      {tab === 'Memory' && data && <Memory data={data} events={liveEvents} />}
+      <small>Database checks every 10 seconds · Memory and workload totals every minute · MCP history resets on server restart</small>
+    </div>
+  </div>;
 }

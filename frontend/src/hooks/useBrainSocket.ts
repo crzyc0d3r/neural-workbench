@@ -6,18 +6,22 @@ export type WsStatus = 'connecting' | 'connected' | 'disconnected';
 
 interface UseBrainSocketOptions {
   enabled: boolean;
+  capture: boolean;
   onEvent?: (event: ActivityEventDto) => void;
 }
 
-export function useBrainSocket({ enabled, onEvent }: UseBrainSocketOptions) {
+export function useBrainSocket({ enabled, capture, onEvent }: UseBrainSocketOptions) {
   const [status, setStatus] = useState<WsStatus>(enabled ? 'connecting' : 'disconnected');
   const [liveEvents, setLiveEvents] = useState<ActivityEventDto[]>([]);
+  const captureRef = useRef(capture);
+  captureRef.current = capture;
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
   useEffect(() => {
     if (!enabled) {
       setStatus('disconnected');
+      setLiveEvents([]);
       return;
     }
 
@@ -25,6 +29,10 @@ export function useBrainSocket({ enabled, onEvent }: UseBrainSocketOptions) {
     let reconnectTimer: number | null = null;
     let attempt = 0;
     let disposed = false;
+    // A burst of tool calls should not re-render the entire app on every frame.
+    const pending: ActivityEventDto[] = [];
+    const requests: ActivityEventDto[] = [];
+    let flush: number | null = null;
 
     const connect = async () => {
       if (disposed) return;
@@ -69,8 +77,22 @@ export function useBrainSocket({ enabled, onEvent }: UseBrainSocketOptions) {
             payload: parsed.payload,
             created_at: parsed.created_at || new Date().toISOString(),
           };
-          setLiveEvents((prev) => [event, ...prev].slice(0, 60));
           onEventRef.current?.(event);
+          if (!captureRef.current) return;
+          const queue = event.event_type === 'mcp_request' ? requests : pending;
+          queue.unshift(event);
+          if (queue.length > 120) queue.pop();
+          if (flush === null) {
+            flush = window.setTimeout(() => {
+              flush = null;
+              const batch = pending.splice(0);
+              const hits = requests.splice(0);
+              setLiveEvents(prev => [
+                ...[...hits, ...prev.filter(e => e.event_type === 'mcp_request')].slice(0, 120),
+                ...[...batch, ...prev.filter(e => e.event_type !== 'mcp_request')].slice(0, 60),
+              ]);
+            }, 100);
+          }
         } catch {
           // ignore non-JSON keepalive frames
         }
@@ -100,6 +122,7 @@ export function useBrainSocket({ enabled, onEvent }: UseBrainSocketOptions) {
 
     return () => {
       disposed = true;
+      if (flush !== null) window.clearTimeout(flush);
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
