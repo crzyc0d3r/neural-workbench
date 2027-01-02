@@ -6076,6 +6076,7 @@ pub fn unwrap_plaud_mcp_tool_result(tool_res: &Value) -> Result<Value, PlaudMcpT
 
 #[derive(Debug)]
 enum PlaudMcpCallError {
+    RateLimited(u64),
     Unauthorized(String),
     Tool(PlaudMcpToolError),
     Transport(AppError),
@@ -6088,6 +6089,7 @@ impl PlaudMcpCallError {
                 "Plaud MCP authorization expired or was rejected ({msg}). Click Re-authenticate on your Plaud connector to sign in again."
             )),
             PlaudMcpCallError::Tool(te) => AppError::BadGateway(format!("Plaud MCP tool error: {te}")),
+            PlaudMcpCallError::RateLimited(_) => AppError::BadGateway("Plaud MCP rate limit (429).".into()),
             PlaudMcpCallError::Transport(ae) => ae,
         }
     }
@@ -6117,6 +6119,8 @@ fn plaud_page_error() -> PlaudMcpCallError {
     AppError::BadGateway("Plaud returned an incomplete or non-advancing content page.".into()).into()
 }
 
+mod plaud_rate;
+
 async fn post_plaud_mcp_rpc(
     client: &reqwest::Client,
     mcp_url: &str,
@@ -6124,6 +6128,40 @@ async fn post_plaud_mcp_rpc(
     session_id: &mut Option<String>,
     payload: Value,
     job: Option<&mut history::Page>,
+) -> Result<Option<Value>, PlaudMcpCallError> {
+    let Some(page) = job else {
+        return post_plaud_mcp_rpc_once(client, mcp_url, bearer_token, session_id, &payload, None).await;
+    };
+    // Keep the partially assembled page and retry just this read with the
+    // same session, RPC id and arguments. Defer long delays to the worker.
+    let pace = plaud_rate::Pace::new(mcp_url);
+    let mut retries = 0;
+    loop {
+        if let Err(wait) = pace.acquire().await {
+            page.retry_secs = page.retry_secs.max(wait);
+            return Err(PlaudMcpCallError::RateLimited(wait));
+        }
+        match post_plaud_mcp_rpc_once(client, mcp_url, bearer_token, session_id, &payload, Some(page)).await {
+            Err(PlaudMcpCallError::RateLimited(hint)) => {
+                let wait = pace.throttle(retries, hint);
+                if retries >= 3 || wait > 120 {
+                    page.retry_secs = page.retry_secs.max(wait);
+                    return Err(PlaudMcpCallError::RateLimited(wait));
+                }
+                retries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn post_plaud_mcp_rpc_once(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    session_id: &mut Option<String>,
+    payload: &Value,
+    mut job: Option<&mut history::Page>,
 ) -> Result<Option<Value>, PlaudMcpCallError> {
     let mut req = client
         .post(mcp_url)
@@ -6138,15 +6176,26 @@ async fn post_plaud_mcp_rpc(
         req = req.header("mcp-session-id", sid.as_str());
     }
 
-    let resp = req.send().await.map_err(|e| {
-        PlaudMcpCallError::Transport(AppError::BadGateway(format!(
-            "Plaud MCP request to {mcp_url} failed: {e}"
-        )))
+    if job.is_some() {
+        req = req.timeout(std::time::Duration::from_secs(45));
+    }
+    let resp = req.send().await.map_err(|_| {
+        PlaudMcpCallError::Transport(AppError::BadGateway("Plaud MCP request failed.".into()))
     })?;
 
-    if let Some(page) = job {
+    let mut hint = 0;
+    if let Some(page) = job.as_deref_mut() {
+        let previous = page.retry_secs;
+        page.retry_after(&resp);
+        hint = page.retry_secs;
+        page.retry_secs = previous;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || (resp.status().is_server_error() && hint > 0)
+        {
+            return Err(PlaudMcpCallError::RateLimited(hint));
+        }
         if !resp.status().is_success() {
-            page.retry_after(&resp);
+            page.retry_secs = page.retry_secs.max(hint);
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(PlaudMcpCallError::Unauthorized("HTTP 401".into()));
             }
@@ -6192,11 +6241,22 @@ async fn post_plaud_mcp_rpc(
     }
 
     let rpc_val = parse_mcp_jsonrpc_body(&content_type, &body).map_err(PlaudMcpCallError::Transport)?;
+    if job.is_some() {
+        if let Some(secs) = plaud_rate::retry_delay(&rpc_val) {
+            return Err(PlaudMcpCallError::RateLimited(hint.max(secs)));
+        }
+    }
     if let Some(err_obj) = rpc_val.get("error").filter(|e| !e.is_null()) {
         let msg = err_obj
             .get("message")
             .and_then(|m| m.as_str())
             .unwrap_or("Unknown MCP JSON-RPC error");
+        if job.is_some() {
+            if plaud_rate::missing_content(payload["params"]["name"].as_str().unwrap_or(""), "", msg) {
+                return Ok(None);
+            }
+            return Err(AppError::BadGateway("Plaud MCP JSON-RPC error.".into()).into());
+        }
         return Err(PlaudMcpCallError::Transport(AppError::BadGateway(format!(
             "Plaud MCP JSON-RPC error: {msg}"
         ))));
@@ -6257,6 +6317,7 @@ fn plaud_result(
             "NOT_READY" | "CONTENT_NOT_READY" | "TRANSCRIPT_NOT_READY" | "NOT_TRANSCRIBED"
             | "TRANSCRIBING" | "PROCESSING" | "PENDING" | "NO_CONTENT" | "EMPTY_CONTENT"
         ) => Ok(Value::Null),
+        Err(err) if durable && plaud_rate::missing_content(tool, &err.code, &err.message) => Ok(Value::Null),
         Err(err) => Err(PlaudMcpCallError::Tool(err)),
         Ok(data) => Ok(data),
     }
@@ -8269,7 +8330,7 @@ async fn fetch_plaud_recordings_via_mcp_once(
     let mut discovered_identity: Option<(String, Option<String>)> = None;
     let mut available_subset: Option<HashSet<String>> = None;
     if exposed_tools.is_empty() || exposed_tools.contains("get_current_user") {
-        if let Ok(user_val) = call_plaud_mcp_tool(
+        let identity = call_plaud_mcp_tool(
             client,
             mcp_url,
             bearer_token,
@@ -8279,8 +8340,11 @@ async fn fetch_plaud_recordings_via_mcp_once(
             json!({}),
             job.as_deref_mut(),
         )
-        .await
-        {
+        .await;
+        if let Err(e @ PlaudMcpCallError::RateLimited(_)) = identity {
+            return Err(e);
+        }
+        if let Ok(user_val) = identity {
             discovered_identity = extract_plaud_user_labels(&user_val);
             if let Some(avail) = user_val.get("available_tools").and_then(|v| v.as_array()) {
                 let set: HashSet<String> = avail
@@ -8326,8 +8390,6 @@ async fn fetch_plaud_recordings_via_mcp_once(
                         )) =>
             {
                 tracing::info!(
-                    mcp_url = %mcp_url,
-                    error = %te,
                     "Plaud MCP V2 list_recordings redirected to legacy Portal tools; falling back to list_files"
                 );
             }
@@ -8576,6 +8638,11 @@ async fn sync_plaud_connector(
         .unwrap_or(50)
         .clamp(1, 200) as usize;
 
+    // Each recording can require several paced reads. Keep the unit of
+    // checkpointed work small even when the history request asks for 200.
+    if let Some(job) = page.as_deref_mut() {
+        job.batch_size = job.batch_size.min(10);
+    }
     let (raw_recordings, discovered_identity) = match fetch_plaud_recordings_via_mcp_once(
         &client,
         &mcp_url,

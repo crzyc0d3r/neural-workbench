@@ -108,14 +108,15 @@ function JobProgress({ job }: { job: SyncJob }) {
             <div className="h-full bg-[var(--accent)] transition-[width]" style={{ width: `${Math.min(100, job.scanned * 100 / target)}%` }} />
           </div>
         )}
+        {job.processed > job.scanned && <p>Processed includes work already saved in the current batch. Scanned advances when that batch finishes.</p>}
         {job.available != null && (job.since || job.until) && <p>Listing totals can include records outside the date range.</p>}
       </div>
       {job.max_items != null && job.scanned >= job.max_items && (
         <p className="text-[var(--warning)]">Scan limit reached. There may be more history at the source.</p>
       )}
       {(job.last_error || job.failed > 0 || job.next_retry_at) && (
-        <div className="rounded-lg bg-[var(--warning-soft)] text-[var(--warning)] p-3 space-y-1">
-          {job.failed > 0 && <p>{fmt(job.failed)} failed {job.failed === 1 ? 'attempt' : 'attempts'}</p>}
+        <div className={job.last_error ? 'rounded-lg bg-[var(--warning-soft)] text-[var(--warning)] p-3 space-y-1' : 'text-xs text-[var(--text-secondary)]'}>
+          {job.failed > 0 && <p>{fmt(job.failed)} {job.last_error ? 'failed' : 'earlier failed'} {job.failed === 1 ? 'attempt' : 'attempts'}</p>}
           {job.last_error && <p className="break-words">{job.last_error}</p>}
           {job.status === 'retrying' && job.next_retry_at && <p>Next retry · {formatDateTime(job.next_retry_at)}</p>}
         </div>

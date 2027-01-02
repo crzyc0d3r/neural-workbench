@@ -17,6 +17,7 @@ pub(super) struct Page {
     pub next_watermark: Option<Value>,
     pub available: Option<usize>,
     pub scanned: usize,
+    pub processed: usize,
     pub deferred: usize,
     pub retry_secs: u64,
     pub saved_config: Option<Value>,
@@ -477,7 +478,13 @@ fn retry_delay(attempt: i32, retry_after: u64) -> i64 {
 // Do not return upstream URLs, bodies, tokens, cursor values or SQL errors.
 fn message(err: &AppError) -> &'static str {
     let s = err.to_string().to_lowercase();
-    if s.contains("429") || s.contains("rate limit") || s.contains("throttl") {
+    if s.contains("microsoft graph mail continuation") {
+        "Microsoft returned an unexpected folder or page link. Brain kept the previous checkpoint."
+    } else if s.contains("incomplete imap") {
+        "The mailbox returned an incomplete set of messages. Brain will check the same range again."
+    } else if s.contains("pagination did not advance") {
+        "The provider repeated a page or omitted its next cursor. Brain kept the previous checkpoint."
+    } else if s.contains("429") || s.contains("rate limit") || s.contains("throttl") {
         "The provider is limiting requests. Wait for the next retry."
     } else if s.contains("401")
         || s.contains("403")
@@ -555,6 +562,7 @@ async fn batch(
             "Provider processed more records than listed.".into(),
         ));
     }
+    p.processed = counts.items_processed;
     Ok(cfg)
 }
 
@@ -570,8 +578,8 @@ async fn checkpoint(
         .is_some_and(|n| j.scanned + p.scanned as i64 >= n);
     let done = p.next.is_none() || capped;
     let mut tx = pool.begin().await?;
-    let Some(status) = sqlx::query_scalar::<_, String>(
-        "SELECT status FROM connector_sync_jobs WHERE id=$1 FOR UPDATE",
+    let Some((status, receipts)) = sqlx::query_as::<_, (String, Value)>(
+        "SELECT status, page_receipts FROM connector_sync_jobs WHERE id=$1 FOR UPDATE",
     )
     .bind(j.id)
     .fetch_optional(&mut *tx)
@@ -582,6 +590,11 @@ async fn checkpoint(
     if !matches!(status.as_str(), "running" | "paused") {
         return Ok(());
     }
+    // Distinguish repeated records in the provider's page from replays of
+    // commits made by an interrupted attempt at this same page.
+    let duplicates = p
+        .processed
+        .saturating_sub(receipts.as_object().map_or(0, Map::len));
     let watermark =
         if p.next.is_none() && j.until.is_none() && j.since.is_none() && j.max_items.is_none() {
             p.next_watermark.as_ref().unwrap_or(&j.watermark)
@@ -621,6 +634,7 @@ async fn checkpoint(
         "UPDATE connector_sync_jobs SET status=CASE WHEN $2 THEN 'completed'
                 WHEN status='paused' THEN 'paused' ELSE 'queued' END,
             scanned=scanned+$3,deferred=deferred+$4,available=COALESCE($5,available),cursor_data=$6,
+            processed=processed+$9,skipped=skipped+$9,
             watermark=$7,page_receipts='{}',source_key=$8,attempts=0,last_error=NULL,
             next_retry_at=NULL,updated_at=now(),finished_at=CASE WHEN $2 THEN now() END
             WHERE id=$1",
@@ -633,6 +647,7 @@ async fn checkpoint(
     .bind(next)
     .bind(watermark)
     .bind(source_key(&effective))
+    .bind(duplicates as i64)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

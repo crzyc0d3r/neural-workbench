@@ -477,7 +477,7 @@ mod tests {
         .await;
         handle.abort();
         assert!(result.is_err());
-        assert_eq!(p.retry_secs, 71);
+        assert!(p.retry_secs >= 71);
         assert!(p.cursor.is_null());
     }
 }
