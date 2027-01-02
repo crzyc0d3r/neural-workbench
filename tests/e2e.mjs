@@ -12,7 +12,7 @@
  *   SKIP_DOCKER_PSQL   Set to "1" to skip `docker compose exec -T db psql` checks
  *   SKIP_STDIO         Set to "1" to skip `scripts/brain-mcp-stdio.mjs` test
  *   SKIP_BROWSER       Set to "1" to skip Playwright browser E2E verification
- *   ALLOW_FRESH_DB     Set to "1" to skip live spark-54b2 baseline floor checks
+ *   ALLOW_FRESH_DB     Set to "1" to skip historical baseline floor checks
  *   BENCH_COUNT        Number of writes in throughput benchmark (default: 100)
  *   EMBEDDING_WAIT_MS  Max ms to wait for background ONNX embeddings (default: 120000)
  *
@@ -21,6 +21,7 @@
  */
 
 import assert from "node:assert/strict";
+import { testWorkspaceBlobs, testMemoryAttachments } from "./file-blobs.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -28,7 +29,11 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+// Resolve the local dependency or a test-only installation provided via NODE_PATH.
+const loadPlaywright = () => createRequire(import.meta.url)("playwright");
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -471,6 +476,8 @@ async function suitePostgresDiskann() {
       "idx_workspace_files_ws_path",
       "idx_workspace_files_project_id",
       "idx_code_symbols_ws_name",
+      "idx_file_attachments_blob",
+      "idx_file_attachments_memory",
       "idx_code_symbols_file_id",
       "idx_workflows_project_ws",
       "idx_task_runs_status_created",
@@ -534,6 +541,9 @@ async function suiteMcpLifecycle() {
     assert.ok(init.rpc?.result?.capabilities?.tools, "Missing tools capability");
     assert.ok(init.rpc?.result?.capabilities?.prompts, "Missing prompts capability");
     assert.ok(init.rpc?.result?.capabilities?.resources, "Missing resources capability");
+    for (const feature of ["brain://guide", "impact", "code_rename", "code_get_source"]) {
+      assert.ok(init.rpc.result.instructions.includes(feature), `Missing initialization guidance for ${feature}`);
+    }
 
     await mcpRequest("notifications/initialized", {}, { isNotification: true, expectedStatus: [200, 202, 204] });
 
@@ -543,7 +553,7 @@ async function suiteMcpLifecycle() {
     return `protocol=${init.rpc.result.protocolVersion}, session=${ctx.mcpSessionId || "stateless"}`;
   });
 
-  await runTest("MCP tools/list exposes all 12 Brain tools with schemas", async () => {
+  await runTest("MCP tools/list exposes all 14 Brain tools with schemas", async () => {
     const res = await mcpRequest("tools/list", {}, { expectedStatus: 200 });
     const tools = res.rpc?.result?.tools || [];
     const names = tools.map((t) => t.name);
@@ -560,6 +570,8 @@ async function suiteMcpLifecycle() {
       "code_graph_query",
       "code_get_file",
       "code_get_symbol",
+      "code_rename",
+      "code_get_source",
     ];
     for (const toolName of expectedTools) {
       assert.ok(names.includes(toolName), `Missing MCP tool '${toolName}'. Found: ${names.join(", ")}`);
@@ -569,14 +581,20 @@ async function suiteMcpLifecycle() {
     return `${expectedTools.length}/${expectedTools.length} tools verified`;
   });
 
-  await runTest("MCP prompts/list & prompts/get expose all 3 prompts", async () => {
+  await runTest("MCP prompts/list & prompts/get expose all four prompts", async () => {
     const res = await mcpRequest("prompts/list", {}, { expectedStatus: 200 });
     const prompts = res.rpc?.result?.prompts || [];
     const names = prompts.map((p) => p.name);
-    for (const p of ["brain-loop", "brain-resume", "brain-handoff"]) {
+    for (const p of ["brain-loop", "brain-resume", "brain-handoff", "brain-code"]) {
       assert.ok(names.includes(p), `Missing MCP prompt '${p}'. Found: ${names.join(", ")}`);
     }
 
+    const workspace_id = "c11681be-7f22-45e8-a489-4a6ac0d17180";
+    const code = await mcpRequest("prompts/get", { name: "brain-code", arguments: { workspace_id } });
+    const guide = code.rpc.result.messages[0].content.text;
+    for (const feature of [workspace_id, "impact", "changed_paths", "code_get_source", "expected_snapshot_id"]) {
+      assert.ok(guide.includes(feature), `Missing guidance for ${feature}`);
+    }
     const got = await mcpRequest(
       "prompts/get",
       { name: "brain-resume", arguments: { topic: "quantum-compiler" } },
@@ -587,14 +605,18 @@ async function suiteMcpLifecycle() {
     return `prompts=[${names.join(", ")}]`;
   });
 
-  await runTest("MCP resources/list & resources/read expose all 3 resources", async () => {
+  await runTest("MCP resources/list & resources/read expose four resources including the agent guide", async () => {
     const res = await mcpRequest("resources/list", {}, { expectedStatus: 200 });
     const resources = res.rpc?.result?.resources || [];
     const uris = resources.map((r) => r.uri);
-    for (const u of ["brain://timeline/recent", "brain://handoff/latest", "brain://topics"]) {
+    for (const u of ["brain://timeline/recent", "brain://handoff/latest", "brain://topics", "brain://guide"]) {
       assert.ok(uris.includes(u), `Missing MCP resource '${u}'. Found: ${uris.join(", ")}`);
     }
 
+    const guide = await mcpRequest("resources/read", { uri: "brain://guide" });
+    const loop = await mcpRequest("prompts/get", { name: "brain-loop" });
+    assert.equal(guide.rpc.result.contents[0].text, loop.rpc.result.messages[0].content.text);
+    assert.match(guide.rpc.result.contents[0].text, /code_rename/);
     const readRes = await mcpRequest("resources/read", { uri: "brain://topics" }, { expectedStatus: 200 });
     const contents = readRes.rpc?.result?.contents || [];
     assert.ok(contents.length >= 1, `resources/read returned no contents: ${JSON.stringify(readRes.rpc)}`);
@@ -1101,7 +1123,9 @@ async function suiteStdioBridge() {
       // 3. tools/list
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
       const toolsRes = await waitForId(2);
-      assert.ok((toolsRes.result?.tools || []).length >= 7, `stdio tools/list expected 7 tools: ${JSON.stringify(toolsRes)}`);
+      assert.ok(toolsRes.result.tools.some(t => t.name === "code_get_source"));
+      assert.ok(toolsRes.result.tools.some(t => t.name === "code_rename"));
+      assert.ok(toolsRes.result.tools.find(t => t.name === "code_graph_query").inputSchema.properties.mode.enum.includes("impact"));
 
       // 4. tools/call memory_list_timeline
       child.stdin.write(
@@ -1176,14 +1200,23 @@ async function suiteRestAndImportExport() {
 
     const analytics = await httpJson("/api/analytics", { expectedStatus: 200 });
     assert.ok(analytics.json?.totals, "GET /api/analytics missing totals");
+    assert.equal(typeof analytics.json.workload.symbols, "number");
+    assert.equal(typeof analytics.json.workload.enabled, "number");
     assert.ok(Array.isArray(analytics.json?.by_agent), "GET /api/analytics missing by_agent");
     assert.ok(Array.isArray(analytics.json?.by_date), "GET /api/analytics missing by_date");
     assert.ok(Array.isArray(analytics.json?.top_topics), "GET /api/analytics missing top_topics");
 
     const setup = await httpJson(`/api/setup/configs?url=${encodeURIComponent(BRAIN_URL)}`, { expectedStatus: 200 });
-    const setupText = JSON.stringify(setup.json).toLowerCase();
-    for (const agent of ["antigravity", "claude", "chatgpt", "grok", "cursor"]) {
-      assert.ok(setupText.includes(agent), `GET /api/setup/configs missing agent '${agent}'`);
+    const profiles = setup.json.agents;
+    for (const agent of ["antigravity", "claude-code", "claude-desktop", "chatgpt", "grok", "cursor", "opencode",
+                         "windsurf", "codex", "gemini-cli", "copilot", "cline", "continue"]) {
+      const profile = profiles.find(item => item.id === agent);
+      assert.ok(profile, `GET /api/setup/configs missing agent '${agent}'`);
+      assert.ok(profile.cli_command.endsWith("--dry-run"));
+      assert.ok(profile.instructions.includes(JSON.stringify(agent)));
+      for (const feature of ["brain://guide", "impact", "code_rename", "code_get_source"]) {
+        assert.ok(profile.instructions.includes(feature), `Missing ${feature} for ${agent}`);
+      }
     }
 
     return `topics=${topicList.length}, graph_nodes=${graph.json.nodes.length}, agents=${analytics.json.by_agent.length}`;
@@ -1403,6 +1436,30 @@ async function suiteRestAndImportExport() {
 // ============================================================================
 async function suiteWebSocket() {
   log("\n=== 7. Live WebSocket (/ws) Event Streaming ===");
+
+  await runTest("MCP monitor measures successes and tool errors without publishing arguments", async () => {
+    const route = "/api/analytics/operations";
+    const before = await httpJson(route, { expectedStatus: 200 });
+    assert.equal(before.json.database.connected, true);
+    assert.ok(before.json.database.stats.bytes > 0);
+    assert.ok(before.json.database.latency_ms >= 0);
+    assert.ok(before.json.pool.max >= before.json.pool.size);
+    if (ctx.authMode === "secured") await httpJson(route, { token: "", expectedStatus: 401 });
+
+    const marker = "private-payload-" + RUN_ID;
+    await mcpRequest("ping", { marker }, { expectedStatus: 200 });
+    const bad = await mcpRequest("tools/call", { name: marker, arguments: { marker } }, { expectedStatus: 200 });
+    assert.equal(bad.rpc.result.isError, true);
+    const after = await httpJson(route, { expectedStatus: 200 });
+    assert.ok(!after.text.includes(marker));
+    const { traffic } = after.json;
+    const samples = traffic.recent.filter(e => e.payload.sequence > before.json.traffic.sequence);
+    assert.ok(samples.some(e => e.summary === "ping" && !e.payload.failed));
+    assert.ok(samples.some(e => e.summary === "unknown tool" && e.payload.failed && e.payload.status === 200));
+    assert.ok(traffic.operations["unknown tool"].errors > 0);
+    assert.ok(traffic.minutes.length && traffic.minutes.length <= 60);
+    assert.ok(traffic.recent.length <= 120);
+  });
 
   await runTest("WebSocket /ws receives live event when memory_store_turn is invoked", async () => {
     const wsBase = BRAIN_URL.replace(/^http/, "ws");
@@ -2002,7 +2059,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
     },
   ];
 
-  await runTest("Create Project + 2 Workspaces (spark-7df1 & MOAB)", async () => {
+  await runTest("Create Project + 2 Workspaces (dev-laptop & review-desktop)", async () => {
     const slug = `e2e-code-proj-${RUN_ID}`;
     const projRes = await httpJson("/api/projects", {
       method: "POST",
@@ -2022,28 +2079,28 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
       method: "POST",
       body: {
         name: "feature-code-graph",
-        machine_name: "spark-7df1",
+        machine_name: "dev-laptop",
         branch: "feat/code-graph",
         base_commit: "deadbeef",
       },
       expectedStatus: [200, 201],
     });
     const wsSpark = sparkRes.json?.workspace || sparkRes.json;
-    assert.ok(wsSpark?.id, `Failed to create spark-7df1 workspace: ${sparkRes.text}`);
+    assert.ok(wsSpark?.id, `Failed to create dev-laptop workspace: ${sparkRes.text}`);
     ctx.wsSparkId = wsSpark.id;
 
     const moabRes = await httpJson(`/api/projects/${ctx.projectId}/workspaces`, {
       method: "POST",
       body: {
         name: "feature-code-graph",
-        machine_name: "MOAB",
+        machine_name: "review-desktop",
         branch: "feat/code-graph",
         base_commit: "deadbeef",
       },
       expectedStatus: [200, 201],
     });
     const wsMoab = moabRes.json?.workspace || moabRes.json;
-    assert.ok(wsMoab?.id, `Failed to create MOAB workspace: ${moabRes.text}`);
+    assert.ok(wsMoab?.id, `Failed to create review-desktop workspace: ${moabRes.text}`);
     assert.notEqual(wsSpark.id, wsMoab.id, "Distinct machines should receive distinct workspace IDs");
     ctx.wsMoabId = wsMoab.id;
 
@@ -2052,13 +2109,18 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
     return `project=${ctx.projectId.slice(0, 8)}, spark=${ctx.wsSparkId.slice(0, 8)}, moab=${ctx.wsMoabId.slice(0, 8)}`;
   });
 
-  await runTest("Push uncommitted TS/Py/Rust/SQL files to spark-7df1, sync & pull exact files into MOAB", async () => {
+  const blobTestOptions = { httpJson, mcpToolCall, project: ctx.projectId, authHeaders,
+    base: BRAIN_URL, secured: ctx.authMode === "secured" };
+  await runTest("Workspace files round-trip exact bytes", () => testWorkspaceBlobs(blobTestOptions));
+  await runTest("Thread and memory attachments stay scoped and survive backup", () => testMemoryAttachments(blobTestOptions));
+
+  await runTest("Push uncommitted TS/Py/Rust/SQL files to dev-laptop, sync & pull exact files into review-desktop", async () => {
     assert.ok(ctx.wsSparkId && ctx.wsMoabId, "Requires workspaces");
 
     const pushRes = await httpJson(`/api/workspaces/${ctx.wsSparkId}/push`, {
       method: "POST",
       body: {
-        machine_name: "spark-7df1",
+        machine_name: "dev-laptop",
         branch: "feat/code-graph",
         base_commit: "deadbeef",
         message: `Uncommitted WIP push ${RUN_ID}`,
@@ -2076,7 +2138,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
     const snap1Id = pushRes.json?.snapshot?.id;
     assert.ok(snap1Id, "Missing snapshot.id on push");
 
-    // Cross-machine pull preview from spark-7df1 into MOAB
+    // Cross-machine pull preview from dev-laptop into review-desktop
     const crossPull = await httpJson(
       `/api/workspaces/${ctx.wsMoabId}/pull?source_workspace_id=${encodeURIComponent(ctx.wsSparkId)}`,
       { expectedStatus: 200 }
@@ -2088,7 +2150,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
       assert.equal(got.content, expectedFile.content, `Content mismatch for ${expectedFile.path}`);
     }
 
-    // Materialize sync from spark-7df1 -> MOAB
+    // Materialize sync from dev-laptop -> review-desktop
     const syncRes = await httpJson(`/api/workspaces/${ctx.wsMoabId}/sync-from/${ctx.wsSparkId}`, {
       method: "POST",
       expectedStatus: 200,
@@ -2100,7 +2162,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
     const push2 = await httpJson(`/api/workspaces/${ctx.wsSparkId}/push`, {
       method: "POST",
       body: {
-        machine_name: "spark-7df1",
+        machine_name: "dev-laptop",
         message: `Incremental edit ${RUN_ID}`,
         incremental: true,
         files: [
@@ -2115,6 +2177,26 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
       expectedStatus: 200,
     });
     assert.ok(push2.json?.snapshot?.id, "Missing snapshot2 id");
+
+    // Explorer history is metadata-only. Compare contents by exact workspace, snapshot and path.
+    const historyUrl = `/api/workspaces/${ctx.wsSparkId}/snapshots`;
+    const targetUrl = `${historyUrl}/${push2.json.snapshot.id}`;
+    const history = await httpJson(`${historyUrl}?summary=true`, { expectedStatus: 200 });
+    assert.deepEqual(history.json.snapshots[0].manifest, []);
+    const older = await httpJson(`${historyUrl}?before=${push2.json.snapshot.id}`, { expectedStatus: 200 });
+    assert.equal(older.json.snapshots[0].id, snap1Id);
+    assert.equal(older.json.snapshots[0].manifest.length, sampleFiles.length);
+    const changes = await httpJson(targetUrl, { expectedStatus: 200 });
+    assert.equal(changes.json.base_id, snap1Id);
+    assert.deepEqual(changes.json.changes, [{ path: "src/extra_delta.ts", kind: "added" }]);
+    const pair = await httpJson(`${targetUrl}?base_id=${snap1Id}&path=src%2Fextra_delta.ts`, { expectedStatus: 200 });
+    assert.equal(pair.json.before, null);
+    assert.equal(pair.json.after.content, "export function deltaHelper(): number { return 42; }\n");
+    const reverse = await httpJson(`${historyUrl}/${snap1Id}?base_id=${push2.json.snapshot.id}`, { expectedStatus: 200 });
+    assert.deepEqual(reverse.json.changes, [{ path: "src/extra_delta.ts", kind: "deleted" }]);
+    await httpJson(`${targetUrl}?base_id=${syncRes.json.snapshot.id}`, { expectedStatus: 404 });
+    await httpJson(`${historyUrl}/${syncRes.json.snapshot.id}`, { expectedStatus: 404 });
+    await httpJson(`${targetUrl}?path=..%2Foutside`, { expectedStatus: 400 });
 
     const diffPull = await httpJson(
       `/api/workspaces/${ctx.wsSparkId}/pull?since_snapshot_id=${encodeURIComponent(snap1Id)}`,
@@ -2156,7 +2238,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
     await httpJson(`/api/workspaces/${ctx.wsSparkId}/push`, {
       method: "POST",
       body: {
-        machine_name: "spark-7df1",
+        machine_name: "dev-laptop",
         message: `Multiline string parser regression ${RUN_ID}`,
         incremental: true,
         files: parserProbeFiles,
@@ -2227,7 +2309,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
         { cwd: REPO_ROOT, env: cliEnv, encoding: "utf8", timeout: 20000 }
       );
 
-      // Pull from spark-7df1 into MOAB temp dir via --sync --from-workspace
+      // Pull from dev-laptop into review-desktop temp dir via --sync --from-workspace
       execFileSync(
         process.execPath,
         [
@@ -2262,7 +2344,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
       await httpJson(`/api/workspaces/${ctx.wsSparkId}/push`, {
         method: "POST",
         body: {
-          machine_name: "spark-7df1",
+          machine_name: "dev-laptop",
           message: "Prune deleted file",
           incremental: true,
           files: [],
@@ -2302,7 +2384,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
         `Deleted file/symbol graph nodes were not pruned from GET /api/graph: ${JSON.stringify(nodeNamesAfterDel)}`
       );
 
-      return `CLI push -> MOAB pull exact match + stale node pruning verified`;
+      return `CLI push -> review-desktop pull exact match + stale node pruning verified`;
     } finally {
       fs.rmSync(tmpSpark, { recursive: true, force: true });
       fs.rmSync(tmpMoab, { recursive: true, force: true });
@@ -2310,7 +2392,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
   });
 
   await runTest("AST/symbol/dependency graph & MCP code_get_file/code_get_symbol/code_graph_query work with zero disk reads", async () => {
-    assert.ok(ctx.wsSparkId, "Requires spark-7df1 workspace");
+    assert.ok(ctx.wsSparkId, "Requires dev-laptop workspace");
 
     // REST code search & file endpoints
     const searchRes = await httpJson(
@@ -2340,7 +2422,7 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
 
     // MCP code & workspace tools
     const wsList = await mcpToolCall("workspace_list", { project_id: ctx.projectId });
-    assert.ok(JSON.stringify(wsList.parsed).includes("spark-7df1"), "workspace_list missing spark-7df1");
+    assert.ok(JSON.stringify(wsList.parsed).includes("dev-laptop"), "workspace_list missing dev-laptop");
 
     const wsStatus = await mcpToolCall("workspace_sync_status", { workspace_id: ctx.wsSparkId });
     assert.ok(JSON.stringify(wsStatus.parsed).includes("src/auth.ts") || wsStatus.parsed?.snapshot_count >= 1 || wsStatus.parsed?.file_count >= 5, `workspace_sync_status unexpected: ${wsStatus.rawText}`);
@@ -2367,7 +2449,133 @@ async function suiteR1ProjectsWorkspacesCodeGraph() {
     const mcpGraphBlob = `${mcpGraph.rawText}\n${JSON.stringify(mcpGraph.parsed)}`;
     assert.ok(mcpGraphBlob.includes("GraphIndex"), "code_graph_query missing GraphIndex node/symbol");
 
-    return `REST + all 5 code/workspace MCP tools verified without local disk access`;
+    return "REST and core code retrieval tools verified without local disk access";
+  });
+
+  await runTest("Workspace code analysis traces callers, changes and scope through REST and MCP", async () => {
+    const base = `/api/workspaces/${ctx.wsSparkId}/intelligence`;
+    const { json: impact } = await httpJson(`${base}?mode=impact&symbol_name=verifyToken&depth=1`, { expectedStatus: 200 });
+    const route = impact.nodes.find(n => n.name === "handleAuthRequest");
+    assert.equal(route?.depth, 1, "Expected handleAuthRequest to call verifyToken directly");
+    const { parsed: trace } = await mcpToolCall("code_graph_query", {
+      workspace_id: ctx.wsSparkId, mode: "trace", node_id: route.id, target_id: impact.focus,
+    });
+    assert.equal(trace.trace_found, true);
+    assert.equal(trace.edges[0].relation, "calls");
+    assert.equal(trace.edges[0].line, 5);
+    assert.equal(trace.edges[0].confidence, "inferred");
+    const { json: changes } = await httpJson(`${base}?mode=changes`, { expectedStatus: 200 });
+    assert.ok(changes.deleted_paths.includes("src/to_delete.ts"));
+    assert.equal(changes.stats.changed, 0, "Unchanged active files must not count as edits");
+    await httpJson(`/api/workspaces/${ctx.wsMoabId}/intelligence?mode=context&node_id=${route.id}`, {
+      expectedStatus: 404,
+    });
+    return "line-level evidence, snapshot deletions and cross-workspace isolation verified";
+  });
+
+  // Keep the workbench fixture intact for later browser checks. Each run gets a
+  // separate machine workspace so a failed test never mutates a user's sources.
+  let ws, base, id, original;
+  await runTest("Impact covers direct and transitive callers, affected tests, execution paths and Git paths", async () => {
+    const created = await httpJson(`/api/projects/${ctx.projectId}/workspaces`, {
+      method: "POST", body: { name: "impact", machine_name: "lab", branch: "main" }, expectedStatus: [200, 201],
+    });
+    ws = (created.json.workspace || created.json).id;
+    base = `/api/workspaces/${ws}`;
+    const files = [
+      { path: "src/price.ts", content: "export function calculateFare() { return 3; }\n" },
+      { path: "src/route.ts", content: "import { calculateFare } from './price';\nexport function planJourney() { return calculateFare(); }\n// calculateFare\n" },
+      { path: "tests/journey.test.ts", content: "import { planJourney } from '../src/route';\nexport function testJourney() { return planJourney(); }\n" },
+      { path: "src/local.ts", content: "export function example(calculateFare: number) { return calculateFare; }\n" },
+    ];
+    const pushed = await httpJson(base + "/push", {method:"POST", body:{files,incremental:true}, expectedStatus:200});
+    original = pushed.json.snapshot.id;
+    const graph = (mode, opts = {}) => mcpToolCall("code_graph_query", {workspace_id:ws, mode, ...opts}).then(r => r.parsed);
+    const res = await graph("impact", {symbol_name: "calculateFare"});
+    id = res.focus;
+    assert.ok(id);
+    assert.equal(res.impact.direct, 1);
+    assert.equal(res.impact.transitive, 1);
+    assert.equal(res.impact.tests[0].path, "tests/journey.test.ts");
+    assert.equal((await graph("impact", {node_id:id, depth:1})).impact.depth_limited, true);
+    const path = await graph("flows", {symbol_name:"testJourney"});
+    assert.ok(path.flows.some(f => f.steps.at(-1) === id && f.steps.length === 3));
+    const proposal = await graph("changes", {changed_paths:["src/price.ts","untracked.ts"]});
+    assert.equal(proposal.proposed, true);
+    assert.deepEqual(proposal.impact.unmatched_paths, ["untracked.ts"]);
+    assert.equal(proposal.impact.test_count, 1);
+    await httpJson(`/api/workspaces/${ctx.wsSparkId}/intelligence?mode=changes&base_id=${original}`, { expectedStatus:404 });
+    return "three-node path, projected Git changes, unknown paths and scoped baseline verified";
+  });
+
+  await runTest("Workspace documents and transcript evidence resolve to code, stay isolated and can be removed", async () => {
+    assert.ok(ws && id);
+    const post = body => httpJson(base + "/media", { method:"POST", body, expectedStatus:[200,201] });
+    const md = await post({path:"guide.md",content:"# Journey cost\nThe planner calls `calculateFare`.\n"});
+    const asset = md.json.asset;
+    assert.ok(asset.links.some(e => e.target_id === id && e.line === 2));
+    const { parsed: full } = await mcpToolCall("code_get_source", {workspace_id:ws,id:asset.id});
+    assert.match(full.asset.text, /calculateFare/);
+    const { json: linked } = await httpJson(base + "/intelligence?mode=context&node_id=" + asset.id,{expectedStatus:200});
+    assert.ok(linked.edges.some(e => e.target === id && e.confidence === "resolved"));
+    const v = (await post({path:"design.mp4",transcript:"Journey Planning depends on Ticket Sales."})).json.asset;
+    assert.ok(v.links.some(e => e.relation === "depends_on" && e.confidence === "inferred"));
+    await httpJson(`/api/workspaces/${ctx.wsSparkId}/media?id=${asset.id}`, { expectedStatus:404 });
+    await httpJson(base + "/media",{method:"POST",body:{path:"../private.txt",content:"Bad path"},expectedStatus:400});
+    for (const entry of [asset, v]) {
+      await httpJson(base + "/media?id=" + entry.id, {method:"DELETE",expectedStatus:200});
+      await httpJson(base + "/media?id=" + entry.id, {expectedStatus:404});
+    }
+    return "resolved symbols, line evidence, inferred relationships and scoped removal verified";
+  });
+
+  await runTest("Semantic rename previews, checks snapshot freshness, applies through MCP and reindexes", async () => {
+    assert.ok(ws && id);
+    const args = {workspace_id:ws,node_id:id,new_name:"priceJourney"};
+    const preview = (await mcpToolCall("code_rename", args)).parsed;
+    assert.equal(preview.applied, false);
+    assert.equal(preview.snapshot_id, original);
+    assert.equal(preview.edit_count, 3);
+    assert.deepEqual(preview.files.map(f => f.path).sort(), ["src/price.ts","src/route.ts"]);
+    await httpJson(base + "/rename",{method:"POST",body:{...args,apply:true},expectedStatus:400});
+    const apply = {...args,apply:true,expected_snapshot_id:original};
+    const updated = (await mcpToolCall("code_rename",apply)).parsed;
+    assert.ok(updated.applied && updated.new_snapshot_id !== original);
+    await httpJson(base + "/rename",{method:"POST",body:apply,expectedStatus:409});
+    const after = (await httpJson(base + "/intelligence?mode=impact&symbol_name=priceJourney",{expectedStatus:200})).json;
+    assert.equal(after.impact.test_count, 1);
+    const route = (await httpJson(`/api/code/file?workspace_id=${ws}&path=src/route.ts`, {expectedStatus:200})).text;
+    assert.ok(route.includes("return priceJourney();") && route.includes("// calculateFare"));
+    await httpJson(base + "/push", { method:"POST",body:{files:[],incremental:true,deleted_paths:["src/price.ts"]},expectedStatus:200 });
+    const diff = (await httpJson(base + "/intelligence?mode=changes",{expectedStatus:200})).json;
+    assert.equal(diff.impact.risk,"high");
+    assert.ok(diff.impact.broken_references > 0);
+    assert.ok(diff.impact.tests.some(t => t.path === "tests/journey.test.ts"));
+    assert.ok(diff.symbol_changes.some(s => s.name === "priceJourney" && s.kind === "removed"));
+    return "rename, preserved shadowing and comments, stale rejection, deleted symbol impact verified";
+  });
+
+  await runTest("Index an existing synced document and exclude stale evidence after a push", async () => {
+    const path = "docs/guide.md";
+    const push = content => httpJson(base + "/push", {
+      method: "POST", body: { files: [{path,content}], incremental: true }, expectedStatus: 200,
+    });
+    const index = async () => (await httpJson(base + "/media", {
+      method: "POST", body: { path }, expectedStatus: 200,
+    })).json.asset;
+    await push("# Journeys\nDispatch calls planJourney.");
+    const doc = await index();
+    assert.ok(doc.from_workspace && !doc.stale);
+    assert.ok(doc.links.some(e => e.target === "planJourney"));
+    await push("# Journeys\nDispatch uses Revenue.");
+    const source = await mcpToolCall("code_get_source", {workspace_id:ws, id:doc.id});
+    assert.equal(source.parsed.asset.stale, true);
+    await httpJson(base + "/intelligence?mode=context&node_id=" + doc.id, {expectedStatus:404});
+    const current = await index();
+    assert.equal(current.id, doc.id);
+    assert.equal(current.stale, false);
+    assert.ok(!current.links.some(e => e.target === "planJourney"));
+    return "synced source freshness, stable ID and re-index verified";
   });
 }
 
@@ -2381,16 +2589,9 @@ async function suiteR2BrowserGraphControls() {
     return;
   }
 
-  const playwrightEntry =
-    "/home/shlbnd/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs";
-
-  let playwrightMod = null;
+  let playwrightMod;
   try {
-    if (fs.existsSync(playwrightEntry)) {
-      playwrightMod = await import(pathToFileURL(playwrightEntry).href);
-    } else {
-      playwrightMod = await import("playwright");
-    }
+    playwrightMod = loadPlaywright();
   } catch (err) {
     skipTest("Playwright Knowledge Graph drill-down & force controls", `Playwright unavailable: ${err.message}`);
     return;
@@ -2410,9 +2611,7 @@ async function suiteR2BrowserGraphControls() {
       browser = await chromium.launch({ headless: true, executablePath: fallbackBin });
     }
 
-    const defaultShotDir = "/home/shlbnd/.gemini/antigravity/brain/9c712a7b-7781-4935-b569-f03a42699885";
-    const screenshotDir =
-      process.env.BRAIN_SCREENSHOT_DIR || (fs.existsSync(defaultShotDir) ? defaultShotDir : null);
+    const screenshotDir = process.env.BRAIN_SCREENSHOT_DIR;
 
     async function saveShot(page, filename) {
       if (!screenshotDir) return;
@@ -2483,6 +2682,24 @@ async function suiteR2BrowserGraphControls() {
       );
       await saveShot(page, "v3-01-dashboard-light.png");
 
+      await clickSidebarItem("Analytics");
+      await page.getByText("Database health", { exact: true }).waitFor({ state: "visible" });
+      await page.locator(".monitor-tabs button").filter({ hasText: "MCP traffic" }).click();
+      const monitor = page.locator(".monitor");
+      await monitor.getByPlaceholder("Filter by operation or client").fill("ping");
+      await monitor.getByRole("button", { name: "Pause", exact: true }).click();
+      const client = await mcpRequest("initialize", {
+        protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "codex-cli", version: "test" }
+      }, { sessionId: null, ignoreSessionUpdate: true, expectedStatus: 200 });
+      await mcpRequest("ping", {}, { sessionId: client.headers.get("mcp-session-id"), ignoreSessionUpdate: true, expectedStatus: 200 });
+      await monitor.getByRole("button", { name: "Resume", exact: true }).click();
+      const liveRow = monitor.locator("section").filter({ hasText: "Recent MCP requests" }).locator("tbody tr").first();
+      await liveRow.filter({ hasText: "ping" }).filter({ hasText: "Codex" }).waitFor({ timeout: 4000 });
+      await monitor.locator(".monitor-tabs button").filter({ hasText: "Infrastructure" }).click();
+      await monitor.getByText("Vector indexes", { exact: true }).waitFor();
+      await monitor.locator(".monitor-tabs button").filter({ hasText: "Memory" }).click();
+      await monitor.locator(".plot rect").first().waitFor();
+
       // 3. Workflows & Agents (Visual Step Builder + Starter Templates, no raw JSON forced)
       await clickSidebarItem("Workflows & Agents", "Workflows");
       await page.waitForTimeout(500);
@@ -2504,8 +2721,8 @@ async function suiteR2BrowserGraphControls() {
       assert.equal(visibleRawJsonArea, false, "WorkflowsView still exposes a raw JSON DAG textarea by default!");
       await saveShot(page, "v3-02-workflows-light.png");
 
-      // 4. Email & Connectors (Zero-Azure-ID M365 modal + 2-field Gmail modal)
-      await clickSidebarItem("Email & Connectors", "Connectors");
+      // 4. Connectors (Zero-Azure-ID M365 modal + 2-field Gmail modal)
+      await clickSidebarItem("Connectors");
       await page.waitForTimeout(500);
       const connText = (await page.locator("body").innerText()).toLowerCase();
       assert.ok(
@@ -2515,7 +2732,7 @@ async function suiteR2BrowserGraphControls() {
 
       // 4a. Open Connect Microsoft 365 modal & assert ZERO Azure Client ID / Tenant ID fields visible by default
       const m365Btn = page
-        .locator('[data-testid="featured-card-m365"] button:has-text("Connect Microsoft 365"), button:has-text("Connect Microsoft 365")')
+        .locator('[data-testid="catalog-email_m365"]')
         .first();
       await m365Btn.click();
       const m365Modal = page.locator('[data-testid="m365-wizard-modal"]');
@@ -2534,7 +2751,7 @@ async function suiteR2BrowserGraphControls() {
 
       // 4b. Open Connect Gmail modal & assert 2-field Gmail Address + App Password (zero raw token textboxes)
       const gmailBtn = page
-        .locator('[data-testid="featured-card-gmail"] button:has-text("Connect Gmail"), button:has-text("Connect Gmail")')
+        .locator('[data-testid="catalog-email_gmail"]')
         .first();
       await gmailBtn.click();
       const gmailModal = page.locator('[data-testid="gmail-wizard-modal"]');
@@ -2554,14 +2771,56 @@ async function suiteR2BrowserGraphControls() {
       await page.keyboard.press("Escape");
       await page.waitForTimeout(250);
 
-      // 5. Workspaces & Code
-      await clickSidebarItem("Workspaces & Code", "Projects");
-      await page.waitForTimeout(500);
-      const projectsText = (await page.locator("body").innerText()).toLowerCase();
-      assert.ok(
-        projectsText.includes("workspace") || projectsText.includes("project"),
-        "Workspaces & Code view did not render"
-      );
+      // 5. Browse the synced source tree and inspect the last deletion in snapshot history.
+      await clickSidebarItem("Projects", "Workspaces & Code");
+      const projects = page.getByTestId("projects-view");
+      await projects.waitFor({ state: "visible" });
+      if (ctx.wsSparkId) {
+        await projects.getByRole("button", { name: /^Select project,/ }).click();
+        await projects.locator(".project-options").getByText(`E2E Code Graph Project ${RUN_ID}`, { exact: true }).click();
+        await projects.getByRole("button", { name: /^Select workspace,/ }).click();
+        await projects.locator(".project-options").getByText("feature-code-graph · dev-laptop", { exact: true }).click();
+        await projects.getByLabel("Filter files").fill("auth.ts");
+        await projects.locator('.project-tree [title="src/auth.ts"]').click();
+        await projects.locator(".project-line").filter({ hasText: "verifyToken" }).first().waitFor();
+        await projects.getByTestId("projects-tab-changes").click();
+        await projects.locator('.project-tree [title="src/to_delete.ts"]').click();
+        await projects.locator(".project-line.deleted").filter({ hasText: "ephemeralFlag" }).waitFor();
+        await saveShot(page, "projects-snapshot-diff.png");
+        await projects.getByRole("button", { name: "Analyze impact" }).click();
+        await projects.locator(".ci-impact").waitFor();
+        await projects.locator(".ci-panel").getByText("src/to_delete.ts", { exact: true }).first().waitFor();
+        await clickSidebarItem("Knowledge Graph");
+        await page.getByTestId("graph-category-code").click();
+        await page.getByLabel("Open a workspace code graph").selectOption(ctx.wsSparkId);
+        await page.getByRole("heading", { name: "Workspace map" }).waitFor();
+        await projects.getByRole("button", { name: "Snapshot impact" }).click();
+        await page.getByRole("heading", { name: "Snapshot impact", level: 3 }).waitFor();
+        await projects.getByLabel("Find a file or symbol").fill("verifyToken");
+        await projects.locator(".ci-results").getByText("verifyToken", { exact: true }).first().click();
+        await projects.getByRole("button", { name: "Rename", exact: true }).click();
+        const rename = page.getByRole("dialog", { name: "Rename symbol" });
+        await rename.getByLabel("New name").fill("validateSessionToken");
+        await rename.getByRole("button", { name: "Preview edits" }).click();
+        await rename.locator("ins").filter({hasText:"validateSessionToken"}).first().waitFor({timeout:10000});
+        await rename.getByRole("button", { name: "Cancel" }).click();
+        await projects.getByRole("button", { name: "Sources", exact: true }).click();
+        const sources = page.getByRole("dialog", { name: "Graph sources" });
+        await sources.getByRole("button", { name: "Add source" }).click();
+        await sources.getByRole("button", { name: "Paste text or transcript" }).click();
+        await sources.getByLabel("Source path").fill("review.mp4");
+        await sources.getByLabel("Extracted text").fill("Session review uses verifyToken.");
+        await sources.getByRole("button", { name: "Extract and link" }).click();
+        await sources.locator("article").getByRole("button", {name:"verifyToken",exact:true}).first().waitFor();
+        await sources.locator("article small button").first().click();
+        await sources.locator("mark").filter({hasText:"verifyToken"}).waitFor();
+        await sources.getByRole("button", { name: "Open in graph" }).click();
+        await projects.getByRole("button", { name: "View source" }).click();
+        await sources.getByRole("button", { name: "Remove", exact: true }).click();
+        await sources.getByRole("button", { name: "Confirm removal" }).click();
+        await sources.getByRole("button", { name: "Add source" }).waitFor();
+        await sources.getByRole("button", { name: "Close dialog" }).click();
+      }
 
       // 6. Conversations (Threads & Handoff)
       await clickSidebarItem("Conversations", "Threads");
@@ -2856,10 +3115,10 @@ async function suiteR2BrowserGraphControls() {
       );
 
       await page.goto(BRAIN_URL, { waitUntil: "networkidle", timeout: 30000 });
-      await page.locator('aside button:has-text("Email & Connectors")').first().click();
+      await page.locator('aside button:has-text("Connectors")').first().click();
       await page.waitForTimeout(600);
 
-      await page.locator('[data-testid="featured-card-gmail"] button:has-text("Connect Gmail")').first().click();
+      await page.locator('[data-testid="catalog-email_gmail"]').first().click();
       const modal = page.locator('[data-testid="gmail-wizard-modal"]');
       await modal.waitFor({ state: "visible", timeout: 5000 });
 
@@ -2907,7 +3166,7 @@ async function suiteR2BrowserGraphControls() {
 
       const reauthOnGmail = await page.evaluate((name) => {
         return Array.from(document.querySelectorAll('button[title="Reconnect Google Gmail account"]')).some(
-          (b) => (b.textContent || "").includes("Re-authenticate") && (b.closest("div.rounded-xl")?.textContent || "").includes(name)
+          (b) => (b.textContent || "").includes("Re-authenticate") && (b.closest('[data-testid="connector-row"]')?.textContent || "").includes(name)
         );
       }, `Gmail (${probeEmail})`);
       assert.equal(reauthOnGmail, true, "Gmail connector card missing Re-authenticate button");
@@ -2948,7 +3207,7 @@ async function suiteR3AgentsWorkflowsScheduler() {
   }
 
   await runTest("Workspace-scoped brain_graph_agent executes using graph context (graph_hits > 0, disk_reads === 0)", async () => {
-    assert.ok(ctx.wsSparkId, "Requires spark-7df1 workspace from R1");
+    assert.ok(ctx.wsSparkId, "Requires dev-laptop workspace from R1");
     const runRes = await httpJson("/api/agents/run", {
       method: "POST",
       body: {
@@ -2974,7 +3233,7 @@ async function suiteR3AgentsWorkflowsScheduler() {
   });
 
   await runTest("Multi-step DAG workflow rejects cycles, runs parallel branches & propagates upstream outputs", async () => {
-    assert.ok(ctx.wsSparkId, "Requires spark-7df1 workspace from R1");
+    assert.ok(ctx.wsSparkId, "Requires dev-laptop workspace from R1");
 
     // Cycle detection check
     await httpJson("/api/workflows", {
@@ -3151,7 +3410,7 @@ async function suiteR3AgentsWorkflowsScheduler() {
   });
 
   await runTest("PATCH /api/workflows/{id} updates workflow name & graph_spec in-place, rejects DAG cycles (400), and runs cleanly", async () => {
-    assert.ok(ctx.wsSparkId, "Requires spark-7df1 workspace from R1");
+    assert.ok(ctx.wsSparkId, "Requires dev-laptop workspace from R1");
 
     const createRes = await httpJson("/api/workflows", {
       method: "POST",
@@ -3638,6 +3897,62 @@ async function suiteR4ConnectorsAndIngestion() {
     assert.equal(patchedConn?.config?.password, "***", "Masked secret did not remain redacted after PATCH");
 
     return `5 connector types created, secrets redacted across POST/GET/PATCH`;
+  });
+
+  await runTest("Connector catalog and mapped custom JSON input, duplicate detection and pause", async () => {
+    const inventory = (await httpJson("/api/connectors", { expectedStatus: 200 })).json;
+    const custom = inventory.catalog.find((entry) => entry.connector_type === "custom");
+    assert.equal(custom.mode, "push");
+    assert.ok(custom.fields.some((field) => field.key === "content_path"));
+    await httpJson("/api/connectors", {
+      method: "POST", expectedStatus: 400, body: { name: "Invalid", connector_type: "custom:../invalid" },
+    });
+    const created = await httpJson("/api/connectors", {
+      method: "POST", expectedStatus: 201, body: {
+        name: `Ticket feed ${RUN_ID}`, connector_type: "custom:tickets",
+        topic_slug: `tickets-${RUN_ID}`, config: { content_path: "issue.body", title_path: "issue.title" },
+      },
+    });
+    const url = `/api/connectors/${created.json.id}`;
+    const record = { id: 42, issue: { title: "Example", body: `Issue ${RUN_ID}` } };
+    try {
+      await httpJson(`${url}/sync`, { method: "POST", expectedStatus: 400 });
+      await httpJson(`${url}/ingest`, { method: "POST", body: [record, {}], expectedStatus: 400 });
+      const first = await httpJson(`${url}/ingest`, { method: "POST", body: [record], expectedStatus: 200 });
+      assert.equal(first.json.memories_created, 1);
+      assert.equal(first.json.connector_type, "custom:tickets");
+      const second = await httpJson(`${url}/ingest`, { method: "POST", body: record, expectedStatus: 200 });
+      assert.equal(second.json.memories_skipped, 1);
+      const runs = (await httpJson(`${url}/runs`, { expectedStatus: 200 })).json.runs;
+      assert.deepEqual(runs.map((r) => r.status), ["completed", "completed", "failed"]);
+      await httpJson(url, { method: "PATCH", body: { enabled: false }, expectedStatus: 200 });
+      await httpJson(`${url}/ingest`, { method: "POST", body: record, expectedStatus: 400 });
+    } finally {
+      await httpJson(url, { method: "DELETE", expectedStatus: [200, 204] });
+    }
+  });
+
+  await runTest("MIME file originals are recoverable after repeated connector ingestion", async () => {
+    const data = Buffer.from([0, 0xff, 10, 13, 1, 2, 3]);
+    const content = [
+      "From: QA <qa@example.com>", "To: Receiver <user@example.com>", "Subject: File test",
+      `Message-ID: <asset-${RUN_ID}@example.com>`, "MIME-Version: 1.0",
+      'Content-Type: multipart/mixed; boundary="file-boundary"', "",
+      "--file-boundary", "Content-Type: text/plain", "", "The file is attached.",
+      "--file-boundary", "Content-Type: application/octet-stream",
+      'Content-Disposition: attachment; filename="original.bin"', "Content-Transfer-Encoding: base64", "",
+      data.toString("base64"), "--file-boundary--", "",
+    ].join("\r\n");
+    const ingest = async () => (await httpJson("/api/ingest/email", {
+      method: "POST", body: { format: "eml", content, topic: "files-" + RUN_ID }, expectedStatus: 201,
+    })).json;
+    const result = await ingest();
+    assert.equal((await ingest()).memories_skipped, 1);
+    const files = (await httpJson(`/api/memories/${result.memory_ids[0]}/attachments`, { expectedStatus: 200 })).json.attachments;
+    assert.equal(files.length, 1);
+    assert.equal(files[0].name, "original.bin");
+    const res = await fetch(`${BRAIN_URL}/api/attachments/${files[0].id}`, { headers: authHeaders() });
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), data);
   });
 
   await runTest("Ingest MBOX, EML, Plaud & MCP fixtures + verify deduplication on re-ingest", async () => {
@@ -4333,11 +4648,7 @@ async function suiteR4ConnectorsAndIngestion() {
 
       // 5. Chromium UI check: Plaud card opens Plaud MCP OAuth dialog (no raw API Key prompt) & shows Re-authenticate
       if (!SKIP_BROWSER) {
-        const playwrightEntry =
-          "/home/shlbnd/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs";
-        const playwrightMod = fs.existsSync(playwrightEntry)
-          ? await import(pathToFileURL(playwrightEntry).href)
-          : await import("playwright");
+        const playwrightMod = loadPlaywright();
         const chromium = playwrightMod.chromium || playwrightMod.default?.chromium;
         try {
           browser = await chromium.launch({ headless: true });
@@ -4351,10 +4662,10 @@ async function suiteR4ConnectorsAndIngestion() {
         }
         const page = await bctx.newPage();
         await page.goto(BRAIN_URL, { waitUntil: "networkidle", timeout: 30000 });
-        await page.locator('aside button:has-text("Email & Connectors")').first().click();
+        await page.locator('aside button:has-text("Connectors")').first().click();
         await page.waitForTimeout(500);
 
-        await page.locator('[data-testid="featured-card-plaud"]').first().click();
+        await page.locator('[data-testid="catalog-plaud"]').first().click();
         const modal = page.locator('[data-testid="plaud-wizard-modal"]');
         await modal.waitFor({ state: "visible", timeout: 5000 });
         const modalText = await modal.innerText();
@@ -4366,7 +4677,7 @@ async function suiteR4ConnectorsAndIngestion() {
 
         const hasPlaudReauth = await page.evaluate((email) => {
           return Array.from(document.querySelectorAll('button[title="Reconnect Plaud MCP account"]')).some(
-            (b) => (b.closest("div.rounded-xl")?.textContent || "").includes(email)
+            (b) => (b.closest('[data-testid="connector-row"]')?.textContent || "").includes(email)
           );
         }, plaudUserEmail);
         assert.equal(hasPlaudReauth, true, "Connected Plaud MCP card missing Re-authenticate button");
@@ -5242,11 +5553,11 @@ async function suiteR5DataPreservation() {
     }
 
     if (!ALLOW_FRESH_DB) {
-      assert.ok(c.memories >= 67768, `memories=${c.memories} < pre-upgrade spark-54b2 baseline 67768`);
-      assert.ok(c.threads >= 2347, `threads=${c.threads} < pre-upgrade spark-54b2 baseline 2347`);
-      assert.ok(c.topics >= 171, `topics=${c.topics} < pre-upgrade spark-54b2 baseline 171`);
-      assert.ok(nodesCount >= 204, `nodes=${nodesCount} < pre-upgrade spark-54b2 baseline 204`);
-      assert.ok(edgesCount >= 460, `edges=${edgesCount} < pre-upgrade spark-54b2 baseline 460`);
+      assert.ok(c.memories >= 67768, `memories=${c.memories} < pre-upgrade historical baseline 67768`);
+      assert.ok(c.threads >= 2347, `threads=${c.threads} < pre-upgrade historical baseline 2347`);
+      assert.ok(c.topics >= 171, `topics=${c.topics} < pre-upgrade historical baseline 171`);
+      assert.ok(nodesCount >= 204, `nodes=${nodesCount} < pre-upgrade historical baseline 204`);
+      assert.ok(edgesCount >= 460, `edges=${edgesCount} < pre-upgrade historical baseline 460`);
     }
 
     return `memories=${c.memories}, threads=${c.threads}, topics=${c.topics}, nodes=${nodesCount}, edges=${edgesCount}`;

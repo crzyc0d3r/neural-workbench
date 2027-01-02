@@ -1,6 +1,11 @@
 mod api;
+mod attachments;
 mod auth;
+mod blobs;
+mod code_intelligence;
+mod code_media;
 mod code_parser;
+mod code_rename;
 mod config;
 mod connectors;
 mod core;
@@ -11,6 +16,7 @@ mod import_export;
 mod mcp;
 mod models;
 mod oauth;
+mod operations;
 mod taskgraph;
 mod worker;
 mod workflow_providers;
@@ -51,6 +57,7 @@ pub struct AppState {
     pub enrichment: EnrichmentService,
     pub worker_notify: Arc<Notify>,
     pub ws: WsHub,
+    pub monitor: operations::Monitor,
     pub ws_tickets: WsTicketStore,
     pub task_cancels: Arc<RwLock<HashMap<Uuid, watch::Sender<bool>>>>,
 }
@@ -82,6 +89,7 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
         .allow_origin(AllowOrigin::list(allowed))
         .allow_methods([
             Method::GET,
+            Method::HEAD,
             Method::POST,
             Method::PATCH,
             Method::PUT,
@@ -92,10 +100,19 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::ACCEPT,
+            header::RANGE,
+            header::IF_RANGE,
             header::HeaderName::from_static("mcp-session-id"),
             header::HeaderName::from_static("mcp-protocol-version"),
         ])
-        .expose_headers([header::HeaderName::from_static("mcp-session-id")])
+        .expose_headers([
+            header::HeaderName::from_static("mcp-session-id"),
+            header::HeaderName::from_static("x-blob-hash"),
+            header::CONTENT_DISPOSITION,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::ETAG,
+        ])
 }
 
 #[tokio::main]
@@ -134,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
         enrichment: EnrichmentService::new(&config),
         worker_notify: Arc::new(Notify::new()),
         ws: WsHub::new(256),
+        monitor: operations::Monitor::default(),
         ws_tickets: WsTicketStore::default(),
         task_cancels: Arc::new(RwLock::new(HashMap::new())),
         config: config.clone(),
@@ -165,13 +183,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ingest/email", post(connectors::ingest_email_handler))
         .route("/api/ingest/plaud", post(connectors::ingest_plaud_handler))
         .route("/api/ingest/mcp", post(connectors::ingest_mcp_handler))
+        .route(
+            "/api/connectors/{id}/ingest",
+            post(connectors::ingest_custom_handler),
+        )
         .layer(DefaultBodyLimit::max(import_limit_bytes));
 
     let mut app = Router::new()
         // MCP Streamable HTTP
         .route(
             "/mcp",
-            post(mcp::mcp_post).get(mcp::mcp_get).delete(mcp::mcp_delete),
+            post(mcp::mcp_post).get(mcp::mcp_get).delete(mcp::mcp_delete)
+                .layer(axum::middleware::from_fn_with_state(state.clone(), operations::track_mcp)),
         )
         // OAuth 2.1 Discovery & Endpoints
         .route(
@@ -212,6 +235,18 @@ async fn main() -> anyhow::Result<()> {
             get(api::list_topics_handler).post(api::create_topic_handler),
         )
         // Threads & Handoffs
+        .route(
+            "/api/threads/{id}/attachments",
+            get(attachments::thread_files).post(attachments::upload_thread),
+        )
+        .route(
+            "/api/memories/{id}/attachments",
+            get(attachments::memory_files).post(attachments::upload_memory),
+        )
+        .route(
+            "/api/attachments/{id}",
+            get(attachments::download).delete(attachments::delete),
+        )
         .route("/api/threads", get(api::list_threads_handler))
         .route("/api/threads/merge", post(api::merge_threads_handler))
         .route(
@@ -233,6 +268,7 @@ async fn main() -> anyhow::Result<()> {
         // Search & Analytics
         .route("/api/search", post(api::search_handler))
         .route("/api/analytics", get(api::analytics_handler))
+        .route("/api/analytics/operations", get(operations::snapshot_handler))
         // R1: Projects, Workspaces, Uncommitted Code Sync & Code Graph
         .route(
             "/api/projects",
@@ -266,8 +302,31 @@ async fn main() -> anyhow::Result<()> {
             get(workspaces::list_workspace_snapshots_handler),
         )
         .route(
+            "/api/workspaces/{id}/blob",
+            get(blobs::get_handler).put(blobs::put_handler),
+        )
+        .route(
             "/api/workspaces/{id}/files",
             get(workspaces::list_workspace_files_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/snapshots/{snapshot}",
+            get(workspaces::compare_snapshot_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/intelligence",
+            get(code_intelligence::intelligence_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/rename",
+            post(code_rename::rename_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/media",
+            get(code_media::list_handler)
+                .post(code_media::ingest_handler)
+                .delete(code_media::delete_handler)
+                .layer(DefaultBodyLimit::max(import_limit_bytes.min(36 * 1024 * 1024))),
         )
         .route("/api/code/file", get(workspaces::get_code_file_handler))
         .route("/api/code/search", get(workspaces::search_code_handler))

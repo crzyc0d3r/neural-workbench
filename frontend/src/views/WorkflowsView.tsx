@@ -1164,7 +1164,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
   const featuredTemplates = pickFeaturedTemplates();
 
   return (
-    <div className="h-full w-full overflow-y-auto px-5 lg:px-8 py-6">
+    <div className="h-full w-full overflow-y-auto page-wrap">
       <div className="flex flex-col gap-6 pb-10">
         {/* Hero / Action Header */}
         <header className="flex flex-col gap-5">
@@ -1175,7 +1175,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2.5 flex-wrap">
-                  <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">Workflows &amp; Agent Studio</h1>
+                  <h1 className="page-title">Workflows and agents</h1>
                   {liveRunCount > 0 && (
                     <button
                       type="button"
@@ -1191,8 +1191,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
                   )}
                 </div>
                 <p className="mt-0.5 text-[13px] text-[var(--text-secondary)] max-w-2xl">
-                  Design multi-agent pipelines, CLI agents, and SQL &amp; web automations on a visual canvas — then run, schedule, and
-                  watch every step live.
+                  Build workflows, schedule runs and inspect results.
                 </p>
               </div>
             </div>
@@ -1242,7 +1241,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
           </div>
 
           <div className="flex flex-col lg:flex-row lg:items-center gap-3 justify-between">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="workflow-actions flex flex-wrap items-center gap-2">
               <button type="button" className="ui-btn-primary" onClick={startNewWorkflow}>
                 <Plus className="h-4 w-4" /> New Workflow
               </button>
@@ -1321,7 +1320,7 @@ export function WorkflowsView({ refreshSignal, onNotify, onDataMutated, onOpenPr
                   onClick={() => openGallery('all')}
                   className="text-left text-[13px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent)] transition-colors"
                 >
-                  Explore {builtinCount}+ Prebuilt Agent &amp; Data Templates <ArrowRight className="inline h-3.5 w-3.5 -mt-0.5" />
+                  Explore {builtinCount} templates <ArrowRight className="inline h-3.5 w-3.5 -mt-0.5" />
                 </button>
               </div>
               <div className="flex items-center gap-1.5 overflow-x-auto md:ml-auto pb-0.5">

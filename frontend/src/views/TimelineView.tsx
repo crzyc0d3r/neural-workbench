@@ -177,17 +177,17 @@ export function TimelineView({ refreshSignal, onOpenThread, onNotify }: Timeline
   return (
     <div className="flex flex-col h-full overflow-hidden ui-canvas">
       {/* Toolbar */}
-      <header className="shrink-0 border-b ui-divider bg-[var(--bg-surface)] px-4 lg:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="pl-9 lg:pl-0">
+      <header className="page-heading">
+        <div>
           <h1 className="text-sm font-semibold text-[var(--text-primary)] tracking-tight">
-            Activity Timeline
+            Timeline
           </h1>
           <p className="text-xs text-[var(--text-muted)]">
-            Date → Topic → Conversation continuity explorer
+            Explore conversations by date, topic and source.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="timeline-filters flex flex-wrap items-center gap-2">
           <select
             value={agentFilter}
             onChange={(e) => setAgentFilter(e.target.value)}
@@ -220,10 +220,13 @@ export function TimelineView({ refreshSignal, onOpenThread, onNotify }: Timeline
             className="ui-select !w-auto !py-1.5 !px-3 !text-xs"
           >
             <option value="">All Kinds</option>
-            <option value="turn">Conversations</option>
+            <option value="conversation">Conversations</option>
             <option value="email">Emails</option>
             <option value="plaud">Plaud Voice</option>
-            <option value="mcp_item">MCP Items</option>
+            <option value="mcp">MCP Items</option>
+              <option value="note">Notes</option>
+              <option value="agent_run">Agent runs</option>
+              <option value="code">Code</option>
           </select>
 
           <button
@@ -237,8 +240,8 @@ export function TimelineView({ refreshSignal, onOpenThread, onNotify }: Timeline
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
-        <div className="max-w-6xl mx-auto space-y-6">
+      <div className="page-body flex-1 overflow-y-auto space-y-6">
+        <div className="space-y-5">
           {/* Date Heatmap Card */}
           <section className="ui-card p-5">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
@@ -270,9 +273,9 @@ export function TimelineView({ refreshSignal, onOpenThread, onNotify }: Timeline
             </div>
 
             <div className="overflow-x-auto pb-1">
-              <div className="inline-flex gap-1.5 items-start">
+              <div className="week-grid">
                 {/* Weekday labels */}
-                <div className="flex flex-col gap-1.5 pr-2 text-[10px] text-[var(--text-muted)] pt-0.5">
+                <div className="flex flex-col gap-1.5 text-[10px] text-[var(--text-muted)] pt-0.5">
                   <span className="h-3.5 leading-3.5">Sun</span>
                   <span className="h-3.5 leading-3.5">Mon</span>
                   <span className="h-3.5 leading-3.5">Tue</span>
@@ -296,7 +299,7 @@ export function TimelineView({ refreshSignal, onOpenThread, onNotify }: Timeline
                           onMouseEnter={() => setHoveredCell(cell)}
                           onMouseLeave={() => setHoveredCell(null)}
                           title={`${cell.date} — ${cell.count} memories`}
-                          className={`h-3.5 w-3.5 rounded-[3px] transition-all cursor-pointer ${cellColor(
+                          className={`h-3.5 w-full rounded-[3px] transition-all cursor-pointer ${cellColor(
                             cell.count,
                             isSelected,
                           )}`}

@@ -6,7 +6,6 @@ use axum::{
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -14,6 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::require_auth,
+    blobs::{Blob, INLINE_BYTES},
     code_parser::{self, ParsedFile},
     core::{canonicalize, escape_like_pattern, slugify},
     error::{AppError, AppResult},
@@ -66,12 +66,6 @@ struct ExistingSymbolNodeRow {
     graph_node_id: Option<Uuid>,
 }
 
-fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
 pub fn validate_relative_path(raw: &str) -> AppResult<String> {
     if raw.contains('\0') {
         return Err(AppError::BadRequest("Path contains null byte".into()));
@@ -101,27 +95,6 @@ pub fn validate_relative_path(raw: &str) -> AppResult<String> {
         segments.push(seg);
     }
     Ok(segments.join("/"))
-}
-
-fn decode_push_content(item: &PushFileItem) -> AppResult<(String, i32, bool, String)> {
-    if item.encoding.eq_ignore_ascii_case("base64") {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(item.content.trim())
-            .map_err(|e| {
-                AppError::BadRequest(format!("Invalid base64 content for '{}': {e}", item.path))
-            })?;
-        let hash = sha256_bytes_hex(&bytes);
-        let byte_size = bytes.len() as i32;
-        match String::from_utf8(bytes) {
-            Ok(text) => Ok((text, byte_size, false, hash)),
-            Err(_) => Ok((item.content.clone(), byte_size, true, hash)),
-        }
-    } else {
-        let bytes = item.content.as_bytes();
-        let hash = sha256_bytes_hex(bytes);
-        let byte_size = bytes.len() as i32;
-        Ok((item.content.clone(), byte_size, false, hash))
-    }
 }
 
 async fn upsert_code_graph_node_tx(
@@ -258,7 +231,7 @@ async fn backoff_on_deadlock(attempt: u32) {
     tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter_ms)).await;
 }
 
-fn resolve_import_target<'a>(
+pub(crate) fn resolve_import_target<'a>(
     from_file: &str,
     import_spec: &str,
     active_files_by_path: &'a HashMap<String, Uuid>,
@@ -1176,38 +1149,73 @@ pub async fn push_workspace_handler(
     Json(req): Json<PushWorkspaceRequest>,
 ) -> AppResult<Json<PushWorkspaceResponse>> {
     require_auth(&state, &headers).await?;
+    Ok(Json(push_workspace(&state, id, req, None).await?))
+}
 
-    // Validate all paths and parse ASTs once before opening any DB transaction
-    let mut validated_files = Vec::with_capacity(req.files.len());
-    let mut pushed_path_set = HashSet::with_capacity(req.files.len());
-    for item in &req.files {
-        let clean_path = validate_relative_path(&item.path)?;
-        let (content_str, byte_size, is_binary, hash) = decode_push_content(item)?;
-        let parsed = if is_binary {
+struct PreparedFile {
+    path: String,
+    blob: Blob,
+    change: String,
+    parsed: ParsedFile,
+}
+
+impl PreparedFile {
+    fn new(path: String, blob: Blob, change: String) -> Self {
+        let parsed = if blob.binary.is_some() || blob.byte_size > INLINE_BYTES {
             ParsedFile {
-                language: code_parser::detect_language(&clean_path),
-                line_count: 0,
+                language: code_parser::detect_language(&path),
+                line_count: blob.text.lines().count() as i32,
                 ..Default::default()
             }
         } else {
-            code_parser::parse_source(&clean_path, &content_str)
+            code_parser::parse_source(&path, &blob.text)
         };
-        pushed_path_set.insert(clean_path.clone());
-        validated_files.push((
-            clean_path,
-            content_str,
-            byte_size,
-            is_binary,
-            hash,
-            item.change_kind.clone(),
-            parsed,
-        ));
+        Self { path, blob, change, parsed }
+    }
+}
+
+pub(crate) async fn push_raw_file(
+    state: &AppState, id: Uuid, path: String, blob: Blob, expected_head: Option<Uuid>,
+) -> AppResult<PushWorkspaceResponse> {
+    let req = PushWorkspaceRequest {
+        machine_name:None, branch:None, base_commit:None,
+        message:Some(format!("Upload {path}")), parent_snapshot_id:None,
+        incremental:true, files:vec![], deleted_paths:vec![],
+    };
+    push_prepared(state,id,req,expected_head,vec![PreparedFile::new(path,blob,"modified".into())]).await
+}
+
+pub(crate) async fn push_workspace(
+    state: &AppState,
+    id: Uuid,
+    mut req: PushWorkspaceRequest,
+    expected_head: Option<Uuid>,
+) -> AppResult<PushWorkspaceResponse> {
+    let mut files = Vec::with_capacity(req.files.len());
+    for item in std::mem::take(&mut req.files) {
+        let path = validate_relative_path(&item.path)?;
+        let change = item.change_kind.clone();
+        files.push(PreparedFile::new(path, Blob::from_item(item)?, change));
+    }
+    push_prepared(state,id,req,expected_head,files).await
+}
+
+async fn push_prepared(
+    state: &AppState, id: Uuid, req: PushWorkspaceRequest, expected_head: Option<Uuid>,
+    validated_files: Vec<PreparedFile>,
+) -> AppResult<PushWorkspaceResponse> {
+    let pushed_path_set: HashSet<_> = validated_files.iter().map(|f|f.path.clone()).collect();
+    if pushed_path_set.len()!=validated_files.len() {
+        return Err(AppError::BadRequest("Duplicate path in file upload".into()));
     }
 
     let mut validated_deletes = Vec::with_capacity(req.deleted_paths.len());
     let mut deleted_path_set = HashSet::with_capacity(req.deleted_paths.len());
     for raw_del in &req.deleted_paths {
         let clean_del = validate_relative_path(raw_del)?;
+        if pushed_path_set.contains(&clean_del) {
+            return Err(AppError::BadRequest("Cannot push and delete the same path".into()));
+        }
         deleted_path_set.insert(clean_del.clone());
         validated_deletes.push(clean_del);
     }
@@ -1215,9 +1223,10 @@ pub async fn push_workspace_handler(
     let mut last_err: Option<AppError> = None;
     for attempt in 0..4u32 {
         match push_workspace_once(
-            &state,
+            state,
             id,
             &req,
+            expected_head,
             &validated_files,
             &pushed_path_set,
             &validated_deletes,
@@ -1246,7 +1255,7 @@ pub async fn push_workspace_handler(
                     }),
                 )
                 .await;
-                return Ok(Json(resp));
+                return Ok(resp);
             }
             Err(err) if is_deadlock_error(&err) && attempt < 3 => {
                 tracing::warn!(
@@ -1269,7 +1278,8 @@ async fn push_workspace_once(
     state: &AppState,
     id: Uuid,
     req: &PushWorkspaceRequest,
-    validated_files: &[(String, String, i32, bool, String, String, ParsedFile)],
+    expected_head: Option<Uuid>,
+    validated_files: &[PreparedFile],
     pushed_path_set: &HashSet<String>,
     validated_deletes: &[String],
     deleted_path_set: &HashSet<String>,
@@ -1287,6 +1297,14 @@ async fn push_workspace_once(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound("Workspace not found".into()))?;
+
+    // A refactor is computed outside the transaction. Recheck its base under the
+    // same row lock used by pushes and cross-machine sync, including retries.
+    if expected_head.is_some_and(|id| id != workspace.last_snapshot_id.unwrap_or_default()) {
+        return Err(AppError::Conflict(
+            "Workspace changed. Refresh the snapshot before retrying.".into(),
+        ));
+    }
 
     let project = sqlx::query_as::<_, Project>(
         "SELECT id, slug, name, description, repo_url, default_branch, metadata, created_at, updated_at FROM projects WHERE id = $1",
@@ -1326,20 +1344,21 @@ async fn push_workspace_once(
 
     // Insert blobs
     let mut parsed_entries = Vec::with_capacity(validated_files.len());
-    for (clean_path, content_str, byte_size, is_binary, hash, change_kind, parsed) in
-        validated_files
-    {
+    for PreparedFile {path:clean_path,blob,change:change_kind,parsed} in validated_files {
+        let hash = &blob.hash;
         sqlx::query(
             r#"
-            INSERT INTO code_blobs (hash, content, byte_size, is_binary)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (hash) DO NOTHING
+            INSERT INTO code_blobs (hash, content, byte_size, is_binary, binary_data)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (hash) DO UPDATE SET attachment_only=false
+            WHERE code_blobs.attachment_only
             "#,
         )
         .bind(hash)
-        .bind(content_str)
-        .bind(*byte_size)
-        .bind(*is_binary)
+        .bind(&blob.text)
+        .bind(blob.byte_size)
+        .bind(blob.binary.is_some())
+        .bind(blob.binary.as_deref())
         .execute(&mut *tx)
         .await?;
 
@@ -1503,6 +1522,7 @@ async fn push_workspace_once(
             "line_count": parsed.line_count,
             "imports": parsed.imports,
             "exports": parsed.exports,
+            "call_sites": parsed.call_sites,
         });
 
         let file_id: Uuid = sqlx::query_scalar(
@@ -1709,128 +1729,75 @@ pub async fn pull_workspace_handler(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let (snapshot, raw_items): (Option<WorkspaceSnapshot>, Vec<PullFileItem>) =
-        if let Some(snap_id) = q.snapshot_id {
-            let snap = sqlx::query_as::<_, WorkspaceSnapshot>(
-                r#"
-                SELECT id, workspace_id, project_id, parent_snapshot_id, machine_name, branch,
-                       base_commit, message, file_count, changed_count, manifest, created_at
-                FROM workspace_snapshots
-                WHERE id = $1 AND workspace_id = $2
-                "#,
-            )
-            .bind(snap_id)
-            .bind(source_workspace_id)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(|| AppError::NotFound("Snapshot not found".into()))?;
+    // Resolve current and historical pulls to one immutable manifest. A push
+    // racing a metadata-only pull cannot mix versions on a follow-up download.
+    let snapshot = sqlx::query_as::<_, WorkspaceSnapshot>(
+        r#"
+        SELECT s.id, s.workspace_id, s.project_id, s.parent_snapshot_id, s.machine_name, s.branch,
+               s.base_commit, s.message, s.file_count, s.changed_count, s.manifest, s.created_at
+        FROM workspace_snapshots s JOIN workspaces w ON w.id=s.workspace_id
+        WHERE s.workspace_id=$1 AND s.id=COALESCE($2,w.last_snapshot_id)
+        "#,
+    )
+    .bind(source_workspace_id)
+    .bind(q.snapshot_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if q.snapshot_id.is_some() && snapshot.is_none() {
+        return Err(AppError::NotFound("Snapshot not found".into()));
+    }
+    let entries: Vec<SnapshotManifestEntry> = match &snapshot {
+        Some(s) => serde_json::from_value(s.manifest.clone())
+            .map_err(|_| AppError::Internal("Invalid workspace manifest".into()))?,
+        None => vec![],
+    };
+    let raw_items = entries.into_iter().map(|e| PullFileItem {
+        path: e.path, blob_hash: e.blob_hash, language: e.language, change_kind: e.change_kind,
+        is_deleted: e.is_deleted, line_count:e.line_count,
+        content: None, encoding:"utf8".into(), byte_size:0, is_binary:false,
+    }).collect();
 
-            let entries: Vec<SnapshotManifestEntry> =
-                serde_json::from_value(snap.manifest.clone()).unwrap_or_default();
-
-            let hashes: Vec<String> = entries
-                .iter()
-                .filter(|e| !e.blob_hash.is_empty())
-                .map(|e| e.blob_hash.clone())
-                .collect();
-            #[derive(sqlx::FromRow)]
-            struct BlobRow {
-                hash: String,
-                content: String,
-            }
-            let blobs = if hashes.is_empty() {
-                vec![]
-            } else {
-                sqlx::query_as::<_, BlobRow>(
-                    "SELECT hash, content FROM code_blobs WHERE hash = ANY($1)",
-                )
-                .bind(&hashes)
-                .fetch_all(&state.pool)
-                .await?
-            };
-            let blob_map: HashMap<String, String> =
-                blobs.into_iter().map(|b| (b.hash, b.content)).collect();
-
-            let items = entries
-                .into_iter()
-                .map(|e| {
-                    let content = if e.is_deleted {
-                        String::new()
-                    } else {
-                        blob_map.get(&e.blob_hash).cloned().unwrap_or_default()
-                    };
-                    PullFileItem {
-                        path: e.path,
-                        content,
-                        blob_hash: e.blob_hash,
-                        language: e.language,
-                        change_kind: e.change_kind,
-                        is_deleted: e.is_deleted,
-                        line_count: e.line_count,
-                    }
-                })
-                .collect();
-            (Some(snap), items)
-        } else {
-            let latest_snap = sqlx::query_as::<_, WorkspaceSnapshot>(
-                r#"
-                SELECT id, workspace_id, project_id, parent_snapshot_id, machine_name, branch,
-                       base_commit, message, file_count, changed_count, manifest, created_at
-                FROM workspace_snapshots
-                WHERE workspace_id = $1
-                ORDER BY created_at DESC
-                LIMIT 1
-                "#,
-            )
-            .bind(source_workspace_id)
-            .fetch_optional(&state.pool)
-            .await?;
-
-            #[derive(sqlx::FromRow)]
-            struct PullRow {
-                file_path: String,
-                content: String,
-                blob_hash: String,
-                language: String,
-                change_kind: String,
-                is_deleted: bool,
-                line_count: i32,
-            }
-            let rows = sqlx::query_as::<_, PullRow>(
-                r#"
-                SELECT wf.file_path, cb.content, wf.blob_hash, wf.language,
-                       wf.change_kind, wf.is_deleted, wf.line_count
-                FROM workspace_files wf
-                JOIN code_blobs cb ON cb.hash = wf.blob_hash
-                WHERE wf.workspace_id = $1
-                ORDER BY wf.file_path ASC
-                "#,
-            )
-            .bind(source_workspace_id)
-            .fetch_all(&state.pool)
-            .await?;
-
-            let items = rows
-                .into_iter()
-                .map(|r| PullFileItem {
-                    path: r.file_path,
-                    content: if r.is_deleted { String::new() } else { r.content },
-                    blob_hash: r.blob_hash,
-                    language: r.language,
-                    change_kind: r.change_kind,
-                    is_deleted: r.is_deleted,
-                    line_count: r.line_count,
-                })
-                .collect();
-            (latest_snap, items)
-        };
-
-    let (files, deleted_paths) = apply_pull_filters_and_diff(
+    let (mut files, deleted_paths) = apply_pull_filters_and_diff(
         raw_items,
         since_map.as_ref(),
         prefix.as_deref(),
         q.include_deleted,
     );
+
+    let hashes: Vec<_> = files.iter().filter(|f|!f.is_deleted).map(|f|f.blob_hash.clone()).collect();
+    let sizes: HashMap<String,(i32,bool)> = sqlx::query_as::<_,(String,i32,bool)>(
+        "SELECT hash,byte_size,is_binary FROM code_blobs WHERE hash=ANY($1)"
+    ).bind(&hashes).fetch_all(&state.pool).await?.into_iter()
+        .map(|(hash,size,binary)|(hash,(size,binary))).collect();
+    let mut total = 0u64;
+    for file in &mut files {
+        if file.is_deleted {
+            if !q.metadata_only { file.content = Some(String::new()); }
+            continue;
+        }
+        let &(size,binary) = sizes.get(&file.blob_hash)
+            .ok_or_else(|| AppError::Internal("Snapshot references a missing file".into()))?;
+        file.byte_size=size;
+        file.is_binary=binary;
+        if binary { file.encoding="base64".into(); }
+        total += size as u64;
+    }
+    if !q.metadata_only {
+        if total > crate::blobs::MAX_FILE_BYTES as u64 {
+            return Err(AppError::BadRequest("Inline pull exceeds 64 MiB. Use metadata_only=true and download files individually.".into()));
+        }
+        let blobs: HashMap<String,String> = sqlx::query_as::<_,(String,String,Option<Vec<u8>>)>(
+            "SELECT hash,content,binary_data FROM code_blobs WHERE hash=ANY($1)"
+        ).bind(&hashes).fetch_all(&state.pool).await?.into_iter()
+            .map(|(hash,text,data)|(hash, match data {
+                Some(raw) => base64::engine::general_purpose::STANDARD.encode(raw),
+                None => text,
+            })).collect();
+        for file in files.iter_mut().filter(|f|!f.is_deleted) {
+            file.content=Some(blobs.get(&file.blob_hash).ok_or_else(||
+                AppError::Internal("Snapshot references a missing file".into()))?.clone());
+        }
+    }
 
     Ok(Json(PullWorkspaceResponse {
         workspace,
@@ -1947,13 +1914,13 @@ async fn sync_workspace_from_once(
         change_kind: String,
         is_deleted: bool,
         line_count: i32,
-        content: String,
-        is_binary: bool,
+        content: Option<String>,
     }
     let source_files = sqlx::query_as::<_, SourceFileRow>(
         r#"
         SELECT wf.file_path, wf.blob_hash, wf.language, wf.change_kind, wf.is_deleted,
-               wf.line_count, cb.content, cb.is_binary
+               wf.line_count, CASE WHEN NOT cb.is_binary AND cb.byte_size <= 2097152
+                THEN cb.content END AS content
         FROM workspace_files wf
         JOIN code_blobs cb ON cb.hash = wf.blob_hash
         WHERE wf.workspace_id = $1
@@ -2053,14 +2020,14 @@ async fn sync_workspace_from_once(
     let mut files_synced = 0usize;
 
     for sf in source_files {
-        let parsed = if sf.is_deleted || sf.is_binary {
+        let parsed = if sf.is_deleted || sf.content.is_none() {
             ParsedFile {
                 language: sf.language.clone(),
                 line_count: sf.line_count,
                 ..Default::default()
             }
         } else {
-            code_parser::parse_source(&sf.file_path, &sf.content)
+            code_parser::parse_source(&sf.file_path, sf.content.as_deref().unwrap_or_default())
         };
 
         let ast_summary = json!({
@@ -2069,6 +2036,7 @@ async fn sync_workspace_from_once(
             "line_count": parsed.line_count,
             "imports": parsed.imports,
             "exports": parsed.exports,
+            "call_sites": parsed.call_sites,
         });
 
         let file_id: Uuid = sqlx::query_scalar(
@@ -2156,27 +2124,143 @@ async fn sync_workspace_from_once(
 // Snapshots, Files & Code Graph Retrieval Handlers
 // =============================================================================
 
+#[derive(Deserialize)]
+pub struct SnapshotListQuery {
+    #[serde(default)]
+    summary: bool,
+    before: Option<Uuid>,
+}
+
 pub async fn list_workspace_snapshots_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(q): Query<SnapshotListQuery>,
 ) -> AppResult<Json<Value>> {
     require_auth(&state, &headers).await?;
-    let snapshots = sqlx::query_as::<_, WorkspaceSnapshot>(
+    // A manifest can list thousands of files. The history picker only needs metadata.
+    let mut snapshots = sqlx::query_as::<_, WorkspaceSnapshot>(
         r#"
         SELECT id, workspace_id, project_id, parent_snapshot_id, machine_name, branch,
-               base_commit, message, file_count, changed_count, manifest, created_at
+               base_commit, message, file_count, changed_count, created_at,
+               CASE WHEN $2 THEN '[]'::jsonb ELSE manifest END AS manifest
         FROM workspace_snapshots
         WHERE workspace_id = $1
-        ORDER BY created_at DESC
-        LIMIT 50
+          AND ($3::uuid IS NULL OR (created_at, id) < (
+              SELECT created_at, id FROM workspace_snapshots WHERE workspace_id = $1 AND id = $3
+          ))
+        ORDER BY created_at DESC, id DESC
+        LIMIT 51
         "#,
     )
     .bind(id)
+    .bind(q.summary)
+    .bind(q.before)
     .fetch_all(&state.pool)
     .await?;
 
-    Ok(Json(json!({ "snapshots": snapshots })))
+    let has_more = snapshots.len() > 50;
+    snapshots.truncate(50);
+    Ok(Json(json!({ "snapshots": snapshots, "has_more": has_more })))
+}
+
+#[derive(Deserialize)]
+pub struct CompareSnapshotQuery {
+    base_id: Option<Uuid>,
+    path: Option<String>,
+}
+
+fn snapshot_files(manifest: Value) -> AppResult<BTreeMap<String, String>> {
+    let entries: Vec<SnapshotManifestEntry> = serde_json::from_value(manifest)
+        .map_err(|_| AppError::Internal("Invalid snapshot manifest".into()))?;
+    Ok(entries
+        .into_iter()
+        .filter(|f| !f.is_deleted)
+        .map(|f| (f.path, f.blob_hash))
+        .collect())
+}
+
+// change_kind describes a push and can persist across later incremental snapshots.
+// Compare active paths and their content hashes instead, including implicit sync deletions.
+fn snapshot_changes(
+    mut before: BTreeMap<String, String>,
+    after: BTreeMap<String, String>,
+) -> BTreeMap<String, &'static str> {
+    let mut changes = BTreeMap::new();
+    for (path, hash) in after {
+        let kind = match before.remove(&path) {
+            Some(old) if old == hash => continue,
+            Some(_) => "modified",
+            None => "added",
+        };
+        changes.insert(path, kind);
+    }
+    changes.extend(before.into_keys().map(|path| (path, "deleted")));
+    changes
+}
+
+async fn snapshot_content(state: &AppState, hash: Option<&String>) -> AppResult<Value> {
+    let Some(hash) = hash else {
+        return Ok(Value::Null);
+    };
+    let (content, is_binary, byte_size): (Option<String>, bool, i32) = sqlx::query_as(
+        "SELECT CASE WHEN NOT is_binary AND byte_size <= $2 THEN content END, is_binary, byte_size FROM code_blobs WHERE hash = $1",
+    )
+    .bind(hash)
+    .bind(INLINE_BYTES)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Stored file content is unavailable".into()))?;
+    Ok(json!({ "content": content, "is_binary": is_binary,"byte_size":byte_size,"content_omitted":content.is_none() }))
+}
+
+pub async fn compare_snapshot_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, snapshot)): Path<(Uuid, Uuid)>,
+    Query(q): Query<CompareSnapshotQuery>,
+) -> AppResult<Json<Value>> {
+    require_auth(&state, &headers).await?;
+    let path = q.path.as_deref().map(validate_relative_path).transpose()?;
+    let (parent, manifest): (Option<Uuid>, Value) = sqlx::query_as(
+        "SELECT parent_snapshot_id, manifest FROM workspace_snapshots WHERE workspace_id = $1 AND id = $2",
+    )
+    .bind(id)
+    .bind(snapshot)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Snapshot not found in this workspace".into()))?;
+    let base_id = q.base_id.or(parent);
+    let before = if let Some(base_id) = base_id {
+        let manifest: Value = sqlx::query_scalar(
+            "SELECT manifest FROM workspace_snapshots WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(id)
+        .bind(base_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Base snapshot not found in this workspace".into()))?;
+        snapshot_files(manifest)?
+    } else {
+        BTreeMap::new()
+    };
+    let after = snapshot_files(manifest)?;
+    if let Some(path) = path {
+        // Only fetch a blob referenced by the requested path in these two snapshots.
+        if !before.contains_key(&path) && !after.contains_key(&path) {
+            return Err(AppError::NotFound("File not found in either snapshot".into()));
+        }
+        let (old, new) = tokio::try_join!(
+            snapshot_content(&state, before.get(&path)),
+            snapshot_content(&state, after.get(&path))
+        )?;
+        return Ok(Json(json!({ "path": path, "before": old, "after": new })));
+    }
+    let changes = snapshot_changes(before, after)
+        .into_iter()
+        .map(|(path, kind)| json!({ "path": path, "kind": kind }))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "base_id": base_id, "snapshot_id": snapshot, "changes": changes })))
 }
 
 pub async fn list_workspace_files_handler(
@@ -2188,8 +2272,9 @@ pub async fn list_workspace_files_handler(
     let files = sqlx::query_as::<_, WorkspaceFileSummary>(
         r#"
         SELECT id, workspace_id, project_id, snapshot_id, file_path, blob_hash, language,
-               change_kind, is_deleted, line_count, ast_summary, graph_node_id, updated_at
-        FROM workspace_files
+               change_kind, is_deleted, line_count, ast_summary - 'call_sites' AS ast_summary, graph_node_id, updated_at,
+               cb.byte_size, cb.is_binary
+        FROM workspace_files JOIN code_blobs cb ON cb.hash=blob_hash
         WHERE workspace_id = $1 AND NOT is_deleted
         ORDER BY file_path ASC
         "#,
@@ -2224,14 +2309,17 @@ pub async fn get_code_file_handler(
         ast_summary: Value,
         graph_node_id: Option<Uuid>,
         updated_at: chrono::DateTime<chrono::Utc>,
-        content: String,
+        content: Option<String>,
+        is_binary: bool,
+        byte_size: i32,
     }
 
     let row = sqlx::query_as::<_, FileAndBlobRow>(
         r#"
         SELECT wf.id, wf.workspace_id, wf.project_id, wf.snapshot_id, wf.file_path, wf.blob_hash,
                wf.language, wf.change_kind, wf.is_deleted, wf.line_count, wf.ast_summary,
-               wf.graph_node_id, wf.updated_at, cb.content
+               wf.graph_node_id, wf.updated_at, cb.byte_size, cb.is_binary,
+               CASE WHEN NOT cb.is_binary AND cb.byte_size <= $3 THEN cb.content END AS content
         FROM workspace_files wf
         JOIN code_blobs cb ON cb.hash = wf.blob_hash
         WHERE wf.workspace_id = $1 AND wf.file_path = $2 AND NOT wf.is_deleted
@@ -2239,6 +2327,7 @@ pub async fn get_code_file_handler(
     )
     .bind(q.workspace_id)
     .bind(&clean_path)
+    .bind(INLINE_BYTES)
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(|| AppError::NotFound(format!("Code file '{clean_path}' not found in workspace")))?;
@@ -2294,6 +2383,8 @@ pub async fn get_code_file_handler(
         snapshot_id: row.snapshot_id,
         file_path: row.file_path,
         blob_hash: row.blob_hash,
+        byte_size: row.byte_size,
+        is_binary: row.is_binary,
         language: row.language,
         change_kind: row.change_kind,
         is_deleted: row.is_deleted,
@@ -2305,7 +2396,9 @@ pub async fn get_code_file_handler(
 
     Ok(Json(CodeFileResponse {
         file,
-        content: row.content,
+        content_omitted: row.content.is_none(),
+        content: row.content.unwrap_or_default(),
+        is_binary: row.is_binary,
         symbols,
         outgoing_dependencies,
         incoming_dependencies,
@@ -2341,8 +2434,9 @@ pub async fn search_code_handler(
     let files = sqlx::query_as::<_, WorkspaceFileSummary>(
         r#"
         SELECT id, workspace_id, project_id, snapshot_id, file_path, blob_hash, language,
-               change_kind, is_deleted, line_count, ast_summary, graph_node_id, updated_at
-        FROM workspace_files
+               change_kind, is_deleted, line_count, ast_summary - 'call_sites' AS ast_summary, graph_node_id, updated_at,
+               cb.byte_size, cb.is_binary
+        FROM workspace_files JOIN code_blobs cb ON cb.hash=blob_hash
         WHERE NOT is_deleted
           AND ($1::uuid IS NULL OR project_id = $1)
           AND ($2::uuid IS NULL OR workspace_id = $2)
@@ -2392,6 +2486,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compare_snapshots_uses_active_content_not_push_labels() {
+        let before = snapshot_files(json!([
+            {"path": "unchanged", "blob_hash": "a"},
+            {"path": "edited", "blob_hash": "b"},
+            {"path": "removed", "blob_hash": "c"},
+            {"path": "omitted", "blob_hash": "d"},
+            {"path": "restored", "blob_hash": "e", "is_deleted": true},
+        ])).unwrap();
+        let after = snapshot_files(json!([
+            {"path": "unchanged", "blob_hash": "a", "change_kind": "added"},
+            {"path": "edited", "blob_hash": "x"},
+            {"path": "removed", "blob_hash": "c", "is_deleted": true},
+            {"path": "restored", "blob_hash": "e"},
+            {"path": "new", "blob_hash": "a"},
+        ])).unwrap();
+        assert_eq!(
+            snapshot_changes(before, after),
+            BTreeMap::from([
+                ("edited".into(), "modified"),
+                ("removed".into(), "deleted"),
+                ("omitted".into(), "deleted"),
+                ("restored".into(), "added"),
+                ("new".into(), "added"),
+            ])
+        );
+        assert!(snapshot_files(json!(null)).is_err());
+    }
+
+    #[test]
     fn test_validate_relative_path_rejects_traversal_and_invalid() {
         assert_eq!(validate_relative_path("src/main.ts").unwrap(), "src/main.ts");
         assert!(validate_relative_path("../etc/passwd").is_err());
@@ -2414,7 +2537,8 @@ mod tests {
         let raw_items = vec![
             PullFileItem {
                 path: "src/unchanged.ts".to_string(),
-                content: "same".to_string(),
+                content: Some("same".to_string()),
+                byte_size: 0, is_binary:false, encoding:"utf8".into(),
                 blob_hash: "h1".to_string(),
                 language: "typescript".to_string(),
                 change_kind: "modified".to_string(),
@@ -2423,7 +2547,8 @@ mod tests {
             },
             PullFileItem {
                 path: "src/modified.ts".to_string(),
-                content: "new".to_string(),
+                content: Some("new".to_string()),
+                byte_size: 0, is_binary:false, encoding:"utf8".into(),
                 blob_hash: "h2_new".to_string(),
                 language: "typescript".to_string(),
                 change_kind: "modified".to_string(),
@@ -2432,7 +2557,8 @@ mod tests {
             },
             PullFileItem {
                 path: "src/added.ts".to_string(),
-                content: "added".to_string(),
+                content: Some("added".to_string()),
+                byte_size: 0, is_binary:false, encoding:"utf8".into(),
                 blob_hash: "h5".to_string(),
                 language: "typescript".to_string(),
                 change_kind: "added".to_string(),
@@ -2441,7 +2567,8 @@ mod tests {
             },
             PullFileItem {
                 path: "src/deleted_flag.ts".to_string(),
-                content: String::new(),
+                content: Some(String::new()),
+                byte_size: 0, is_binary:false, encoding:"utf8".into(),
                 blob_hash: "h4".to_string(),
                 language: "typescript".to_string(),
                 change_kind: "deleted".to_string(),

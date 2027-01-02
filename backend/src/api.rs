@@ -512,7 +512,7 @@ pub async fn get_graph_node_handler(
     let code_file = if let Some(file_id) = resolved_file_id {
         sqlx::query_as::<_, CodeFilePreviewRow>(
             r#"
-            SELECT wf.id, wf.workspace_id, wf.file_path, wf.language, wf.line_count, cb.content
+            SELECT wf.id, wf.workspace_id, wf.file_path, wf.language, wf.line_count, CASE WHEN cb.is_binary THEN '' ELSE left(cb.content, 4000) END AS content
             FROM workspace_files wf
             JOIN code_blobs cb ON cb.hash = wf.blob_hash
             WHERE wf.id = $1 AND wf.is_deleted = false
@@ -1352,17 +1352,37 @@ pub async fn analytics_handler(
     .fetch_all(&state.pool)
     .await?;
 
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM memories WHERE embedding_status IN ('pending', 'processing')",
+    let (pending, ready, failed) = sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT count(*) FILTER (WHERE embedding_status IN ('pending', 'processing')),
+                count(*) FILTER (WHERE embedding_status = 'ready'),
+                count(*) FILTER (WHERE embedding_status = 'failed') FROM memories",
     )
     .fetch_one(&state.pool)
     .await?;
-    let ready: i64 =
-        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM memories WHERE embedding_status = 'ready'")
-            .fetch_one(&state.pool)
-            .await?;
-    let failed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM memories WHERE embedding_status = 'failed'",
+
+    // Keep whole-table aggregates off the high-frequency operations probe.
+    let workload: Value = sqlx::query_scalar(
+        r#"
+        SELECT jsonb_build_object(
+            'projects', (SELECT count(*) FROM projects),
+            'workspaces', (SELECT count(*) FROM workspaces),
+            'files', (SELECT count(*) FROM workspace_files WHERE NOT is_deleted),
+            'symbols', (SELECT count(*) FROM code_symbols),
+            'snapshots', (SELECT count(*) FROM workspace_snapshots),
+            'workflows', (SELECT count(*) FROM workflows),
+            'schedules', (SELECT count(*) FROM scheduled_tasks WHERE enabled),
+            'running', (SELECT count(*) FROM task_runs WHERE status IN ('queued', 'running')),
+            'runs', (SELECT count(*) FROM task_runs WHERE created_at >= now()-interval '24 hours'),
+            'failed_runs', (SELECT count(*) FROM task_runs WHERE status='failed' AND created_at >= now()-interval '24 hours'),
+            'connectors', (SELECT count(*) FROM ingestion_connectors),
+            'enabled', (SELECT count(*) FROM ingestion_connectors WHERE enabled),
+            'errors', (SELECT count(*) FROM ingestion_connectors WHERE enabled AND last_status IN ('error','failed')),
+            'ingested', (SELECT coalesce(sum(memories_created),0) FROM ingestion_runs WHERE started_at >= now()-interval '24 hours'),
+            'pending_nodes', count(*) FILTER (WHERE embedding_status IN ('pending','processing')),
+            'failed_nodes', count(*) FILTER (WHERE embedding_status = 'failed'),
+            'ready_nodes', count(*) FILTER (WHERE embedding_status = 'ready')
+        ) FROM graph_nodes
+        "#,
     )
     .fetch_one(&state.pool)
     .await?;
@@ -1398,6 +1418,8 @@ pub async fn analytics_handler(
             "pending": pending,
             "failed": failed
         },
+        "workload": workload,
+        "enrichment": state.config.enrichment_provider,
         "recent_activity": recent_activity
     })))
 }
@@ -1733,21 +1755,120 @@ pub struct SetupConfigsQuery {
     pub url: Option<String>,
 }
 
-fn agent_loop_instructions(agent_id: &str) -> String {
-    format!(
-        "Mandatory Cross-Agent Memory Loop (Brain) for `{agent_id}`:\n\
-        1. BEFORE ANSWERING: Call `memory_resume` (if continuing a topic/thread or switching agents) or `memory_recall` for prior cross-agent context.\n\
-        2. ANSWER using retrieved handoff `current_goal`, `key_decisions`, `open_next_steps`, recent verbatim turns, and graph entities.\n\
-        3. AFTER ANSWERING: Call `memory_store_turn` with `source_agent: \"{agent_id}\"`, `date` (`YYYY-MM-DD`), `topic`, `thread_id` (if continuing), `user_message`, `assistant_message`, updated `handoff`, and `entities`/`relations`.\n\
-        4. PRIVACY ESCAPE HATCH: If the user says \"off the record\", \"[private]\", or \"don't store this\", skip `memory_store_turn` or pass `is_private: true` as requested."
-    )
+// Only copy validated HTTP(S) origins and simple path prefixes to CLI and
+// configuration snippets. Keep credentials out of the command line.
+fn setup_base_url(raw: &str) -> AppResult<String> {
+    let invalid = || {
+        AppError::BadRequest(
+            "Enter an HTTP or HTTPS server URL without credentials, query parameters or fragments."
+                .into(),
+        )
+    };
+    let url = url::Url::parse(raw.trim()).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url
+            .as_str()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":/.[]-_~".contains(&b))
+    {
+        return Err(invalid());
+    }
+    let base = url.as_str().trim_end_matches('/');
+    Ok(base.strip_suffix("/mcp").unwrap_or(base).to_string())
 }
 
-fn is_loopback_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    lower.contains("://localhost")
-        || lower.contains("://127.0.0.1")
-        || lower.contains("://[::1]")
+fn setup_configs(base: &str) -> Value {
+    let mcp_url = format!("{base}/mcp");
+    let remote_base = match url::Url::parse(base) {
+        Ok(url)
+            if url.scheme() == "https"
+                && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) =>
+        {
+            base
+        }
+        _ => "https://brain.yourdomain.com",
+    };
+    let remote_mcp_url = format!("{remote_base}/mcp");
+    let headers = json!({ "Authorization": "Bearer ${BRAIN_API_KEY}" });
+    let stdio = json!({
+        "command": "node",
+        "args": ["/ABSOLUTE/PATH/TO/brain/scripts/brain-mcp-stdio.mjs"],
+        "env": { "BRAIN_URL": base, "BRAIN_API_KEY": "YOUR_API_KEY" }
+    });
+    let http = "streamable-http";
+    let bridge = "stdio bridge";
+    let pretty = |config: Value| serde_json::to_string_pretty(&config).unwrap_or_default();
+    let server = |entry: Value| pretty(json!({"mcpServers": {"brain": entry}}));
+    let profile = |id: &str, name: &str, transport: &str, snippet: String| {
+        let url = if id == "chatgpt" { remote_base } else { base };
+        let mut item = json!({
+            "id": id,
+            "name": name,
+            "transport": transport,
+            "mcp_url": format!("{url}/mcp"),
+            "cli_command": format!("node scripts/brain-connect.mjs --agent {id} --url \"{url}\" --dry-run"),
+            "config_snippet": snippet,
+            "instructions": crate::mcp::agent_instructions(Some(id))
+        });
+        if matches!(id, "chatgpt" | "grok") {
+            item["remote_url"] = json!(remote_mcp_url);
+            item["oauth_info"] = json!(format!(
+                "{remote_base}/.well-known/oauth-authorization-server"
+            ));
+        }
+        item
+    };
+    let agents = vec![
+        profile("antigravity", "Antigravity (App & agy CLI)", http,
+            server(json!({ "serverUrl": mcp_url, "headers": headers }))),
+        profile("claude-code", "Claude Code", http,
+            server(json!({ "type": "http", "url": mcp_url, "headers": headers }))),
+        profile("claude-desktop", "Claude Desktop", bridge, server(stdio.clone())),
+        profile("chatgpt", "ChatGPT", "remote-https + OAuth 2.1",
+            format!("Connector URL: {remote_mcp_url}\nOAuth Discovery: {remote_base}/.well-known/oauth-authorization-server\nAuth: OAuth 2.1 (PKCE S256)")),
+        profile("grok", "Grok (CLI + Web)", "streamable-http / remote-https + OAuth 2.1",
+            format!("[mcp_servers.brain]\nurl = \"{mcp_url}\"\nheaders = {{ \"Authorization\" = \"Bearer YOUR_API_KEY\" }}\n\n# Web connector\n# MCP URL: {remote_mcp_url}\n# OAuth Discovery: {remote_base}/.well-known/oauth-authorization-server")),
+        profile("cursor", "Cursor (IDE & cursor-agent CLI)", http,
+            server(json!({ "url": mcp_url, "headers": headers }))),
+        profile("opencode", "OpenCode CLI", http, pretty(json!({
+            "$schema": "https://opencode.ai/config.json",
+            "mcp": { "servers": { "brain": { "type": "remote", "url": mcp_url, "headers": headers } } }
+        }))),
+        profile("windsurf", "Windsurf", http,
+            server(json!({ "serverUrl": mcp_url, "headers": headers }))),
+        profile("codex", "Codex CLI", http,
+            format!("[mcp_servers.brain]\nurl = \"{mcp_url}\"\nbearer_token_env_var = \"BRAIN_API_KEY\"\n")),
+        profile("gemini-cli", "Gemini CLI", http,
+            server(json!({ "httpUrl": mcp_url, "headers": headers }))),
+        profile("copilot", "GitHub Copilot CLI", http,
+            server(json!({ "type": "http", "url": mcp_url, "tools": ["*"], "headers": headers }))),
+        profile("cline", "Cline (VS Code / Cursor)", bridge, {
+            let mut entry = stdio.clone();
+            entry["disabled"] = json!(false);
+            server(entry)
+        }),
+        profile("continue", "Continue", bridge, {
+            let mut transport = stdio;
+            transport["type"] = json!("stdio");
+            pretty(json!({ "experimental": { "modelContextProtocolServers": [{ "transport": transport }] } }))
+        }),
+    ];
+
+    json!({
+        "base_url": base,
+        "mcp_url": mcp_url,
+        "oauth_discovery_url": format!("{base}/.well-known/oauth-authorization-server"),
+        "oauth_discovery": {
+            "protected_resource": format!("{base}/.well-known/oauth-protected-resource"),
+            "authorization_server": format!("{base}/.well-known/oauth-authorization-server")
+        },
+        "agents": agents,
+        "instructions": crate::mcp::agent_instructions(None)
+    })
 }
 
 pub async fn setup_configs_handler(
@@ -1756,201 +1877,57 @@ pub async fn setup_configs_handler(
     Query(q): Query<SetupConfigsQuery>,
 ) -> AppResult<Json<Value>> {
     require_auth(&state, &headers).await?;
-    let base = q
+    let raw = q
         .url
+        .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| state.config.public_url.clone())
-        .trim_end_matches('/')
-        .to_string();
-    let mcp_url = format!("{base}/mcp");
+        .unwrap_or(&state.config.public_url);
+    Ok(Json(setup_configs(&setup_base_url(raw)?)))
+}
 
-    let remote_base = if is_loopback_url(&base) {
-        "https://brain.yourdomain.com".to_string()
-    } else {
-        base.clone()
-    };
-    let remote_mcp_url = format!("{remote_base}/mcp");
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
 
-    let agents = json!([
-        {
-            "id": "antigravity",
-            "name": "Antigravity (App & agy CLI)",
-            "transport": "streamable-http / stdio",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent antigravity --install-cli --url {} --apply", base),
-            "config_snippet": serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "brain": {
-                        "serverUrl": mcp_url,
-                        "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
-                    }
-                }
-            })).unwrap_or_default(),
-            "instructions": agent_loop_instructions("antigravity")
-        },
-        {
-            "id": "claude-code",
-            "name": "Claude Code",
-            "transport": "streamable-http / stdio",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent claude-code --install-cli --url {} --apply", base),
-            "config_snippet": serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "brain": {
-                        "type": "http",
-                        "url": mcp_url,
-                        "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
-                    }
-                }
-            })).unwrap_or_default(),
-            "instructions": agent_loop_instructions("claude-code")
-        },
-        {
-            "id": "claude-desktop",
-            "name": "Claude Desktop",
-            "transport": "stdio bridge",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent claude-desktop --url {} --apply", base),
-            "config_snippet": serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "brain": {
-                        "command": "node",
-                        "args": ["/ABSOLUTE/PATH/TO/brain/scripts/brain-mcp-stdio.mjs"],
-                        "env": { "BRAIN_URL": base, "BRAIN_API_KEY": "YOUR_API_KEY" }
-                    }
-                }
-            })).unwrap_or_default(),
-            "instructions": agent_loop_instructions("claude-desktop")
-        },
-        {
-            "id": "chatgpt",
-            "name": "ChatGPT",
-            "transport": "remote-https + OAuth 2.1",
-            "mcp_url": remote_mcp_url,
-            "remote_url": remote_mcp_url,
-            "oauth_info": format!("{}/.well-known/oauth-authorization-server", remote_base),
-            "cli_command": format!("./scripts/connect-agent.sh --agent chatgpt --url {}", remote_base),
-            "config_snippet": format!("Connector URL: {}\nOAuth Discovery: {}/.well-known/oauth-authorization-server\nAuth: OAuth 2.1 (PKCE S256) or Bearer API Key", remote_mcp_url, remote_base),
-            "instructions": agent_loop_instructions("chatgpt")
-        },
-        {
-            "id": "grok",
-            "name": "Grok (CLI + Web)",
-            "transport": "streamable-http / remote-https + OAuth 2.1",
-            "mcp_url": remote_mcp_url,
-            "remote_url": remote_mcp_url,
-            "oauth_info": format!("{}/.well-known/oauth-protected-resource", remote_base),
-            "cli_command": format!("./scripts/connect-agent.sh --agent grok --install-cli --url {} --apply", base),
-            "config_snippet": format!("[mcp_servers.brain]\nurl = \"{}\"\n\n# Remote Web / xAI API:\n# MCP URL: {}\n# OAuth Discovery: {}/.well-known/oauth-protected-resource", mcp_url, remote_mcp_url, remote_base),
-            "instructions": agent_loop_instructions("grok")
-        },
-        {
-            "id": "cursor",
-            "name": "Cursor (IDE & cursor-agent CLI)",
-            "transport": "streamable-http",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent cursor --install-cli --url {} --apply", base),
-            "config_snippet": serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "brain": {
-                        "url": mcp_url,
-                        "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
-                    }
-                }
-            })).unwrap_or_default(),
-            "instructions": agent_loop_instructions("cursor")
-        },
-        {
-            "id": "opencode",
-            "name": "OpenCode CLI",
-            "transport": "streamable-http / stdio",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent opencode --install-cli --url {} --apply", base),
-            "config_snippet": serde_json::to_string_pretty(&json!({
-                "$schema": "https://opencode.ai/config.json",
-                "mcp": {
-                    "servers": {
-                        "brain": {
-                            "type": "remote",
-                            "url": mcp_url,
-                            "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
-                        }
-                    }
-                }
-            })).unwrap_or_default(),
-            "instructions": agent_loop_instructions("opencode")
-        },
-        {
-            "id": "windsurf",
-            "name": "Windsurf",
-            "transport": "streamable-http",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent windsurf --url {} --apply", base),
-            "config_snippet": serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "brain": {
-                        "serverUrl": mcp_url,
-                        "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
-                    }
-                }
-            })).unwrap_or_default(),
-            "instructions": agent_loop_instructions("windsurf")
-        },
-        {
-            "id": "codex",
-            "name": "Codex CLI",
-            "transport": "streamable-http",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent codex --install-cli --url {} --apply", base),
-            "config_snippet": format!("[mcp_servers.brain]\nurl = \"{}\"\nbearer_token_env_var = \"BRAIN_API_KEY\"\n", mcp_url),
-            "instructions": agent_loop_instructions("codex")
-        },
-        {
-            "id": "gemini-cli",
-            "name": "Gemini CLI",
-            "transport": "streamable-http",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent gemini-cli --install-cli --url {} --apply", base),
-            "config_snippet": serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "brain": {
-                        "httpUrl": mcp_url,
-                        "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
-                    }
-                }
-            })).unwrap_or_default(),
-            "instructions": agent_loop_instructions("gemini-cli")
-        },
-        {
-            "id": "copilot",
-            "name": "GitHub Copilot CLI",
-            "transport": "streamable-http / stdio",
-            "mcp_url": mcp_url,
-            "cli_command": format!("./scripts/connect-agent.sh --agent copilot --install-cli --url {} --apply", base),
-            "config_snippet": serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "brain": {
-                        "type": "http",
-                        "url": mcp_url,
-                        "tools": ["*"],
-                        "headers": { "Authorization": "Bearer ${BRAIN_API_KEY}" }
-                    }
-                }
-            })).unwrap_or_default(),
-            "instructions": agent_loop_instructions("copilot")
+    #[test]
+    fn onboarding_profiles_use_individual_ids_and_preview_only_commands() {
+        let response = setup_configs("http://localhost:8787");
+        let agents = response["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 13);
+        for agent in agents {
+            let id = agent["id"].as_str().unwrap();
+            let instructions = agent["instructions"].as_str().unwrap();
+            assert!(instructions.contains(&format!("\"{id}\"")));
+            assert!(!instructions.contains("{{agent_id}}"));
+            assert!(instructions.contains("brain://guide"));
+            assert!(instructions.chars().count() <= 1500);
+            let command = agent["cli_command"].as_str().unwrap();
+            assert!(command.contains(&format!("--agent {id} ")));
+            assert!(command.ends_with("--dry-run"));
+            assert!(!command.contains("--api-key"));
+            assert!(!command.contains("--apply"));
         }
-    ]);
+    }
 
-    Ok(Json(json!({
-        "base_url": base,
-        "mcp_url": mcp_url,
-        "oauth_discovery_url": format!("{base}/.well-known/oauth-authorization-server"),
-        "oauth_discovery": {
-            "protected_resource": format!("{base}/.well-known/oauth-protected-resource"),
-            "authorization_server": format!("{base}/.well-known/oauth-authorization-server")
-        },
-        "agents": agents
-    })))
+    #[test]
+    fn onboarding_snippets_normalize_mcp_and_exclude_secrets_or_shell_tokens() {
+        assert_eq!(
+            setup_base_url("https://brain.example/prefix/mcp/").unwrap(),
+            "https://brain.example/prefix"
+        );
+        assert_eq!(
+            setup_base_url("http://[::1]:8787").unwrap(),
+            "http://[::1]:8787"
+        );
+        for url in [
+            "file:///tmp",
+            "https://user:pass@example.com",
+            "https://brain.example?token=key",
+            "https://brain.example/$(echo)",
+        ] {
+            assert!(setup_base_url(url).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

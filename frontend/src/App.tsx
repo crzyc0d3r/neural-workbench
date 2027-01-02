@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { api, setAuthToken, setOnUnauthorized } from './lib/api';
 import { useTheme } from './lib/theme';
@@ -10,16 +10,16 @@ import { LoginScreen } from './components/LoginScreen';
 import { QuickCaptureModal } from './components/QuickCaptureModal';
 import { ToastStack, type ToastItem } from './components/Toast';
 import { DashboardView } from './views/DashboardView';
-import { GraphView } from './views/GraphView';
-import { TimelineView } from './views/TimelineView';
-import { ThreadsView } from './views/ThreadsView';
-import { SearchView } from './views/SearchView';
-import { ProjectsView } from './views/ProjectsView';
-import { WorkflowsView } from './views/WorkflowsView';
-import { ConnectorsView } from './views/ConnectorsView';
-import { AnalyticsView } from './views/AnalyticsView';
-import { ImportExportView } from './views/ImportExportView';
-import { SetupHubView } from './views/SetupHubView';
+const GraphView = lazy(() => import('./views/GraphView').then(m => ({ default: m.GraphView })));
+const TimelineView = lazy(() => import('./views/TimelineView').then(m => ({ default: m.TimelineView })));
+const ThreadsView = lazy(() => import('./views/ThreadsView').then(m => ({ default: m.ThreadsView })));
+const SearchView = lazy(() => import('./views/SearchView').then(m => ({ default: m.SearchView })));
+const ProjectsView = lazy(() => import('./views/ProjectsView').then(m => ({ default: m.ProjectsView })));
+const WorkflowsView = lazy(() => import('./views/WorkflowsView').then(m => ({ default: m.WorkflowsView })));
+const ConnectorsView = lazy(() => import('./views/ConnectorsView').then(m => ({ default: m.ConnectorsView })));
+const AnalyticsView = lazy(() => import('./views/AnalyticsView').then(m => ({ default: m.AnalyticsView })));
+const ImportExportView = lazy(() => import('./views/ImportExportView').then(m => ({ default: m.ImportExportView })));
+const SetupHubView = lazy(() => import('./views/SetupHubView').then(m => ({ default: m.SetupHubView })));
 
 const SIDEBAR_RAIL_KEY = 'brain_sidebar_collapsed';
 
@@ -31,6 +31,10 @@ export function App() {
   const [authenticated, setAuthenticated] = useState<boolean>(true);
 
   const [workspace, setWorkspace] = useState<WorkspaceId>('dashboard');
+  const [projectTarget, setProjectTarget] = useState<{ projectId: string; workspaceId: string; graph?: { nodeId?: string } }>();
+  useEffect(() => {
+    if (workspace !== 'projects') setProjectTarget(undefined);
+  }, [workspace]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [serverStatus, setServerStatus] = useState<StatusResponse | null>(null);
   const [refreshSignal, setRefreshSignal] = useState(0);
@@ -122,6 +126,8 @@ export function App() {
         ev.event_type === 'import_completed' ||
         ev.event_type === 'threads_merged' ||
         ev.event_type === 'restore_completed' ||
+        ev.event_type === 'project_created' ||
+        ev.event_type === 'workspace_synced' ||
         ev.event_type === 'workspace_pushed' ||
         ev.event_type === 'task_run_completed' ||
         ev.event_type === 'connector_synced';
@@ -161,6 +167,7 @@ export function App() {
   const { status: wsStatus, liveEvents } = useBrainSocket({
     enabled: authChecked && authenticated,
     onEvent: handleWsEvent,
+    capture: workspace === 'analytics',
   });
 
   const handleOpenThread = useCallback((threadId: string) => {
@@ -199,122 +206,124 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden ui-canvas">
+    <div className="flex h-dvh w-full overflow-hidden ui-canvas">
       <Sidebar
         activeWorkspace={workspace}
         onSelectWorkspace={setWorkspace}
         wsStatus={wsStatus}
         serverStatus={serverStatus}
         authMode={authMode}
-        onQuickCapture={() => setQuickCaptureOpen(true)}
         onLogout={handleLogout}
         mobileOpen={mobileMenuOpen}
         onToggleMobile={() => setMobileMenuOpen((v) => !v)}
-        theme={theme}
-        onToggleTheme={toggleTheme}
         collapsed={sidebarCollapsed}
         onToggleCollapsed={handleToggleSidebarCollapsed}
-        hideMobileTrigger={true}
       />
 
-      <div className="flex-1 min-w-0 h-screen flex flex-col overflow-hidden">
+      <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         <TopBar
-          activeWorkspace={workspace}
-          onSelectWorkspace={setWorkspace}
           onOpenSearch={() => setWorkspace('search')}
           onQuickCapture={() => setQuickCaptureOpen(true)}
           onToggleMobile={() => setMobileMenuOpen((v) => !v)}
           theme={theme}
           onToggleTheme={toggleTheme}
-          enableGlobalShortcut={true}
         />
 
         <main className="flex-1 min-h-0 min-w-0 overflow-hidden relative">
-          {workspace === 'dashboard' && (
-            <DashboardView
-              refreshSignal={refreshSignal}
-              onSelectWorkspace={setWorkspace}
-              onOpenThread={handleOpenThread}
-              onQuickCapture={() => setQuickCaptureOpen(true)}
-              onNotify={notify}
-              onDataMutated={handleDataMutated}
-            />
-          )}
+          <Suspense fallback={<div className="grid h-full place-items-center" role="status"><Loader2 className="animate-spin text-[var(--accent)]" aria-label="Loading view" /></div>}>
+            {workspace === 'dashboard' && (
+              <DashboardView
+                onOpenProject={(projectId, workspaceId) => {
+                  setProjectTarget({ projectId, workspaceId });
+                  setWorkspace('projects');
+                }}
+                refreshSignal={refreshSignal}
+                onSelectWorkspace={setWorkspace}
+                onOpenThread={handleOpenThread}
+                onQuickCapture={() => setQuickCaptureOpen(true)}
+                onNotify={notify}
+                onDataMutated={handleDataMutated}
+              />
+            )}
 
-          {workspace === 'graph' && (
-            <GraphView
-              refreshSignal={refreshSignal}
-              onOpenThread={handleOpenThread}
-              onNavigateImport={() => setWorkspace('import-export')}
-              onNotify={notify}
-              onDataMutated={handleDataMutated}
-            />
-          )}
+            {workspace === 'graph' && (
+              <GraphView
+                onOpenCodeGraph={(projectId, workspaceId, nodeId) => {
+                  setProjectTarget({ projectId, workspaceId, graph: { nodeId } });
+                  setWorkspace('projects');
+                }}
+                refreshSignal={refreshSignal}
+                onOpenThread={handleOpenThread}
+                onNavigateImport={() => setWorkspace('import-export')}
+                onNotify={notify}
+                onDataMutated={handleDataMutated}
+              />
+            )}
 
-          {workspace === 'timeline' && (
-            <TimelineView
-              refreshSignal={refreshSignal}
-              onOpenThread={handleOpenThread}
-              onNotify={notify}
-            />
-          )}
+            {workspace === 'timeline' && (
+              <TimelineView
+                refreshSignal={refreshSignal}
+                onOpenThread={handleOpenThread}
+                onNotify={notify}
+              />
+            )}
 
-          {workspace === 'threads' && (
-            <ThreadsView
-              refreshSignal={refreshSignal}
-              selectedThreadId={selectedThreadId}
-              onSelectThread={setSelectedThreadId}
-              onNotify={notify}
-              onDataMutated={handleDataMutated}
-            />
-          )}
+            {workspace === 'threads' && (
+              <ThreadsView
+                refreshSignal={refreshSignal}
+                selectedThreadId={selectedThreadId}
+                onSelectThread={setSelectedThreadId}
+                onNotify={notify}
+                onDataMutated={handleDataMutated}
+              />
+            )}
 
-          {workspace === 'search' && (
-            <SearchView onOpenThread={handleOpenThread} onNotify={notify} />
-          )}
+            {workspace === 'search' && (
+              <SearchView onOpenThread={handleOpenThread} onNotify={notify} />
+            )}
 
-          {workspace === 'projects' && (
-            <ProjectsView
-              refreshSignal={refreshSignal}
-              onNotify={notify}
-              onDataMutated={handleDataMutated}
-              onOpenWorkflows={() => setWorkspace('workflows')}
-            />
-          )}
+            {workspace === 'projects' && (
+              <ProjectsView
+                initialSelection={projectTarget}
+                refreshSignal={refreshSignal}
+                onNotify={notify}
+                onDataMutated={handleDataMutated}
+                onOpenWorkflows={() => setWorkspace('workflows')}
+              />
+            )}
 
-          {workspace === 'workflows' && (
-            <WorkflowsView
-              refreshSignal={refreshSignal}
-              onNotify={notify}
-              onDataMutated={handleDataMutated}
-              onOpenProjects={() => setWorkspace('projects')}
-            />
-          )}
+            {workspace === 'workflows' && (
+              <WorkflowsView
+                refreshSignal={refreshSignal}
+                onNotify={notify}
+                onDataMutated={handleDataMutated}
+                onOpenProjects={() => setWorkspace('projects')}
+              />
+            )}
 
-          {workspace === 'connectors' && (
-            <ConnectorsView
-              refreshSignal={refreshSignal}
-              onNotify={notify}
-              onDataMutated={handleDataMutated}
-            />
-          )}
+            {workspace === 'connectors' && (
+              <ConnectorsView
+                refreshSignal={refreshSignal}
+                onNotify={notify}
+                onDataMutated={handleDataMutated}
+              />
+            )}
 
-          {workspace === 'analytics' && (
-            <AnalyticsView
-              refreshSignal={refreshSignal}
-              liveEvents={liveEvents}
-              wsStatus={wsStatus}
-              onNotify={notify}
-            />
-          )}
+            {workspace === 'analytics' && (
+              <AnalyticsView
+                liveEvents={liveEvents}
+                wsStatus={wsStatus}
+              />
+            )}
 
-          {workspace === 'import-export' && (
-            <ImportExportView onNotify={notify} onDataMutated={handleDataMutated} />
-          )}
+            {workspace === 'import-export' && (
+              <ImportExportView onNotify={notify} onDataMutated={handleDataMutated} />
+            )}
 
-          {workspace === 'setup' && (
-            <SetupHubView defaultPublicUrl={serverStatus?.public_url} onNotify={notify} />
-          )}
+            {workspace === 'setup' && (
+              <SetupHubView defaultPublicUrl={serverStatus?.public_url} onNotify={notify} />
+            )}
+          </Suspense>
         </main>
       </div>
 
@@ -322,7 +331,7 @@ export function App() {
         open={quickCaptureOpen}
         onClose={() => setQuickCaptureOpen(false)}
         onCreated={(mem) => {
-          notify('success', 'Memory captured and queued for 384-dim DiskANN embedding.');
+          notify('success', 'Note saved and queued for indexing.');
           handleDataMutated();
           if (mem.thread_id) {
             setSelectedThreadId(mem.thread_id);

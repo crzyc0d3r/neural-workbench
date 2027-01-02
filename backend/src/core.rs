@@ -510,8 +510,9 @@ fn is_pg_deadlock(err: &AppError) -> bool {
     }
 }
 
-pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<StoreTurnResult> {
+pub async fn store_turn(state: &AppState, mut input: StoreTurnInput) -> AppResult<StoreTurnResult> {
     let start = Instant::now();
+    let attachments = crate::attachments::prepare(&std::mem::take(&mut input.attachments))?;
     let date_bucket = parse_date_or_today(input.date.as_deref());
     let source_agent = if input.source_agent.trim().is_empty() {
         "unknown".to_string()
@@ -569,6 +570,7 @@ pub async fn store_turn(state: &AppState, input: StoreTurnInput) -> AppResult<St
             &memory_type,
             external_id.as_deref(),
             &messages,
+            &attachments,
         )
         .await
         {
@@ -635,6 +637,7 @@ async fn store_turn_tx_once(
     memory_type: &str,
     external_id: Option<&str>,
     messages: &[(String, String)],
+    attachments: &[(String,crate::blobs::Blob)],
 ) -> AppResult<(StoreTurnResult, Option<Topic>)> {
     let mut tx = state.pool.begin().await?;
 
@@ -645,16 +648,27 @@ async fn store_turn_tx_once(
         struct ExistingExtRow {
             id: Uuid,
             thread_id: Uuid,
+            source_connector_id: Option<Uuid>,
         }
         if let Some(existing) = sqlx::query_as::<_, ExistingExtRow>(
-            "SELECT id, thread_id FROM memories WHERE memory_type = $1 AND external_id = $2 LIMIT 1",
+            "SELECT id, thread_id,source_connector_id FROM memories WHERE memory_type = $1 AND external_id = $2 LIMIT 1 FOR KEY SHARE",
         )
         .bind(memory_type)
         .bind(eid)
         .fetch_optional(&mut *tx)
         .await?
         {
-            tx.rollback().await?;
+            // A provider can start retaining files after the message was
+            // first synced. Never attach to another connector's record.
+            if !attachments.is_empty() {
+                if existing.source_connector_id != input.source_connector_id {
+                    return Err(AppError::Conflict("External ID belongs to a different connector".into()));
+                }
+                crate::attachments::attach_all(&mut tx,existing.id,attachments).await?;
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
             return Ok((
                 StoreTurnResult {
                     thread_id: existing.thread_id,
@@ -917,6 +931,7 @@ async fn store_turn_tx_once(
     .execute(&mut *tx)
     .await?;
 
+    crate::attachments::attach_all(&mut tx,memory_ids[0],attachments).await?;
     let primary_mem_id = *memory_ids.last().unwrap();
     let (graph_nodes_upserted, graph_edges_upserted) = upsert_graph_items(
         &mut tx,
@@ -2057,6 +2072,7 @@ pub async fn merge_threads(
     .fetch_all(&mut *tx)
     .await?;
 
+    crate::attachments::merge(&mut tx,target_thread_id,&sources).await?;
     sqlx::query("UPDATE memories SET thread_id = $1, updated_at = now() WHERE thread_id = ANY($2)")
         .bind(target_thread_id)
         .bind(&sources)

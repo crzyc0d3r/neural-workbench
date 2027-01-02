@@ -36,6 +36,10 @@ impl WsHub {
         let _ = self.tx.send(event);
     }
 
+    pub fn listeners(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<ActivityEvent> {
         self.tx.subscribe()
     }

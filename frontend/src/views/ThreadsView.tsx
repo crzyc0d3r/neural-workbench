@@ -28,6 +28,7 @@ import { KNOWN_AGENTS, formatDateTime, formatRelativeTime } from '../lib/agents'
 import type { MemoryDto, ThreadDetailResponse, ThreadDto, TopicDto } from '../types/api';
 import { AgentBadge, AgentTrail, NodeTypeBadge } from '../components/AgentBadge';
 import { CopyButton } from '../components/CopyButton';
+import { AttachmentRows, ConversationFiles, MemoryFileButton } from '../components/ConversationFiles';
 
 export interface ThreadsViewProps {
   refreshSignal: number;
@@ -63,7 +64,10 @@ export function ThreadsView({
   const [merging, setMerging] = useState(false);
 
   // Active thread detail
-  const [detail, setDetail] = useState<ThreadDetailResponse | null>(null);
+  const [loadedDetail, setDetail] = useState<ThreadDetailResponse | null>(null);
+  const [attachmentRefresh, setAttachmentRefresh] = useState(0);
+  const detail = loadedDetail?.thread.id === selectedThreadId ? loadedDetail : null;
+  const visibleMemories = detail?.memories.filter(m => showPrivate || !m.is_private) ?? [];
   const [detailLoading, setDetailLoading] = useState(false);
 
   // Inline Handoff Card edit state
@@ -150,6 +154,7 @@ export function ThreadsView({
       setDetailLoading(true);
       try {
         const res = await api.getThread(id);
+        if (selectedThreadIdRef.current !== id) return;
         setDetail(res);
         setEditGoal(res.thread.current_goal || '');
         setEditSummary(res.thread.summary || '');
@@ -159,7 +164,7 @@ export function ThreadsView({
       } catch (err) {
         onNotify('error', err instanceof Error ? err.message : 'Failed to load thread detail');
       } finally {
-        setDetailLoading(false);
+        if (selectedThreadIdRef.current === id) setDetailLoading(false);
       }
     },
     [onNotify],
@@ -312,6 +317,7 @@ export function ThreadsView({
   };
 
   const handleDeleteMemory = async (memId: string) => {
+    if (!window.confirm('Delete this memory and its attachments? This cannot be undone.')) return;
     try {
       await api.deleteMemory(memId);
       setDetail((prev) =>
@@ -395,13 +401,13 @@ export function ThreadsView({
       <section
         className={`${
           mobileDetailOpen && selectedThreadId ? 'hidden md:flex' : 'flex'
-        } w-full md:w-80 lg:w-96 shrink-0 border-r ui-divider bg-[var(--bg-surface)] flex-col overflow-hidden`}
+        } w-full md:w-80 xl:w-[350px] shrink-0 border-r ui-divider bg-[var(--bg-surface)] flex-col overflow-hidden`}
       >
         <div className="p-4 border-b ui-divider space-y-3">
-          <div className="flex items-center justify-between gap-2 pl-9 lg:pl-0">
+          <div className="flex items-center justify-between gap-2">
             <div>
-              <h1 className="text-sm font-semibold text-[var(--text-primary)]">Conversations</h1>
-              <p className="text-xs text-[var(--text-muted)]">{threads.length} threads</p>
+              <h1 className="text-lg tracking-tight font-semibold text-[var(--text-primary)]">Conversations</h1>
+              <p className="text-xs text-[var(--text-muted)]">{threads.length} {threads.length === 1 ? 'thread' : 'threads'}</p>
             </div>
             <div className="flex items-center gap-1.5">
               <button
@@ -422,7 +428,7 @@ export function ThreadsView({
               </button>
               <button
                 type="button"
-                onClick={() => void fetchThreads()}
+                onClick={() => { void fetchThreads(); setAttachmentRefresh(n => n + 1); }}
                 className="ui-btn-secondary !p-1.5"
                 title="Refresh conversations"
               >
@@ -475,10 +481,13 @@ export function ThreadsView({
               className="ui-select !py-1.5 !px-2 !text-xs"
             >
               <option value="">All Kinds</option>
-              <option value="turn">Chats</option>
+              <option value="conversation">Chats</option>
               <option value="email">Emails</option>
               <option value="plaud">Plaud</option>
-              <option value="mcp_item">MCP</option>
+              <option value="mcp">MCP</option>
+              <option value="note">Notes</option>
+              <option value="agent_run">Agent runs</option>
+              <option value="code">Code</option>
             </select>
           </div>
 
@@ -493,7 +502,11 @@ export function ThreadsView({
               <input
                 type="checkbox"
                 checked={showPrivate}
-                onChange={(e) => setShowPrivate(e.target.checked)}
+                onChange={(e) => {
+                  setShowPrivate(e.target.checked);
+                  setEditingMemory(null);
+                  setSwitchModalPrompt(null);
+                }}
                 className="rounded border-[var(--border-strong)] text-rose-500"
               />
               <Lock className="h-3 w-3 text-rose-500" />
@@ -531,7 +544,7 @@ export function ThreadsView({
               No conversations match the current filter.
             </div>
           ) : (
-            threads.map((t) => {
+            threads.filter(t => showPrivate || !t.is_private).map((t) => {
               const active = selectedThreadId === t.id;
               const checked = selectedForMerge.has(t.id);
               return (
@@ -592,7 +605,7 @@ export function ThreadsView({
                         />
                         {t.memory_count !== undefined && (
                           <span className="text-[11px] text-[var(--text-muted)]">
-                            {t.memory_count} turns
+                            {t.memory_count} {t.memory_count === 1 ? 'turn' : 'turns'}
                           </span>
                         )}
                       </div>
@@ -626,6 +639,13 @@ export function ThreadsView({
           <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
             <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
             <span>Loading conversation detail...</span>
+          </div>
+        ) : detail?.thread.is_private && !showPrivate ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm">
+            <Lock size={18} />
+            This conversation is private.
+            <button type="button" className="ui-btn-secondary" onClick={() => setShowPrivate(true)}>Show private conversations</button>
+            <button type="button" className="ui-btn-ghost md:hidden" onClick={() => setMobileDetailOpen(false)}>All Conversations</button>
           </div>
         ) : detail ? (
           <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 max-w-5xl w-full mx-auto">
@@ -715,7 +735,7 @@ export function ThreadsView({
 
                 {confirmDeleteThread ? (
                   <div className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--danger-soft)] border border-[var(--danger-border)] px-2.5 py-1">
-                    <span className="text-xs text-[var(--danger)] font-medium">Delete thread?</span>
+                    <span className="text-xs text-[var(--danger)] font-medium">Delete thread, memories and attachments?</span>
                     <button
                       type="button"
                       disabled={deletingThread}
@@ -748,6 +768,9 @@ export function ThreadsView({
               </div>
             </div>
 
+            <ConversationFiles key={`${detail.thread.id}:${showPrivate}`}
+              thread={detail.thread} memories={visibleMemories} includePrivate={showPrivate}
+              refreshSignal={refreshSignal + attachmentRefresh}>
             {/* Rolling Handoff Card */}
             <div className="ui-card p-5 space-y-4 border-[var(--accent-border)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1022,7 +1045,7 @@ export function ThreadsView({
               )}
 
               {/* Linked Graph Nodes */}
-              {detail.linked_nodes.length > 0 && (
+              {visibleMemories.length === detail.memories.length && detail.linked_nodes.length > 0 && (
                 <div className="pt-3 border-t ui-divider flex flex-wrap items-center gap-1.5">
                   <span className="ui-section-title mr-1">Linked Entities:</span>
                   {detail.linked_nodes.slice(0, 12).map((n) => (
@@ -1042,17 +1065,17 @@ export function ThreadsView({
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="ui-section-title">
-                  Chronological Turn Stream ({detail.memories.length})
+                  Chronological Turn Stream ({visibleMemories.length})
                 </h3>
               </div>
 
-              {detail.memories.length === 0 ? (
+              {visibleMemories.length === 0 ? (
                 <div className="ui-card p-8 text-center text-xs text-[var(--text-muted)]">
-                  No turns in this thread yet. Append one below.
+                  {detail.memories.length ? 'No shared turns. Enable Private to see hidden memories.' : 'No turns in this thread yet. Append one below.'}
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {detail.memories.map((mem) => (
+                  {visibleMemories.map((mem) => (
                     <article
                       key={mem.id}
                       className={`ui-card p-4 space-y-3 transition-colors ${
@@ -1094,6 +1117,7 @@ export function ThreadsView({
                         </div>
 
                         <div className="flex items-center gap-1">
+                          <MemoryFileButton memoryId={mem.id} />
                           <button
                             type="button"
                             onClick={() => void handleToggleMemoryPin(mem)}
@@ -1156,6 +1180,7 @@ export function ThreadsView({
                         {mem.content}
                       </div>
 
+                      <AttachmentRows memoryId={mem.id} />
                       {mem.tags && mem.tags.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1.5 pt-1">
                           <Tag className="h-3 w-3 text-[var(--text-muted)]" />
@@ -1171,6 +1196,8 @@ export function ThreadsView({
                 </div>
               )}
             </div>
+
+            </ConversationFiles>
 
             {/* Append Manual Turn Form */}
             <form onSubmit={handleAppendTurn} className="ui-card p-4 space-y-3">

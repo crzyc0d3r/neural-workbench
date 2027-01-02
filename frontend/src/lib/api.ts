@@ -1,10 +1,14 @@
+import type { AnalysisQuery, CodeAnalysis } from '../types/intelligence';
+import type { GraphSource, SourceLibrary, SourceInput, RenamePreview } from '../types/graph-tools';
 import type {
+  AttachmentDto,
   AnalyticsResponse,
+  OperationsSnapshot,
   ApiKeyDto,
   AuthMeResponse,
   CodeFileResponse,
   CodeSearchResponse,
-  ConnectorOAuthDefaultsDto,
+  ConnectorInventory,
   CreateApiKeyResponse,
   DashboardResponse,
   EntityInput,
@@ -66,6 +70,8 @@ import type {
   WorkspaceDto,
   WorkspaceFileDto,
   WorkspaceSnapshotDto,
+  SnapshotComparison,
+  SnapshotFilePair,
 } from '../types/api';
 
 const TOKEN_STORAGE_KEY = 'brain_auth_token';
@@ -122,7 +128,7 @@ function buildQuery(params: Record<string, string | number | boolean | undefined
   return str ? `?${str}` : '';
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function authenticatedResponse(path: string, init: RequestInit): Promise<Response> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -172,11 +178,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new ApiError(message, res.status);
   }
 
-  if (res.status === 204) {
-    return undefined as T;
-  }
+  return res;
+}
 
-  if (isJson) {
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await authenticatedResponse(path, init);
+  if (res.status === 204) return undefined as T;
+  if (res.headers.get('content-type')?.includes('application/json')) {
     return (await res.json()) as T;
   }
   return (await res.text()) as unknown as T;
@@ -389,6 +397,35 @@ export const api = {
     };
   },
 
+  async listAttachments(threadId: string, includePrivate: boolean, signal: AbortSignal) {
+    const qs = buildQuery({ include_private: includePrivate || undefined });
+    const res = await request<{ attachments: AttachmentDto[] }>(
+      `/api/threads/${encodeURIComponent(threadId)}/attachments${qs}`, { signal, cache: 'no-store' },
+    );
+    return res.attachments;
+  },
+
+  async attachFile(threadId: string, memoryId: string | null, file: File, includePrivate: boolean) {
+    const owner = memoryId ? `memories/${encodeURIComponent(memoryId)}` : `threads/${encodeURIComponent(threadId)}`;
+    const qs = buildQuery({ name: file.name, include_private: includePrivate || undefined });
+    return request<AttachmentDto>(`/api/${owner}/attachments${qs}`, {
+      method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' },
+    });
+  },
+
+  async attachmentBlob(id: string, includePrivate: boolean, signal?: AbortSignal) {
+    const qs = buildQuery({ include_private: includePrivate || undefined });
+    const response = await authenticatedResponse(`/api/attachments/${encodeURIComponent(id)}${qs}`, {
+      signal, cache: 'no-store',
+    });
+    return response.blob();
+  },
+
+  async deleteAttachment(id: string, includePrivate: boolean) {
+    const qs = buildQuery({ include_private: includePrivate || undefined });
+    return request<{ deleted: boolean }>(`/api/attachments/${encodeURIComponent(id)}${qs}`, { method: 'DELETE' });
+  },
+
   async updateThread(
     id: string,
     patch: Partial<{
@@ -510,9 +547,17 @@ export const api = {
   },
 
   // Analytics
+  async getOperations(): Promise<OperationsSnapshot> {
+    const data = await request<OperationsSnapshot>('/api/analytics/operations');
+    if (!data?.traffic) throw new Error('This server does not provide operations telemetry');
+    return data;
+  },
+
   async getAnalytics(): Promise<AnalyticsResponse> {
     const res = await request<AnalyticsResponse>('/api/analytics');
     return {
+      workload: res.workload,
+      enrichment: res.enrichment,
       totals: res.totals || {},
       by_agent: Array.isArray(res.by_agent) ? res.by_agent : [],
       by_date: Array.isArray(res.by_date) ? res.by_date : [],
@@ -654,6 +699,21 @@ export const api = {
     });
   },
 
+  async uploadWorkspaceFile(id: string, path: string, file: File, expectedSnapshot?: string | null) {
+    const qs = buildQuery({ path, expected_snapshot_id: expectedSnapshot ?? '00000000-0000-0000-0000-000000000000' });
+    return request<PushWorkspaceResponse>(`/api/workspaces/${encodeURIComponent(id)}/blob${qs}`, {
+      method: 'PUT', body: file, headers: { 'Content-Type': 'application/octet-stream' },
+    });
+  },
+
+  async workspaceBlob(id: string, path: string, snapshotId?: string | null, signal?: AbortSignal) {
+    const qs = buildQuery({ path, snapshot_id: snapshotId });
+    const response = await authenticatedResponse(`/api/workspaces/${encodeURIComponent(id)}/blob${qs}`, {
+      signal, cache: 'no-store',
+    });
+    return response.blob();
+  },
+
   async pullWorkspace(
     id: string,
     params?: {
@@ -675,11 +735,25 @@ export const api = {
     );
   },
 
-  async listWorkspaceSnapshots(id: string): Promise<WorkspaceSnapshotDto[]> {
-    const res = await request<{ snapshots?: WorkspaceSnapshotDto[] } | WorkspaceSnapshotDto[]>(
-      `/api/workspaces/${encodeURIComponent(id)}/snapshots`,
+  async snapshotHistory(id: string, before?: string) {
+    const qs = buildQuery({ summary: true, before });
+    return request<{ snapshots: WorkspaceSnapshotDto[]; has_more: boolean }>(
+      `/api/workspaces/${encodeURIComponent(id)}/snapshots${qs}`,
     );
-    return Array.isArray(res) ? res : res.snapshots || [];
+  },
+
+  async snapshotChanges(id: string, snapshot: string, base_id?: string) {
+    const qs = buildQuery({ base_id });
+    return request<SnapshotComparison>(
+      `/api/workspaces/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapshot)}${qs}`,
+    );
+  },
+
+  async snapshotFile(id: string, snapshot: string, path: string, base_id?: string) {
+    const qs = buildQuery({ base_id, path });
+    return request<SnapshotFilePair>(
+      `/api/workspaces/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapshot)}${qs}`,
+    );
   },
 
   async listWorkspaceFiles(id: string): Promise<WorkspaceFileDto[]> {
@@ -692,6 +766,42 @@ export const api = {
   async getCodeFile(workspaceId: string, path: string): Promise<CodeFileResponse> {
     const qs = buildQuery({ workspace_id: workspaceId, path });
     return request<CodeFileResponse>(`/api/code/file${qs}`);
+  },
+
+  analyzeCode(workspaceId: string, query: AnalysisQuery, signal?: AbortSignal) {
+    const url = `/api/workspaces/${encodeURIComponent(workspaceId)}/intelligence`;
+    return request<CodeAnalysis>(url + buildQuery({ ...query }), { signal });
+  },
+
+  renameSymbol(workspaceId: string, nodeId: string, newName: string, expectedSnapshot?: string) {
+    return request<RenamePreview>(`/api/workspaces/${encodeURIComponent(workspaceId)}/rename`, {
+      method: 'POST',
+      body: JSON.stringify({
+        node_id: nodeId, new_name: newName, apply: !!expectedSnapshot, expected_snapshot_id: expectedSnapshot,
+      }),
+    });
+  },
+
+  graphSources(workspaceId: string) {
+    return request<SourceLibrary>(`/api/workspaces/${encodeURIComponent(workspaceId)}/media`);
+  },
+
+  graphSource(workspaceId: string, id: string) {
+    return request<{ asset: GraphSource & { text: string } }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/media` + buildQuery({ id }),
+    );
+  },
+
+  addGraphSource(workspaceId: string, input: SourceInput) {
+    return request<{ asset: GraphSource }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/media`, {
+      method: 'POST', body: JSON.stringify(input),
+    });
+  },
+
+  deleteGraphSource(workspaceId: string, id: string) {
+    return request<{ deleted: boolean }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/media` + buildQuery({ id }), {
+      method: 'DELETE',
+    });
   },
 
   async searchCode(params: {
@@ -1029,27 +1139,22 @@ export const api = {
   },
 
   // R4: Ingestion Connectors & Typed Memory Ingestion
-  async listConnectors(): Promise<IngestionConnectorDto[]> {
-    const res = await request<
-      { connectors?: IngestionConnectorDto[]; oauth_defaults?: ConnectorOAuthDefaultsDto } | IngestionConnectorDto[]
-    >('/api/connectors');
-    return Array.isArray(res) ? res : res.connectors || [];
+  async getConnectorInventory(): Promise<ConnectorInventory> {
+    const res = await request<ConnectorInventory | IngestionConnectorDto[]>('/api/connectors');
+    return Array.isArray(res)
+      ? { connectors: res, catalog: [] }
+      : { ...res, connectors: res.connectors || [], catalog: res.catalog || [] };
   },
 
-  async getConnectorOAuthDefaults(): Promise<ConnectorOAuthDefaultsDto> {
-    const res = await request<
-      { connectors?: IngestionConnectorDto[]; oauth_defaults?: ConnectorOAuthDefaultsDto } | IngestionConnectorDto[]
-    >('/api/connectors');
-    if (!Array.isArray(res) && res.oauth_defaults) {
-      return {
-        google_client_id_configured: Boolean(res.oauth_defaults.google_client_id_configured),
-        m365_client_id_configured: res.oauth_defaults.m365_client_id_configured ?? true,
-      };
-    }
-    return {
-      google_client_id_configured: false,
-      m365_client_id_configured: true,
-    };
+  async listConnectors(): Promise<IngestionConnectorDto[]> {
+    return (await api.getConnectorInventory()).connectors;
+  },
+
+  async ingestConnector(id: string, payload: unknown): Promise<IngestionRunDto> {
+    return request<IngestionRunDto>(`/api/connectors/${encodeURIComponent(id)}/ingest`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   async createConnector(payload: {

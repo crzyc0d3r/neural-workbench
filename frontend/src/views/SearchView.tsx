@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   Search,
-  Sparkles,
+  SlidersHorizontal,
   ExternalLink,
   Pin,
   Lock,
@@ -26,8 +26,8 @@ export interface SearchViewProps {
 }
 
 const MODES: Array<{ id: SearchMode; label: string; desc: string }> = [
-  { id: 'hybrid', label: 'Hybrid RRF', desc: 'DiskANN + FTS + Graph' },
-  { id: 'vector', label: 'Semantic Vector', desc: '384-dim DiskANN cosine' },
+  { id: 'hybrid', label: 'Hybrid RRF', desc: 'Semantic, keyword and graph matches' },
+  { id: 'vector', label: 'Semantic Vector', desc: 'Vector similarity' },
   { id: 'keyword', label: 'Keyword FTS', desc: 'Postgres tsvector' },
   { id: 'graph', label: 'Graph', desc: 'Entity neighborhood' },
 ];
@@ -81,6 +81,7 @@ function ScoreBar({
 }
 
 export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [mode, setMode] = useState<SearchMode>('hybrid');
   const [agent, setAgent] = useState('');
@@ -163,6 +164,7 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
     void executeSearch();
   };
 
+  const activeFilters = [agent, topic, memoryType, dateFrom, dateTo, pinnedOnly, includePrivate].filter(Boolean).length;
   const maxVector = Math.max(1, ...results.map((r) => r.vector_score || 0));
   const maxFts = Math.max(0.1, ...results.map((r) => r.fts_score || 0));
   const maxGraph = Math.max(0.1, ...results.map((r) => r.graph_score || 0));
@@ -171,12 +173,12 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
   return (
     <div className="flex flex-col h-full overflow-hidden ui-canvas">
       {/* Search Header */}
-      <header className="shrink-0 border-b ui-divider bg-[var(--bg-surface)] px-4 lg:px-6 py-4 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2 pl-9 lg:pl-0">
+      <header className="page-heading !block space-y-4 max-h-[58%] overflow-auto">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 className="text-sm font-semibold text-[var(--text-primary)]">Hybrid Search</h1>
+            <h1 className="text-sm font-semibold text-[var(--text-primary)]">Search</h1>
             <p className="text-xs text-[var(--text-muted)]">
-              Semantic DiskANN vectors + full-text keyword match + knowledge graph boost
+              Find memories by meaning, keywords or related entities.
             </p>
           </div>
           {elapsedMs !== null && hasSearched && (
@@ -188,7 +190,7 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
 
         {/* Search Input + Mode Pills */}
         <form onSubmit={handleSubmit} className="space-y-3">
-          <div className="flex flex-col sm:flex-row gap-2.5">
+          <div className="flex gap-2.5">
             <div className="relative flex-1">
               <Search className="h-4 w-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
@@ -196,34 +198,34 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
                 autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Ask a conceptual question, recall a decision, email, or search exact symbols..."
+                placeholder="Search memories…"
                 className="ui-input !pl-10 !py-2.5"
               />
             </div>
             <button
               type="submit"
               disabled={loading || !query.trim()}
-              className="ui-btn-primary !px-5 !py-2.5 shrink-0"
+              aria-label="Run search" className="ui-btn-primary !px-4 !py-2.5 shrink-0"
             >
               {loading ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <Sparkles className="h-4 w-4" />
+                <Search className="h-4 w-4" />
               )}
-              <span>Search</span>
+              <span className="hidden sm:inline">Search</span>
             </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Mode toggle */}
-            <div className="inline-flex items-center rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] p-0.5">
+            <div className="inline-flex items-center flex-wrap rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] p-0.5">
               {MODES.map((m) => (
                 <button
                   key={m.id}
                   type="button"
                   onClick={() => setMode(m.id)}
                   title={m.desc}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer ${
+                  className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer ${
                     mode === m.id
                       ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-xs font-semibold'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -234,6 +236,16 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
               ))}
             </div>
 
+            <button type="button" className="ui-btn-secondary !text-xs !py-1.5" aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen(prev => !prev)}>
+              <SlidersHorizontal size={14} /> Filters {activeFilters > 0 && <span>({activeFilters})</span>}
+            </button>
+            {activeFilters > 0 && <button type="button" className="ui-btn-ghost !text-xs" onClick={() => {
+              setAgent(''); setTopic(''); setMemoryType(''); setDateFrom(''); setDateTo('');
+              setPinnedOnly(false); setIncludePrivate(false);
+            }}>Reset</button>}
+          </div>
+          <div className={filtersOpen ? 'flex flex-wrap items-center gap-2' : 'hidden'}>
             <select
               value={agent}
               onChange={(e) => setAgent(e.target.value)}
@@ -266,10 +278,13 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
               className="ui-select !w-auto !py-1.5 !px-2.5 !text-xs"
             >
               <option value="">All Kinds</option>
-              <option value="turn">Conversations</option>
+              <option value="conversation">Conversations</option>
               <option value="email">Emails</option>
               <option value="plaud">Plaud Voice</option>
-              <option value="mcp_item">MCP Items</option>
+              <option value="mcp">MCP Items</option>
+              <option value="note">Notes</option>
+              <option value="agent_run">Agent runs</option>
+              <option value="code">Code</option>
             </select>
 
             <input
@@ -314,18 +329,17 @@ export function SearchView({ onOpenThread, onNotify }: SearchViewProps) {
 
       {/* Body: Results + Matched Graph Entities Sidebar */}
       <div className="flex-1 flex flex-col xl:flex-row overflow-hidden">
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3.5">
+        <div className="page-body flex-1 overflow-y-auto space-y-3.5">
           {!hasSearched ? (
             <div className="ui-card p-10 text-center max-w-xl mx-auto mt-8 space-y-3">
               <div className="h-11 w-11 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center mx-auto">
                 <Search className="h-5 w-5 text-[var(--accent)]" />
               </div>
               <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                Search Across Every Agent, Email & Recording
+                Search across sources
               </h2>
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                Query semantic meaning with DiskANN vectors even when you don&apos;t remember exact
-                keywords, or combine full-text search and knowledge graph entity boosts.
+                Try a question, a phrase or a project name. Use filters to narrow the results by source or date.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                 {['DiskANN architecture', 'OAuth PKCE decisions', 'handoff next steps'].map(

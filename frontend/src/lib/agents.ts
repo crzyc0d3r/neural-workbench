@@ -461,7 +461,7 @@ export const WORKSPACE_META: Record<WorkspaceId, WorkspaceSectionMeta> = {
   projects: {
     id: 'projects',
     group: 'Build & Automate',
-    title: 'Workspaces & Code',
+    title: 'Projects',
     subtitle: 'Projects, multi-machine code snapshots & AST symbol index',
   },
   workflows: {
@@ -473,8 +473,8 @@ export const WORKSPACE_META: Record<WorkspaceId, WorkspaceSectionMeta> = {
   connectors: {
     id: 'connectors',
     group: 'Integrations',
-    title: 'Email & Connectors',
-    subtitle: 'Microsoft 365 OAuth, Gmail, IMAP, Plaud & MCP ingestion',
+    title: 'Connectors',
+    subtitle: 'Manage sources, imports and sync history',
   },
   'import-export': {
     id: 'import-export',
@@ -484,7 +484,7 @@ export const WORKSPACE_META: Record<WorkspaceId, WorkspaceSectionMeta> = {
   },
   analytics: {
     id: 'analytics',
-    group: 'Integrations',
+    group: 'Overview',
     title: 'Analytics',
     subtitle: 'Usage breakdown, embedding health & live WebSocket events',
   },
@@ -492,7 +492,7 @@ export const WORKSPACE_META: Record<WorkspaceId, WorkspaceSectionMeta> = {
     id: 'setup',
     group: 'Integrations',
     title: 'Agent Setup',
-    subtitle: 'One-click MCP configs, CLI installers & API keys for 11 agents',
+    subtitle: 'MCP settings, skills, hooks and API keys for connected agents',
   },
 };
 

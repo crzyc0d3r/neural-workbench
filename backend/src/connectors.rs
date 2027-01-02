@@ -26,6 +26,8 @@ use crate::{
     AppState,
 };
 
+mod files;
+
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
 
 #[allow(deprecated)]
@@ -46,16 +48,200 @@ const SECRET_KEYS: &[&str] = &[
     "code_verifier",
     "device_code",
     "oauth_state",
+    "authorization",
+    "secret",
+    "token",
+    "apikey",
+    "x-api-key",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "bearertoken",
+    "content_base64",
+    "contentbytes",
+    "blob",
 ];
 
-const VALID_CONNECTOR_TYPES: &[&str] = &[
-    "email_imap",
-    "email_gmail",
-    "email_m365",
-    "email_mbox",
-    "plaud",
-    "mcp_source",
+// GET /api/connectors supplies both the picker and the generic settings form.
+// Each native source needs an execution adapter below. Custom sources accept
+// mapped JSON from an external adapter without executing any user-supplied code.
+#[derive(serde::Serialize)]
+struct ConnectorDefinition {
+    connector_type: &'static str,
+    label: &'static str,
+    category: &'static str,
+    description: &'static str,
+    default_topic: &'static str,
+    mode: &'static str,
+    fields: &'static [ConfigField],
+}
+
+#[derive(serde::Serialize)]
+struct ConfigField {
+    key: &'static str,
+    label: &'static str,
+    kind: &'static str,
+    placeholder: &'static str,
+    required: bool,
+}
+
+const fn field(
+    key: &'static str,
+    label: &'static str,
+    kind: &'static str,
+    placeholder: &'static str,
+    required: bool,
+) -> ConfigField {
+    ConfigField {
+        key,
+        label,
+        kind,
+        placeholder,
+        required,
+    }
+}
+
+const RETAIN_FILES: ConfigField = field(
+    "retain_attachments",
+    "Keep original attachments",
+    "boolean",
+    "Save files with imported memories",
+    false,
+);
+
+const CONNECTOR_CATALOG: &[ConnectorDefinition] = &[
+    ConnectorDefinition {
+        connector_type: "mcp_source",
+        label: "MCP server",
+        category: "Integration",
+        description: "Read resources or call a tool on a remote MCP server.",
+        default_topic: "mcp-sources",
+        mode: "sync",
+        fields: &[
+            field(
+                "mcp_url",
+                "Server URL",
+                "url",
+                "https://example.com/mcp",
+                true,
+            ),
+            field(
+                "bearer_token",
+                "Bearer token",
+                "password",
+                "Optional",
+                false,
+            ),
+            field(
+                "source_name",
+                "Source label",
+                "text",
+                "Use connector name",
+                false,
+            ),
+            field("max_items", "Resource limit", "number", "50", false),
+            field("tool_name", "Tool name", "text", "Optional", false),
+            field("tool_arguments", "Tool arguments", "json", "{}", false),
+            RETAIN_FILES,
+        ],
+    },
+    ConnectorDefinition {
+        connector_type: "custom",
+        label: "Custom JSON",
+        category: "Integration",
+        description: "Map fields from any application and send records over HTTP.",
+        default_topic: "imported-sources",
+        mode: "push",
+        fields: &[
+            field("content_path", "Content field", "text", "content", false),
+            field("title_path", "Title field", "text", "title", false),
+            field("id_path", "Unique ID field", "text", "id", false),
+        ],
+    },
+    ConnectorDefinition {
+        connector_type: "plaud",
+        label: "Plaud",
+        category: "Voice",
+        description: "Sync meeting transcripts, summaries and action items.",
+        default_topic: "plaud-notes",
+        mode: "sync",
+        fields: &[
+            field("max_items", "Recording limit", "number", "50", false),
+            RETAIN_FILES,
+        ],
+    },
+    ConnectorDefinition {
+        connector_type: "email_m365",
+        label: "Microsoft 365",
+        category: "Email",
+        description: "Sign in to a personal or work Outlook mailbox.",
+        default_topic: "m365-email",
+        mode: "sync",
+        fields: &[
+            field("folder", "Folder", "text", "Inbox", false),
+            field("max_messages", "Message limit", "number", "50", false),
+            RETAIN_FILES,
+        ],
+    },
+    ConnectorDefinition {
+        connector_type: "email_gmail",
+        label: "Gmail",
+        category: "Email",
+        description: "Connect with a Google app password or OAuth.",
+        default_topic: "gmail-email",
+        mode: "sync",
+        fields: &[
+            field("query", "Gmail search", "text", "All messages", false),
+            field("max_messages", "Message limit", "number", "50", false),
+            RETAIN_FILES,
+        ],
+    },
+    ConnectorDefinition {
+        connector_type: "email_imap",
+        label: "IMAP",
+        category: "Email",
+        description: "Sync a mailbox with automatic server detection.",
+        default_topic: "email",
+        mode: "sync",
+        fields: &[
+            field(
+                "username",
+                "Email or username",
+                "text",
+                "you@example.com",
+                true,
+            ),
+            field("password", "Password or app password", "password", "", true),
+            field("host", "IMAP server", "text", "Detect from email", false),
+            field("port", "Port", "number", "993", false),
+            field("folder", "Folder", "text", "INBOX", false),
+            field("max_messages", "Message limit", "number", "50", false),
+            RETAIN_FILES,
+        ],
+    },
+    ConnectorDefinition {
+        connector_type: "email_mbox",
+        label: "Mail archive",
+        category: "Files",
+        description: "Read an MBOX or EML file on the Brain server.",
+        default_topic: "email",
+        mode: "sync",
+        fields: &[
+            field("path", "Server path", "text", "/data/mail/archive.mbox", true),
+            RETAIN_FILES,
+        ],
+    },
 ];
+
+fn is_secret_key(lower: &str) -> bool {
+    SECRET_KEYS.contains(&lower)
+        || CONNECTOR_CATALOG.iter().any(|definition| {
+            definition
+                .fields
+                .iter()
+                .any(|field| field.kind == "password" && field.key.eq_ignore_ascii_case(lower))
+        })
+}
 
 // =============================================================================
 // Secret Redaction, Merging & URL Validation
@@ -67,7 +253,7 @@ pub fn redact_config(config: &Value) -> Value {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
-                if SECRET_KEYS.contains(&lower.as_str()) {
+                if is_secret_key(&lower) {
                     match v {
                         Value::String(s) if !s.is_empty() => {
                             out.insert(k.clone(), Value::String("***".to_string()));
@@ -99,38 +285,46 @@ pub fn redact_connector(mut conn: IngestionConnector) -> IngestionConnector {
 }
 
 pub fn merge_config_preserving_secrets(existing: &Value, incoming: &Value) -> Value {
-    let Some(inc_map) = incoming.as_object() else {
-        return incoming.clone();
-    };
-    let existing_map = existing.as_object();
-    let mut out = existing_map.cloned().unwrap_or_default();
+    merge_config(existing, incoming, true)
+}
 
-    for (k, v) in inc_map {
-        let lower = k.to_ascii_lowercase();
-        if SECRET_KEYS.contains(&lower.as_str()) {
-            let preserve = match v {
-                Value::Null => true,
-                Value::String(s) => s == "***",
-                _ => false,
-            };
-            if preserve {
-                if let Some(prev) = existing_map.and_then(|m| m.get(k)) {
-                    out.insert(k.clone(), prev.clone());
-                }
+// A PATCH updates the supplied settings only. Tool arguments are edited as
+// one JSON document, so removing a key in the form must remove it on disk.
+fn merge_config(existing: &Value, incoming: &Value, partial: bool) -> Value {
+    match incoming {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, value)| merge_config(&existing[i], value, false))
+                .collect(),
+        ),
+        Value::Object(items) => {
+            let mut out = if partial {
+                existing.as_object().cloned().unwrap_or_default()
             } else {
-                out.insert(k.clone(), v.clone());
+                Map::new()
+            };
+            for (key, value) in items {
+                if is_secret_key(&key.to_ascii_lowercase()) {
+                    if value.is_null() || value.as_str() == Some("***") {
+                        if let Some(prev) = existing.get(key) {
+                            out.insert(key.clone(), prev.clone());
+                        }
+                    } else {
+                        out.insert(key.clone(), value.clone());
+                    }
+                } else {
+                    out.insert(
+                        key.clone(),
+                        merge_config(&existing[key], value, partial && key != "tool_arguments"),
+                    );
+                }
             }
-        } else if v.is_object() {
-            let prev_sub = existing_map
-                .and_then(|m| m.get(k))
-                .cloned()
-                .unwrap_or(Value::Null);
-            out.insert(k.clone(), merge_config_preserving_secrets(&prev_sub, v));
-        } else {
-            out.insert(k.clone(), v.clone());
+            Value::Object(out)
         }
+        _ => incoming.clone(),
     }
-    Value::Object(out)
 }
 
 pub fn validate_http_url(raw: &str, field_name: &str) -> AppResult<url::Url> {
@@ -158,10 +352,23 @@ pub fn validate_http_url(raw: &str, field_name: &str) -> AppResult<url::Url> {
 
 fn validate_connector_type(ct: &str) -> AppResult<String> {
     let norm = ct.trim().to_lowercase();
-    if !VALID_CONNECTOR_TYPES.contains(&norm.as_str()) {
+    if let Some(slug) = norm.strip_prefix("custom:") {
+        if !(1..=64).contains(&slug.len())
+            || !slug.as_bytes()[0].is_ascii_alphanumeric()
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(AppError::BadRequest(
+                "Use a source ID of 1–64 letters, digits, hyphens or underscores, starting with a letter or digit.".into(),
+            ));
+        }
+    } else if !CONNECTOR_CATALOG
+        .iter()
+        .any(|def| def.mode != "push" && def.connector_type == norm)
+    {
         return Err(AppError::BadRequest(format!(
-            "Unsupported connector_type '{ct}'. Expected one of: {}",
-            VALID_CONNECTOR_TYPES.join(", ")
+            "Unsupported connector_type '{ct}'. Choose a catalog entry or use custom:<source-id>."
         )));
     }
     Ok(norm)
@@ -248,6 +455,9 @@ pub fn normalize_imap_config(cfg: &mut Value) {
 }
 
 fn validate_connector_config(connector_type: &str, config: &Value) -> AppResult<()> {
+    if config.get("retain_attachments").is_some_and(|v| !v.is_boolean()) {
+        return Err(AppError::BadRequest("retain_attachments must be a boolean.".into()));
+    }
     match connector_type {
         "email_gmail" => {
             for field in [
@@ -297,7 +507,32 @@ fn validate_connector_config(connector_type: &str, config: &Value) -> AppResult<
                 }
             }
         }
+        kind if kind.starts_with("custom:") => {
+            for (key, value) in config.as_object().ok_or_else(|| {
+                AppError::BadRequest("Connector config must be a JSON object".into())
+            })? {
+                if !matches!(key.as_str(), "content_path" | "title_path" | "id_path") {
+                    return Err(AppError::BadRequest("Unknown custom mapping field.".into()));
+                }
+                if !value.as_str().is_some_and(|s| {
+                    s.is_empty()
+                        || (s.len() <= 256 && s.split('.').all(|part| !part.trim().is_empty()))
+                }) {
+                    return Err(AppError::BadRequest(format!(
+                        "Invalid field path for {key}."
+                    )));
+                }
+            }
+        }
         "mcp_source" => {
+            if config
+                .get("tool_arguments")
+                .is_some_and(|v| !v.is_object() && !v.is_null())
+            {
+                return Err(AppError::BadRequest(
+                    "Tool arguments must be a JSON object.".into(),
+                ));
+            }
             if let Some(mcp_url) = config.get("mcp_url").and_then(|v| v.as_str()) {
                 if !mcp_url.trim().is_empty() {
                     validate_http_url(mcp_url, "mcp_url")?;
@@ -340,6 +575,7 @@ pub async fn list_connectors_handler(
         .is_some();
     Ok(Json(json!({
         "connectors": connectors,
+        "catalog": CONNECTOR_CATALOG,
         "oauth_defaults": {
             "google_client_id_configured": has_google_id,
             "m365_client_id_configured": true,
@@ -645,7 +881,9 @@ pub fn connector_ready_for_auto_sync(connector: &IngestionConnector) -> bool {
                 && cfg_has_usable_secret_or_str(cfg, &["username", "user", "email"])
                 && cfg_has_usable_secret_or_str(cfg, &["password", "app_password"])
         }
-        "email_mbox" => cfg_has_usable_secret_or_str(cfg, &["mbox_path", "content"]),
+        "email_mbox" => {
+            cfg_has_usable_secret_or_str(cfg, &["path", "file_path", "mbox_path", "content"])
+        }
         "mcp_source" => cfg_has_usable_secret_or_str(cfg, &["mcp_url"]),
         _ => false,
     }
@@ -660,6 +898,7 @@ pub async fn run_due_connector_syncs(state: &Arc<AppState>, sync_interval_secs: 
                c.created_at, c.updated_at
         FROM ingestion_connectors c
         WHERE c.enabled = true
+          AND c.connector_type NOT LIKE 'custom:%'
           AND c.last_status NOT IN ('pending_oauth', 'pending_device_code')
           AND (
               (c.last_sync_at IS NULL AND c.created_at < now() - interval '120 seconds')
@@ -714,9 +953,177 @@ pub async fn run_due_connector_syncs(state: &Arc<AppState>, sync_interval_secs: 
     }
 }
 
+// Custom adapters push a single record or a batch. Resolve dot-separated paths
+// only within each JSON object and persist just the fields the operator selected.
+fn custom_record_input(
+    connector: &IngestionConnector,
+    mut record: Value,
+    index: usize,
+) -> AppResult<StoreTurnInput> {
+    let attachments = files::take_files(&mut record, true)?;
+    let lookup = |key: &str, fallback: &str| {
+        connector
+            .config
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .unwrap_or(fallback)
+            .split('.')
+            .try_fold(&record, |node, segment| node.get(segment))
+            .filter(|v| !v.is_null())
+    };
+    let content = lookup("content_path", "content")
+        .map(|v| match v {
+            Value::String(text) => text.trim().to_owned(),
+            value => value.to_string(),
+        })
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "Record {index} has no content. Check the content field mapping."
+            ))
+        })?;
+    let title = lookup("title_path", "title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&connector.name);
+    let record_id = match lookup("id_path", "id") {
+        Some(Value::String(id)) if !id.trim().is_empty() => id.trim().to_owned(),
+        Some(Value::Number(id)) => id.to_string(),
+        None => format!(
+            "hash:{}",
+            sha256_hex_bytes(format!("{title}\n{content}").as_bytes())
+        ),
+        _ => {
+            return Err(AppError::BadRequest(format!(
+                "Record {index} needs a string or numeric ID."
+            )))
+        }
+    };
+    if record_id.len() > 512 {
+        return Err(AppError::BadRequest(format!(
+            "Record {index} ID exceeds 512 bytes."
+        )));
+    }
+    let summary: String = content.chars().take(200).collect();
+    Ok(StoreTurnInput {
+        attachments,
+        source_agent: connector.connector_type.clone(),
+        topic: connector.topic_slug.clone(),
+        content: Some(content),
+        role: Some("resource".into()),
+        thread_title: Some(title.chars().take(240).collect()),
+        summary: Some(summary),
+        memory_type: Some("note".into()),
+        source_connector_id: Some(connector.id),
+        external_id: Some(format!("connector:{}:{record_id}", connector.id)),
+        metadata: Some(json!({"source_name": connector.name, "record_id": record_id})),
+        tags: vec![connector.connector_type.clone()],
+        user_message: None,
+        assistant_message: None,
+        thread_id: None,
+        date: None,
+        model: None,
+        is_private: false,
+        pinned: false,
+        handoff: None,
+        entities: vec![],
+        relations: vec![],
+        project_id: None,
+        workspace_id: None,
+    })
+}
+
+async fn ingest_custom_records(
+    state: &AppState,
+    connector: &IngestionConnector,
+    payload: Value,
+) -> AppResult<IngestResponse> {
+    let records = match payload {
+        Value::Array(records) => records,
+        record @ Value::Object(_) => vec![record],
+        _ => {
+            return Err(AppError::BadRequest(
+                "Send a JSON object or array of objects.".into(),
+            ))
+        }
+    };
+    if !(1..=200).contains(&records.len()) {
+        return Err(AppError::BadRequest(
+            "Send 1 to 200 records per request.".into(),
+        ));
+    }
+    // Validate all mappings before writing any records in the batch.
+    let inputs = records
+        .into_iter()
+        .enumerate()
+        .map(|(index, record)| custom_record_input(connector, record, index + 1))
+        .collect::<AppResult<Vec<_>>>()?;
+    let mut result = IngestResponse {
+        items_processed: inputs.len(),
+        memories_created: 0,
+        memories_skipped: 0,
+        nodes_created: 0,
+        edges_created: 0,
+        memory_ids: vec![],
+    };
+    for input in inputs {
+        let stored = store_turn(state, input).await?;
+        if stored.skipped {
+            result.memories_skipped += 1;
+        } else {
+            result.memories_created += stored.memory_ids.len();
+            result.nodes_created += stored.graph_nodes_upserted;
+            result.edges_created += stored.graph_edges_upserted;
+            result.memory_ids.extend(stored.memory_ids);
+        }
+    }
+    Ok(result)
+}
+
+pub async fn ingest_custom_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<Value>,
+) -> AppResult<Json<IngestionRun>> {
+    require_auth(&state, &headers).await?;
+    let connector =
+        sqlx::query_as::<_, IngestionConnector>("SELECT * FROM ingestion_connectors WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Connector not found".into()))?;
+    if !connector.connector_type.starts_with("custom:") {
+        return Err(AppError::BadRequest(
+            "This connector does not receive JSON.".into(),
+        ));
+    }
+    if !connector.enabled {
+        return Err(AppError::BadRequest("This connector is paused.".into()));
+    }
+    execute_connector_run(&state, &connector, Some(payload))
+        .await
+        .map(Json)
+}
+
 pub async fn execute_connector_sync(
     state: &Arc<AppState>,
     connector: &IngestionConnector,
+) -> AppResult<IngestionRun> {
+    if connector.connector_type.starts_with("custom:") {
+        return Err(AppError::BadRequest(
+            "Send records to this connector’s /ingest endpoint.".into(),
+        ));
+    }
+    execute_connector_run(state, connector, None).await
+}
+
+async fn execute_connector_run(
+    state: &Arc<AppState>,
+    connector: &IngestionConnector,
+    payload: Option<Value>,
 ) -> AppResult<IngestionRun> {
     let run = sqlx::query_as::<_, IngestionRun>(
         r#"
@@ -732,7 +1139,11 @@ pub async fn execute_connector_sync(
     .fetch_one(&state.pool)
     .await?;
 
-    let sync_result: AppResult<(IngestResponse, Option<Value>)> =
+    let sync_result: AppResult<(IngestResponse, Option<Value>)> = if let Some(records) = payload {
+        ingest_custom_records(state, connector, records)
+            .await
+            .map(|r| (r, None))
+    } else {
         match connector.connector_type.as_str() {
             "email_imap" => sync_imap_connector(state, connector).await,
             "email_gmail" => sync_gmail_connector(state, connector).await,
@@ -747,7 +1158,8 @@ pub async fn execute_connector_sync(
             other => Err(AppError::BadRequest(format!(
                 "Unsupported connector_type: {other}"
             ))),
-        };
+        }
+    };
 
     match sync_result {
         Ok((res, updated_config)) => {
@@ -776,7 +1188,6 @@ pub async fn execute_connector_sync(
             .fetch_one(&state.pool)
             .await?;
 
-            let next_cfg = updated_config.unwrap_or_else(|| connector.config.clone());
             sqlx::query(
                 r#"
                 UPDATE ingestion_connectors
@@ -784,14 +1195,14 @@ pub async fn execute_connector_sync(
                     last_status = 'ok',
                     last_error = NULL,
                     items_ingested = items_ingested + $2,
-                    config = $3,
+                    config = COALESCE($3, config),
                     updated_at = now()
                 WHERE id = $1
                 "#,
             )
             .bind(connector.id)
             .bind(res.memories_created as i32)
-            .bind(next_cfg)
+            .bind(updated_config)
             .execute(&state.pool)
             .await?;
 
@@ -954,7 +1365,7 @@ pub async fn ingest_plaud_payload(
     req: IngestPlaudRequest,
 ) -> AppResult<IngestResponse> {
     let cid = req.connector_id;
-    let res = ingest_plaud_inner(state, req).await?;
+    let res = ingest_plaud_inner(state, req, true).await?;
     record_direct_ingestion_run(state, cid, "plaud", &res).await;
     state.worker_notify.notify_one();
     Ok(res)
@@ -1001,52 +1412,13 @@ pub struct ParsedEmail {
     pub date_iso: Option<String>,
     pub date_bucket: Option<String>,
     pub body_text: String,
+    pub attachments: Vec<AttachmentInput>,
 }
 
 fn sha256_hex_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hex::encode(hasher.finalize())
-}
-
-pub fn split_mbox_messages(raw: &str) -> Vec<String> {
-    let normalized = raw.replace("\r\n", "\n");
-    let mut messages: Vec<String> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    let mut seen_any_from = false;
-
-    for line in normalized.lines() {
-        let is_envelope = is_mbox_from_line(line);
-        if is_envelope {
-            if !current.is_empty() {
-                let joined = current.join("\n");
-                if !joined.trim().is_empty() {
-                    messages.push(joined);
-                }
-                current.clear();
-            }
-            seen_any_from = true;
-            continue;
-        }
-        if let Some(unescaped) = line.strip_prefix(">From ") {
-            current.push(format!("From {unescaped}"));
-        } else {
-            current.push(line.to_string());
-        }
-    }
-
-    if !current.is_empty() {
-        let joined = current.join("\n");
-        if !joined.trim().is_empty() {
-            messages.push(joined);
-        }
-    }
-
-    if !seen_any_from && messages.is_empty() && !normalized.trim().is_empty() {
-        messages.push(normalized);
-    }
-
-    messages
 }
 
 fn is_mbox_from_line(line: &str) -> bool {
@@ -1063,47 +1435,6 @@ fn is_mbox_from_line(line: &str) -> bool {
         return false;
     };
     !sender.is_empty()
-}
-
-fn split_headers_and_body(raw: &str) -> (&str, &str) {
-    if let Some(idx) = raw.find("\r\n\r\n") {
-        (&raw[..idx], &raw[idx + 4..])
-    } else if let Some(idx) = raw.find("\n\n") {
-        (&raw[..idx], &raw[idx + 2..])
-    } else {
-        (raw, "")
-    }
-}
-
-fn parse_headers_map(header_block: &str) -> Vec<(String, String)> {
-    let normalized = header_block.replace("\r\n", "\n");
-    let mut unfolded: Vec<String> = Vec::new();
-    for line in normalized.lines() {
-        if (line.starts_with(' ') || line.starts_with('\t')) && !unfolded.is_empty() {
-            if let Some(last) = unfolded.last_mut() {
-                last.push(' ');
-                last.push_str(line.trim());
-            }
-        } else if !line.trim().is_empty() {
-            unfolded.push(line.to_string());
-        }
-    }
-
-    let mut headers = Vec::with_capacity(unfolded.len());
-    for line in unfolded {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-        }
-    }
-    headers
-}
-
-fn get_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    let target = name.to_ascii_lowercase();
-    headers
-        .iter()
-        .find(|(k, _)| k == &target)
-        .map(|(_, v)| v.as_str())
 }
 
 fn decode_rfc2047_words(input: &str) -> String {
@@ -1183,31 +1514,6 @@ pub fn decode_quoted_printable_bytes(input: &str) -> Vec<u8> {
     out
 }
 
-fn extract_content_type_and_boundary(ct_header: Option<&str>) -> (String, Option<String>) {
-    let Some(raw) = ct_header else {
-        return ("text/plain".to_string(), None);
-    };
-    let mut parts = raw.split(';');
-    let mime = parts
-        .next()
-        .unwrap_or("text/plain")
-        .trim()
-        .to_ascii_lowercase();
-    let mut boundary = None;
-    for param in parts {
-        let p = param.trim();
-        if let Some((k, v)) = p.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("boundary") {
-                let b = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                if !b.is_empty() {
-                    boundary = Some(b);
-                }
-            }
-        }
-    }
-    (mime, boundary)
-}
-
 fn strip_html_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
@@ -1260,73 +1566,6 @@ fn strip_html_tags(html: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn decode_body_part(raw_body: &str, transfer_encoding: Option<&str>) -> String {
-    let enc = transfer_encoding
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match enc.as_str() {
-        "base64" => {
-            let bytes = decode_base64_lenient(raw_body);
-            String::from_utf8_lossy(&bytes).to_string()
-        }
-        "quoted-printable" => {
-            let bytes = decode_quoted_printable_bytes(raw_body);
-            String::from_utf8_lossy(&bytes).to_string()
-        }
-        _ => raw_body.to_string(),
-    }
-}
-
-fn extract_mime_text(headers: &[(String, String)], body: &str) -> (Vec<String>, Vec<String>) {
-    let (mime, boundary) = extract_content_type_and_boundary(get_header(headers, "content-type"));
-    let cte = get_header(headers, "content-transfer-encoding");
-
-    if mime.starts_with("multipart/") {
-        if let Some(bound) = boundary {
-            let marker = format!("--{bound}");
-            let end_marker = format!("--{bound}--");
-            let mut plain_parts = Vec::new();
-            let mut html_parts = Vec::new();
-
-            let norm_body = body.replace("\r\n", "\n");
-            let mut segments = norm_body.split(&marker);
-            let _preamble = segments.next();
-            for seg in segments {
-                let trimmed = seg.trim_start_matches(['\r', '\n']);
-                if trimmed.is_empty() || trimmed.starts_with("--") || seg.starts_with(&end_marker) {
-                    continue;
-                }
-                let (part_hdr_str, part_body) = split_headers_and_body(trimmed);
-                let part_headers = parse_headers_map(part_hdr_str);
-                let (p, h) = extract_mime_text(&part_headers, part_body);
-                plain_parts.extend(p);
-                html_parts.extend(h);
-            }
-            return (plain_parts, html_parts);
-        }
-    }
-
-    if mime.starts_with("text/plain") || mime.is_empty() {
-        let decoded = decode_body_part(body, cte).trim().to_string();
-        if decoded.is_empty() {
-            (vec![], vec![])
-        } else {
-            (vec![decoded], vec![])
-        }
-    } else if mime.starts_with("text/html") {
-        let decoded = decode_body_part(body, cte);
-        let stripped = strip_html_tags(&decoded);
-        if stripped.is_empty() {
-            (vec![], vec![])
-        } else {
-            (vec![], vec![stripped])
-        }
-    } else {
-        (vec![], vec![])
-    }
 }
 
 fn parse_participants(raw: Option<&str>) -> Vec<EmailParticipant> {
@@ -1422,65 +1661,17 @@ fn clean_message_id(raw: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn parse_rfc5322_email(raw: &str) -> ParsedEmail {
-    let (hdr_str, body_str) = split_headers_and_body(raw);
-    let headers = parse_headers_map(hdr_str);
-
-    let subject = get_header(&headers, "subject")
-        .map(decode_rfc2047_words)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "(No Subject)".to_string());
-
-    let from = parse_participants(get_header(&headers, "from"));
-    let to = parse_participants(get_header(&headers, "to"));
-    let cc = parse_participants(get_header(&headers, "cc"));
-
-    let (date_iso, date_bucket) = parse_email_date(get_header(&headers, "date"));
-    let in_reply_to = clean_message_id(get_header(&headers, "in-reply-to"));
-
-    let (plain_parts, html_parts) = extract_mime_text(&headers, body_str);
-    let body_text = if !plain_parts.is_empty() {
-        plain_parts.join("\n\n")
-    } else if !html_parts.is_empty() {
-        html_parts.join("\n\n")
-    } else {
-        body_str.trim().to_string()
-    };
-
-    let message_id = clean_message_id(get_header(&headers, "message-id")).unwrap_or_else(|| {
-        let from_addr = from.first().map(|p| p.address.as_str()).unwrap_or("");
-        let fp = format!(
-            "{}|{}|{}|{}",
-            from_addr,
-            subject,
-            date_iso.as_deref().unwrap_or(""),
-            &body_text.chars().take(512).collect::<String>()
-        );
-        format!("email-sha256:{}", sha256_hex_bytes(fp.as_bytes()))
-    });
-
-    ParsedEmail {
-        message_id,
-        in_reply_to,
-        subject,
-        from,
-        to,
-        cc,
-        date_iso,
-        date_bucket,
-        body_text,
-    }
-}
-
-fn email_json_to_parsed(val: &Value) -> AppResult<ParsedEmail> {
+fn email_json_to_parsed(mut val: Value, retain: bool) -> AppResult<ParsedEmail> {
+    let attachments = files::take_files(&mut val, retain)?;
     if let Some(raw_eml) = val
         .get("raw_eml")
         .or_else(|| val.get("raw"))
         .and_then(|v| v.as_str())
     {
         if !raw_eml.trim().is_empty() {
-            return Ok(parse_rfc5322_email(raw_eml));
+            let mut parsed = files::parse_email(raw_eml.as_bytes(), retain)?;
+            parsed.attachments.extend(attachments);
+            return Ok(parsed);
         }
     }
 
@@ -1563,6 +1754,7 @@ fn email_json_to_parsed(val: &Value) -> AppResult<ParsedEmail> {
     });
 
     Ok(ParsedEmail {
+        attachments,
         message_id,
         in_reply_to,
         subject,
@@ -1576,7 +1768,7 @@ fn email_json_to_parsed(val: &Value) -> AppResult<ParsedEmail> {
 }
 
 fn parsed_email_to_store_input(
-    email: &ParsedEmail,
+    email: ParsedEmail,
     topic: &str,
     connector_id: Option<Uuid>,
     project_id: Option<Uuid>,
@@ -1691,6 +1883,7 @@ fn parsed_email_to_store_input(
     let summary = email.body_text.trim().chars().take(200).collect::<String>();
 
     StoreTurnInput {
+        attachments: email.attachments,
         source_agent: "email-connector".to_string(),
         topic: topic.to_string(),
         user_message: None,
@@ -1730,6 +1923,35 @@ fn parsed_email_to_store_input(
     }
 }
 
+fn parse_mail_payload(
+    messages: Vec<Value>, content: Option<&[u8]>, format: &str, retain: bool,
+) -> AppResult<Vec<ParsedEmail>> {
+    let mut parsed = messages.into_iter()
+        .map(|msg| email_json_to_parsed(msg, retain))
+        .collect::<AppResult<Vec<_>>>()?;
+    if let Some(raw) = content.filter(|data| !data.trim_ascii().is_empty()) {
+        match format {
+            "json" => {
+                let value: Value = serde_json::from_slice(raw)
+                    .map_err(|_| AppError::BadRequest("Invalid email JSON.".into()))?;
+                match value {
+                    Value::Array(items) => {
+                        for item in items { parsed.push(email_json_to_parsed(item, retain)?); }
+                    }
+                    item => parsed.push(email_json_to_parsed(item, retain)?),
+                }
+            }
+            "eml" => parsed.push(files::parse_email(raw, retain)?),
+            _ => {
+                for chunk in files::mail_chunks(raw) {
+                    parsed.push(files::parse_email(&chunk, retain)?);
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
 async fn ingest_email_inner(state: &AppState, req: IngestEmailRequest) -> AppResult<IngestResponse> {
     let topic = req
         .topic
@@ -1745,37 +1967,12 @@ async fn ingest_email_inner(state: &AppState, req: IngestEmailRequest) -> AppRes
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let mut parsed_emails: Vec<ParsedEmail> = Vec::new();
-
-    if let Some(ref msgs) = req.messages {
-        for m in msgs {
-            parsed_emails.push(email_json_to_parsed(m)?);
-        }
-    }
-
-    if let Some(ref raw_content) = req.content {
-        if !raw_content.trim().is_empty() {
-            if fmt == "json" {
-                let val: Value = serde_json::from_str(raw_content)
-                    .map_err(|e| AppError::BadRequest(format!("Invalid email JSON: {e}")))?;
-                if let Some(arr) = val.as_array() {
-                    for item in arr {
-                        parsed_emails.push(email_json_to_parsed(item)?);
-                    }
-                } else {
-                    parsed_emails.push(email_json_to_parsed(&val)?);
-                }
-            } else if fmt == "eml" {
-                parsed_emails.push(parse_rfc5322_email(raw_content));
-            } else {
-                // "mbox" or auto-detect
-                let chunks = split_mbox_messages(raw_content);
-                for chunk in chunks {
-                    parsed_emails.push(parse_rfc5322_email(&chunk));
-                }
-            }
-        }
-    }
+    let parsed_emails = parse_mail_payload(
+        req.messages.unwrap_or_default(),
+        req.content.as_deref().map(str::as_bytes),
+        &fmt,
+        true,
+    )?;
 
     if parsed_emails.is_empty() {
         return Err(AppError::BadRequest(
@@ -1785,7 +1982,7 @@ async fn ingest_email_inner(state: &AppState, req: IngestEmailRequest) -> AppRes
 
     ingest_parsed_emails(
         state,
-        &parsed_emails,
+        parsed_emails,
         &topic,
         req.connector_id,
         req.project_id,
@@ -1796,7 +1993,7 @@ async fn ingest_email_inner(state: &AppState, req: IngestEmailRequest) -> AppRes
 
 async fn ingest_parsed_emails(
     state: &AppState,
-    parsed_emails: &[ParsedEmail],
+    parsed_emails: Vec<ParsedEmail>,
     topic: &str,
     connector_id: Option<Uuid>,
     project_id: Option<Uuid>,
@@ -2364,8 +2561,7 @@ async fn sync_imap_connector(
                     max_uid_seen = u;
                 }
             }
-            let raw_str = String::from_utf8_lossy(&raw_msg);
-            parsed_emails.push(parse_rfc5322_email(&raw_str));
+            parsed_emails.push(files::parse_email(&raw_msg, files::enabled(&connector.config))?);
         }
     }
 
@@ -2373,7 +2569,7 @@ async fn sync_imap_connector(
 
     let res = ingest_parsed_emails(
         state,
-        &parsed_emails,
+        parsed_emails,
         &connector.topic_slug,
         Some(connector.id),
         None,
@@ -3554,18 +3750,13 @@ async fn sync_gmail_connector(
             .await
             .map_err(|e| AppError::Internal(format!("Invalid Gmail message JSON: {e}")))?;
         if let Some(raw_b64) = msg_json.get("raw").and_then(|v| v.as_str()) {
-            let raw_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(raw_b64.as_bytes())
-                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(raw_b64.as_bytes()))
-                .map_err(|e| AppError::Internal(format!("Invalid Gmail base64url payload: {e}")))?;
-            let raw_str = String::from_utf8_lossy(&raw_bytes);
-            parsed_emails.push(parse_rfc5322_email(&raw_str));
+            parsed_emails.push(files::parse_gmail(raw_b64, &connector.config)?);
         }
     }
 
     let res = ingest_parsed_emails(
         state,
-        &parsed_emails,
+        parsed_emails,
         &connector.topic_slug,
         Some(connector.id),
         None,
@@ -4983,6 +5174,7 @@ pub fn m365_graph_message_to_store_input(
     };
 
     let parsed = ParsedEmail {
+        attachments: Vec::new(),
         message_id: external_id.clone(),
         in_reply_to: None,
         subject: raw_subject.to_string(),
@@ -4994,7 +5186,7 @@ pub fn m365_graph_message_to_store_input(
         body_text,
     };
 
-    let mut input = parsed_email_to_store_input(&parsed, topic, connector_id, None, None);
+    let mut input = parsed_email_to_store_input(parsed, topic, connector_id, None, None);
     input.source_agent = "m365-email".to_string();
     input.thread_id = existing_thread_id;
     input.thread_title = Some(normalized_subject);
@@ -5078,8 +5270,10 @@ async fn sync_m365_connector(
 
     let encoded_folder: String =
         url::form_urlencoded::byte_serialize(folder.as_bytes()).collect();
+    let keep_files = files::enabled(&cfg);
+    let attachment_field = if keep_files { ",hasAttachments" } else { "" };
     let messages_url = format!(
-        "{graph_base}/v1.0/me/mailFolders/{encoded_folder}/messages?$top={max_messages}&$orderby=receivedDateTime%20desc&$select=id,internetMessageId,conversationId,subject,bodyPreview,body,from,toRecipients,receivedDateTime,webLink"
+        "{graph_base}/v1.0/me/mailFolders/{encoded_folder}/messages?$top={max_messages}&$orderby=receivedDateTime%20desc&$select=id,internetMessageId,conversationId,subject,bodyPreview,body,from,toRecipients,receivedDateTime,webLink{attachment_field}"
     );
 
     let mut resp = client
@@ -5143,7 +5337,7 @@ async fn sync_m365_connector(
     let mut conv_thread_cache: std::collections::HashMap<String, Uuid> =
         std::collections::HashMap::new();
 
-    for msg in &raw_messages {
+    for msg in &mut raw_messages {
         let conv_id_opt = msg
             .get("conversationId")
             .and_then(|v| v.as_str())
@@ -5170,13 +5364,16 @@ async fn sync_m365_connector(
             None
         };
 
-        let (input, conv_id) = m365_graph_message_to_store_input(
+        let (mut input, conv_id) = m365_graph_message_to_store_input(
             msg,
             &connector.topic_slug,
             &folder,
             Some(connector.id),
             existing_tid,
         )?;
+        if keep_files {
+            input.attachments = files::graph_attachments(&graph_base, &access_token, msg).await?;
+        }
         items_processed += 1;
         let res = store_turn(state, input).await?;
 
@@ -5230,17 +5427,18 @@ async fn sync_mbox_connector(
         .or_else(|| cfg.get("mbox"))
         .or_else(|| cfg.get("eml"))
         .and_then(|v| v.as_str())
-        .map(String::from);
+        .map(|s| s.as_bytes().to_vec());
 
     let file_content = if inline_content.is_none() {
         if let Some(path) = cfg
             .get("path")
             .or_else(|| cfg.get("file_path"))
+            .or_else(|| cfg.get("mbox_path"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(tokio::fs::read_to_string(path).await.map_err(|e| {
+            Some(tokio::fs::read(path).await.map_err(|e| {
                 AppError::BadRequest(format!("Failed reading MBOX/EML file '{path}': {e}"))
             })?)
         } else {
@@ -5260,19 +5458,16 @@ async fn sync_mbox_connector(
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    ingest_email_inner(
-        state,
-        IngestEmailRequest {
-            format,
-            content: file_content,
-            messages,
-            topic: Some(connector.topic_slug.clone()),
-            connector_id: Some(connector.id),
-            project_id: None,
-            workspace_id: None,
-        },
-    )
-    .await
+    let parsed = parse_mail_payload(
+        messages.unwrap_or_default(),
+        file_content.as_deref(),
+        &format.unwrap_or_default().trim().to_ascii_lowercase(),
+        files::enabled(cfg),
+    )?;
+    if parsed.is_empty() {
+        return Err(AppError::BadRequest("No messages in mail archive.".into()));
+    }
+    ingest_parsed_emails(state, parsed, &connector.topic_slug, Some(connector.id), None, None).await
 }
 
 // =============================================================================
@@ -5732,6 +5927,7 @@ pub fn plaud_to_store_input(
     };
 
     StoreTurnInput {
+        attachments: Vec::new(),
         source_agent: "plaud".to_string(),
         topic: topic.to_string(),
         user_message: None,
@@ -5771,7 +5967,7 @@ pub fn plaud_to_store_input(
     }
 }
 
-async fn ingest_plaud_inner(state: &AppState, req: IngestPlaudRequest) -> AppResult<IngestResponse> {
+async fn ingest_plaud_inner(state: &AppState, req: IngestPlaudRequest, retain: bool) -> AppResult<IngestResponse> {
     let topic = req
         .topic
         .as_deref()
@@ -5800,16 +5996,18 @@ async fn ingest_plaud_inner(state: &AppState, req: IngestPlaudRequest) -> AppRes
     let mut edges_created = 0usize;
     let mut memory_ids = Vec::new();
 
-    for raw in raw_recordings {
+    for mut raw in raw_recordings {
         items_processed += 1;
+        let attachments = files::take_files(&mut raw, retain)?;
         let rec = normalize_plaud_recording(&raw)?;
-        let input = plaud_to_store_input(
+        let mut input = plaud_to_store_input(
             &rec,
             &topic,
             req.connector_id,
             req.project_id,
             req.workspace_id,
         );
+        input.attachments = attachments;
         let res = store_turn(state, input).await?;
         if res.skipped {
             memories_skipped += 1;
@@ -7380,6 +7578,9 @@ async fn fetch_plaud_v2_recordings(
 
         let mut rec_obj = Map::new();
         rec_obj.insert("recording_id".into(), json!(file_id));
+        if let Some(files) = entry.get("attachments") {
+            rec_obj.insert("attachments".into(), files.clone());
+        }
 
         if let Some(name) = entry
             .get("name")
@@ -7428,6 +7629,9 @@ async fn fetch_plaud_v2_recordings(
             .await
             {
                 let meta = detail.get("metadata").unwrap_or(&detail);
+                if let Some(files) = detail.get("attachments").or_else(|| meta.get("attachments")) {
+                    rec_obj.insert("attachments".into(), files.clone());
+                }
                 if let Some(name) = meta
                     .get("name")
                     .or_else(|| meta.get("title"))
@@ -7757,6 +7961,9 @@ async fn fetch_plaud_legacy_recordings(
 
         let mut rec_obj = Map::new();
         rec_obj.insert("recording_id".into(), json!(file_id));
+        if let Some(files) = entry.get("attachments") {
+            rec_obj.insert("attachments".into(), files.clone());
+        }
 
         if let Some(name) = entry
             .get("name")
@@ -8133,6 +8340,7 @@ async fn sync_plaud_connector(
                     project_id: None,
                     workspace_id: None,
                 },
+                files::enabled(&cfg),
             )
             .await?;
             return Ok((res, None));
@@ -8217,6 +8425,7 @@ async fn sync_plaud_connector(
                         project_id: None,
                         workspace_id: None,
                     },
+                    files::enabled(&cfg),
                 )
                 .await?;
                 return Ok((res, None));
@@ -8359,6 +8568,7 @@ async fn sync_plaud_connector(
             project_id: None,
             workspace_id: None,
         },
+        files::enabled(&cfg),
     )
     .await?;
 
@@ -8547,6 +8757,7 @@ pub fn mcp_item_to_store_input(
     }];
 
     StoreTurnInput {
+        attachments: Vec::new(),
         source_agent: format!("mcp:{}", item.source_name),
         topic: topic.to_string(),
         user_message: None,
@@ -8673,6 +8884,7 @@ async fn fetch_mcp_items_live(
     tool_name: Option<&str>,
     tool_arguments: Option<&Value>,
     max_items: usize,
+    retain_attachments: bool,
 ) -> AppResult<Vec<Value>> {
     validate_http_url(mcp_url, "mcp_url")?;
 
@@ -8744,30 +8956,8 @@ async fn fetch_mcp_items_live(
         .await?
         {
             rpc_id += 1;
-            let text_joined = tool_res
-                .get("content")
-                .and_then(|c| c.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    tool_res
-                        .get("structuredContent")
-                        .and_then(|sc| serde_json::to_string_pretty(sc).ok())
-                });
-            if let Some(text) = text_joined {
-                collected_items.push(json!({
-                    "external_id": format!("mcp-tool:{source_name}:{tname}:{}", sha256_hex_bytes(text.as_bytes())),
-                    "source_name": source_name,
-                    "uri": format!("mcp://tool/{tname}"),
-                    "title": format!("Tool {tname} output"),
-                    "content": text,
-                    "mime_type": "text/plain"
-                }));
+            if let Some(item) = files::mcp_tool_item(tool_res, retain_attachments, source_name, tname)? {
+                collected_items.push(item);
             }
         }
     }
@@ -8842,16 +9032,17 @@ async fn fetch_mcp_items_live(
             .await?;
             rpc_id += 1;
 
-            if let Some(rr) = read_res {
-                let contents = rr
-                    .get("contents")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-
+            if let Some(mut rr) = read_res {
+                let Some(contents) = rr.get_mut("contents").and_then(Value::as_array_mut) else { continue; };
                 let mut text_parts = Vec::new();
+                let mut attachments = Vec::new();
                 let mut content_mime = res_mime.clone();
                 for c in contents {
+                    if retain_attachments {
+                        if let Some(file) = files::mcp_file(c, &res_name) {
+                            attachments.push(file);
+                        }
+                    }
                     if content_mime.is_none() {
                         content_mime = c
                             .get("mimeType")
@@ -8862,12 +9053,12 @@ async fn fetch_mcp_items_live(
                         if !txt.trim().is_empty() {
                             text_parts.push(txt.to_string());
                         }
-                    } else if let Some(blob) = c.get("blob").and_then(|v| v.as_str()) {
-                        let decoded = decode_base64_lenient(blob);
-                        text_parts.push(String::from_utf8_lossy(&decoded).to_string());
                     }
                 }
 
+                if text_parts.is_empty() && !attachments.is_empty() {
+                    text_parts.push(format!("Resource files from {res_name}"));
+                }
                 let joined = text_parts.join("\n\n");
                 if !joined.trim().is_empty() {
                     collected_items.push(json!({
@@ -8878,6 +9069,7 @@ async fn fetch_mcp_items_live(
                         "summary": if res_desc.is_empty() { None } else { Some(res_desc) },
                         "content": joined,
                         "mime_type": content_mime,
+                        "attachments": attachments,
                     }));
                 }
             }
@@ -8922,6 +9114,7 @@ async fn ingest_mcp_inner(state: &AppState, req: IngestMcpRequest) -> AppResult<
             None,
             None,
             50,
+            false,
         )
         .await?;
         raw_items.extend(live_items);
@@ -8940,10 +9133,11 @@ async fn ingest_mcp_inner(state: &AppState, req: IngestMcpRequest) -> AppResult<
     let mut edges_created = 0usize;
     let mut memory_ids = Vec::new();
 
-    for raw in raw_items {
+    for mut raw in raw_items {
         items_processed += 1;
+        let attachments = files::take_files(&mut raw, true)?;
         let item = normalize_mcp_item(&raw, &source_name)?;
-        let input = mcp_item_to_store_input(
+        let mut input = mcp_item_to_store_input(
             &item,
             req.mcp_url.as_deref(),
             &topic,
@@ -8951,6 +9145,7 @@ async fn ingest_mcp_inner(state: &AppState, req: IngestMcpRequest) -> AppResult<
             req.project_id,
             req.workspace_id,
         );
+        input.attachments = attachments;
         let res = store_turn(state, input).await?;
         if res.skipped {
             memories_skipped += 1;
@@ -9000,7 +9195,7 @@ async fn sync_mcp_connector(
         .unwrap_or(&connector.name);
 
     let tool_name = cfg.get("tool_name").and_then(|v| v.as_str());
-    let tool_arguments = cfg.get("tool_arguments");
+    let tool_arguments = cfg.get("tool_arguments").filter(|value| value.is_object());
     let max_items = cfg
         .get("max_items")
         .and_then(|v| v.as_u64())
@@ -9014,6 +9209,7 @@ async fn sync_mcp_connector(
         tool_name,
         tool_arguments,
         max_items,
+        files::enabled(cfg),
     )
     .await?;
 
@@ -9096,6 +9292,97 @@ mod tests {
         assert_eq!(merged["password"], "my-secret-password");
         assert_eq!(merged["app_password"], "abcd efgh ijkl mnop");
         assert_eq!(merged["bearer_token"], "new_bearer_token");
+
+        let args = json!({"tool_arguments":{"list":[{"apiKey":"private"}],"remove":true}});
+        let mut edited = redact_config(&args);
+        assert_eq!(edited["tool_arguments"]["list"][0]["apiKey"], "***");
+        edited["tool_arguments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("remove");
+        let updated = merge_config_preserving_secrets(&args, &edited);
+        assert_eq!(updated["tool_arguments"]["list"][0]["apiKey"], "private");
+        assert!(updated["tool_arguments"].get("remove").is_none());
+    }
+
+    #[test]
+    fn catalog_confirmed_sources_and_valid_mappings() {
+        let mut types = HashSet::new();
+        for def in CONNECTOR_CATALOG {
+            assert!(types.insert(def.connector_type));
+            if def.mode == "sync" {
+                assert!(def.fields.iter().any(|f| f.key == "retain_attachments" && f.kind == "boolean"));
+                assert_eq!(
+                    validate_connector_type(def.connector_type).unwrap(),
+                    def.connector_type
+                );
+            }
+            for field in def.fields {
+                if field.kind == "password" {
+                    assert!(is_secret_key(field.key));
+                }
+            }
+        }
+        assert_eq!(
+            validate_connector_type(" Custom:Issue-Tracker_1 ").unwrap(),
+            "custom:issue-tracker_1"
+        );
+        for invalid in [
+            "custom",
+            "custom:",
+            "custom:../issue",
+            "custom:a b",
+            "unsupported",
+        ] {
+            assert!(validate_connector_type(invalid).is_err());
+        }
+        for bad_config in [
+            json!({"title_path":"issue..name"}),
+            json!({"content_path":123}),
+            json!({"secret":"unsupported"}),
+        ] {
+            assert!(validate_connector_config("custom:tracker", &bad_config).is_err());
+        }
+        assert!(validate_connector_config("mcp_source", &json!({"tool_arguments":[]})).is_err());
+    }
+
+    #[test]
+    fn custom_records_map_fields_scope_ids_and_skip_auto_sync() {
+        let mut connector = IngestionConnector {
+            id: Uuid::new_v4(),
+            name: "Ticket feed".into(),
+            connector_type: "custom:tickets".into(),
+            topic_slug: "support".into(),
+            config: json!({"content_path": "issue.body", "title_path": "issue.name"}),
+            enabled: true,
+            last_sync_at: None,
+            last_status: "never".into(),
+            last_error: None,
+            items_ingested: 0,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert!(!connector_ready_for_auto_sync(&connector));
+        assert!(custom_record_input(&connector, json!({"id":42}), 1).is_err());
+        let item = json!({
+            "issue":{"body":"Needs follow-up","name":"Ticket","hidden":"ignored"},"id":42,
+            "attachments":[{"name":"report.bin","content_base64":"/wAB"}]
+        });
+        let mapped = custom_record_input(&connector, item.clone(), 1).unwrap();
+        assert_eq!(mapped.topic, "support");
+        assert_eq!(mapped.attachments.len(), 1);
+        assert_eq!(mapped.attachments[0].content_base64, "/wAB");
+        assert!(!mapped.metadata.as_ref().unwrap().to_string().contains("/wAB"));
+        assert_eq!(mapped.source_agent, "custom:tickets");
+        assert_eq!(mapped.thread_title.as_deref(), Some("Ticket"));
+        assert_eq!(mapped.content.as_deref(), Some("Needs follow-up"));
+        assert_eq!(mapped.source_connector_id, Some(connector.id));
+        assert!(!serde_json::to_string(&mapped).unwrap().contains("ignored"));
+        let retry = custom_record_input(&connector, item.clone(), 2).unwrap();
+        assert_eq!(mapped.external_id, retry.external_id);
+        connector.id = Uuid::new_v4();
+        let parallel = custom_record_input(&connector, item.clone(), 1).unwrap();
+        assert_ne!(mapped.external_id, parallel.external_id);
     }
 
     #[test]
@@ -9175,6 +9462,7 @@ mod tests {
             Some("fetch_notes"),
             None,
             50,
+            false,
         )
         .await
         .expect("tools-only MCP server should succeed even when resources/list returns -32601");
@@ -9225,10 +9513,10 @@ mod tests {
             "SGVsbG8gZnJvbSBiYXNlNjQh\n"
         );
 
-        let raw_msgs = split_mbox_messages(mbox);
+        let raw_msgs = files::mail_chunks(mbox.as_bytes());
         assert_eq!(raw_msgs.len(), 2);
 
-        let p1 = parse_rfc5322_email(&raw_msgs[0]);
+        let p1 = files::parse_email(&raw_msgs[0], true).unwrap();
         assert_eq!(p1.message_id, "msg-001@example.com");
         assert_eq!(p1.in_reply_to.as_deref(), Some("msg-000@example.com"));
         assert_eq!(p1.subject, "Re: Brain Upgrade Plan");
@@ -9242,7 +9530,7 @@ mod tests {
         assert!(p1.body_text.contains("Line wrap continued!"));
         assert!(p1.body_text.contains("From the team."));
 
-        let p2 = parse_rfc5322_email(&raw_msgs[1]);
+        let p2 = files::parse_email(&raw_msgs[1], true).unwrap();
         assert_eq!(p2.message_id, "msg-002@example.com");
         assert_eq!(p2.subject, "Base64 Body Test");
         assert_eq!(p2.body_text.trim(), "Hello from base64!");

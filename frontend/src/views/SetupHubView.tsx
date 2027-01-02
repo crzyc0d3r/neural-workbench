@@ -1,6 +1,9 @@
+/// <reference types="vite/client" />
+import agentInstructions from '../../../integrations/agent-instructions.md?raw';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Globe,
+  Download,
   Laptop,
   Key,
   Plus,
@@ -32,6 +35,8 @@ interface AgentTabDef {
   configFile: string;
   instructionsLabel: string;
 }
+
+const REFRESH_PREVIEW = 'node scripts/brain-connect.mjs --refresh --dry-run';
 
 const AGENT_TABS: AgentTabDef[] = [
   {
@@ -122,6 +127,30 @@ const AGENT_TABS: AgentTabDef[] = [
     configFile: '~/.copilot/mcp-config.json',
     instructionsLabel: 'copilot-instructions.md / Skill',
   },
+  {
+    id: 'cline',
+    badgeAgent: 'Cline',
+    label: 'Cline',
+    category: 'local',
+    configFile: '~/.cline/data/settings/cline_mcp_settings.json',
+    instructionsLabel: 'Cline rules',
+  },
+  {
+    id: 'continue',
+    badgeAgent: 'Continue',
+    label: 'Continue',
+    category: 'local',
+    configFile: '~/.continue/config.json',
+    instructionsLabel: 'Continue skill instructions',
+  },
+  {
+    id: 'custom',
+    badgeAgent: 'MCP',
+    label: 'Other MCP client',
+    category: 'local',
+    configFile: 'Streamable HTTP example',
+    instructionsLabel: 'Client instructions',
+  },
 ];
 
 function isLocalUrl(url?: string | null): boolean {
@@ -153,225 +182,85 @@ function deriveLocalUrl(defaultPublicUrl?: string): string {
   return 'http://localhost:8787';
 }
 
-function substituteApiKeyInConfig(snippet: string, secret: string): string {
-  if (!secret) return snippet;
-  return snippet
-    .replaceAll('${BRAIN_API_KEY}', secret)
-    .replaceAll('YOUR_API_KEY', secret)
-    .replaceAll('<YOUR_BRAIN_API_KEY>', secret);
+// Match the backend's URL checks before requesting templates or generating
+// offline snippets. Never interpolate credentials or raw form input into a CLI.
+function setupUrl(raw: string, remote: boolean): string {
+  try {
+    const url = new URL(raw);
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      (remote && url.protocol !== 'https:') ||
+      url.username || url.password || url.search || url.hash ||
+      /[^a-z0-9:/.[\]~_-]/i.test(url.href)
+    ) return '';
+    return url.href.replace(/\/+$/, '').replace(/\/mcp$/, '');
+  } catch {
+    return '';
+  }
 }
 
-function substituteApiKeyInCli(cmd: string, secret: string, isRemoteCategory: boolean): string {
-  if (!secret || isRemoteCategory) return cmd;
-  let updated = cmd
-    .replaceAll('${BRAIN_API_KEY}', secret)
-    .replaceAll('YOUR_API_KEY', secret)
-    .replaceAll('<YOUR_BRAIN_API_KEY>', secret);
-  if (!updated.includes('--api-key')) {
-    if (updated.includes('--apply')) {
-      updated = updated.replace('--apply', `--api-key "${secret}" --apply`);
-    } else {
-      updated = `${updated} --api-key "${secret}"`;
+function buildDefaultConfig(tab: AgentTabDef, baseUrl: string, customId: string) {
+  const url = `${baseUrl}/mcp`;
+  const remoteBase = baseUrl.startsWith('https://') && !isLocalUrl(baseUrl)
+    ? baseUrl
+    : 'https://brain.yourdomain.com';
+  const remoteUrl = `${remoteBase}/mcp`;
+  const custom = tab.id === 'custom';
+  const web = tab.id === 'chatgpt';
+  const agentId = custom ? customId : tab.id;
+  const instructions = agentInstructions.trim().replaceAll(
+    '{{agent_id}}',
+    agentId ? JSON.stringify(agentId) : 'your stable client ID',
+  );
+  const headers = { Authorization: 'Bearer ${BRAIN_API_KEY}' };
+  const stdio = {
+    command: 'node',
+    args: ['/ABSOLUTE/PATH/TO/brain/scripts/brain-mcp-stdio.mjs'],
+    env: { BRAIN_URL: baseUrl, BRAIN_API_KEY: 'YOUR_API_KEY' },
+  };
+  const pretty = (value: unknown) => JSON.stringify(value, null, 2);
+  const server = (brain: unknown) => pretty({ mcpServers: { brain } });
+  const oauthInfo = tab.category === 'remote'
+    ? `${remoteBase}/.well-known/oauth-authorization-server`
+    : undefined;
+  const cliCommand = custom ? '' :
+    `node scripts/brain-connect.mjs --agent ${tab.id} --url "${web ? remoteBase : baseUrl}" --dry-run`;
+
+  function snippet() {
+    switch (tab.id) {
+      case 'chatgpt':
+        return `Connector URL: ${remoteUrl}\nOAuth Discovery: ${oauthInfo}\nAuth: OAuth 2.1 (PKCE S256)`;
+      case 'grok':
+        return `[mcp_servers.brain]\nurl = "${url}"\nheaders = { "Authorization" = "Bearer YOUR_API_KEY" }\n\n# Web connector\n# MCP URL: ${remoteUrl}\n# OAuth Discovery: ${oauthInfo}`;
+      case 'codex':
+        return `[mcp_servers.brain]\nurl = "${url}"\nbearer_token_env_var = "BRAIN_API_KEY"`;
+      case 'claude-desktop':
+        return server(stdio);
+      case 'cline':
+        return server({ ...stdio, disabled: false });
+      case 'continue':
+        return pretty({ experimental: { modelContextProtocolServers: [
+          { transport: { type: 'stdio', ...stdio } },
+        ] } });
+      case 'gemini-cli':
+        return server({ httpUrl: url, headers });
+      case 'antigravity':
+      case 'windsurf':
+        return server({ serverUrl: url, headers });
+      case 'cursor':
+        return server({ url, headers });
+      case 'opencode':
+        return pretty({
+          $schema: 'https://opencode.ai/config.json',
+          mcp: { servers: { brain: { type: 'remote', url, headers } } },
+        });
+      case 'copilot':
+        return server({ type: 'http', url, tools: ['*'], headers });
+      default:
+        return server({ type: 'http', url, headers });
     }
   }
-  return updated;
-}
-
-function buildDefaultConfig(
-  tab: AgentTabDef,
-  baseUrl: string,
-  apiKey: string,
-): {
-  configSnippet: string;
-  cliCommand: string;
-  instructions: string;
-  oauthInfo?: string;
-} {
-  const cleanUrl = baseUrl.replace(/\/+$/, '');
-  const mcpUrl = `${cleanUrl}/mcp`;
-  const keyPlaceholder = apiKey || '<YOUR_BRAIN_API_KEY>';
-  const isRemote = !isLocalUrl(cleanUrl);
-
-  const baseInstructions = `# Brain Cross-Agent Memory Protocol (${tab.label})
-
-You are connected to the user's shared Brain MCP memory server. You MUST run this 3-phase loop on substantive tasks:
-
-1. **Before Answering (Recall / Resume)**:
-   - When continuing a topic, thread, or switching from another AI agent (ChatGPT, Claude, Grok, Antigravity, Cursor, Windsurf, Codex, Gemini), call \`memory_resume\` first.
-   - For general questions about prior decisions, architecture, or dates, call \`memory_recall\` first. Never claim you lack prior context without querying Brain.
-
-2. **Respond Using Retrieved Context**:
-   - Follow the thread's \`current_goal\`, \`key_decisions\`, \`open_next_steps\`, recent turns, and graph relations seamlessly.
-
-3. **After Answering (Persist Turn)**:
-   - Call \`memory_store_turn\` with:
-     - \`source_agent\`: "${tab.id}"
-     - \`date\`: today's YYYY-MM-DD
-     - \`topic\`: concise slug
-     - \`thread_id\`: active thread UUID (if continuing)
-     - \`user_message\`, \`assistant_message\`
-     - updated \`handoff\` (\`current_goal\`, \`key_decisions\`, \`open_next_steps\`, \`summary\`)
-     - extracted \`entities\` and \`relations\`.
-
-4. **Privacy Escape Hatch ("Off the Record")**:
-   - If the user says "off the record", "[private]", or "don't store this", either SKIP \`memory_store_turn\` completely (if asked not to store) or pass \`is_private: true\` (if asked to keep private) and confirm clearly in your reply.`;
-
-  const isWebAgent = tab.category === 'remote';
-  const cliCommand = isWebAgent
-    ? `./scripts/connect-agent.sh --agent ${tab.id} --url "${cleanUrl}"`
-    : `./scripts/connect-agent.sh --agent ${tab.id} --url "${cleanUrl}"${
-        apiKey ? ` --api-key "${apiKey}"` : ''
-      } --apply`;
-
-  if (tab.id === 'chatgpt' || tab.id === 'grok') {
-    const remoteExample = isRemote ? cleanUrl : 'https://brain.yourdomain.com';
-    return {
-      configSnippet: JSON.stringify(
-        {
-          connector_name: 'Brain Neural Memory',
-          mcp_server_url: `${remoteExample}/mcp`,
-          authentication: 'OAuth 2.1 (Dynamic Client Registration + PKCE S256)',
-          oauth_protected_resource: `${remoteExample}/.well-known/oauth-protected-resource`,
-          oauth_authorization_server: `${remoteExample}/.well-known/oauth-authorization-server`,
-          bearer_fallback_header: `Authorization: Bearer ${keyPlaceholder}`,
-        },
-        null,
-        2,
-      ),
-      oauthInfo: `Expose Brain over HTTPS (via Caddy or Cloudflare Tunnel), set PUBLIC_URL=${remoteExample} and AUTH_MODE=secured, then paste ${remoteExample}/mcp into ${tab.label}'s MCP Connector settings. ${tab.label} will auto-discover OAuth 2.1 DCR + PKCE endpoints and prompt for your admin passcode.`,
-      cliCommand,
-      instructions: baseInstructions,
-    };
-  }
-
-  if (tab.id === 'codex') {
-    const toml = `[mcp_servers.brain]
-url = "${mcpUrl}"
-bearer_token_env_var = "BRAIN_API_KEY"
-
-# Or via stdio bridge:
-# [mcp_servers.brain_stdio]
-# command = "node"
-# args = ["/ABSOLUTE/PATH/TO/brain/scripts/brain-mcp-stdio.mjs"]
-# env = { BRAIN_URL = "${cleanUrl}", BRAIN_API_KEY = "${keyPlaceholder}" }`;
-    return {
-      configSnippet: toml,
-      cliCommand,
-      instructions: baseInstructions,
-    };
-  }
-
-  if (tab.id === 'claude-desktop') {
-    const snippet = JSON.stringify(
-      {
-        mcpServers: {
-          brain: {
-            command: 'node',
-            args: ['/ABSOLUTE/PATH/TO/brain/scripts/brain-mcp-stdio.mjs'],
-            env: {
-              BRAIN_URL: cleanUrl,
-              BRAIN_API_KEY: keyPlaceholder,
-            },
-          },
-        },
-      },
-      null,
-      2,
-    );
-    return {
-      configSnippet: snippet,
-      cliCommand,
-      instructions: baseInstructions,
-    };
-  }
-
-  if (tab.id === 'gemini-cli') {
-    const snippet = JSON.stringify(
-      {
-        mcpServers: {
-          brain: {
-            httpUrl: mcpUrl,
-            headers: {
-              Authorization: `Bearer ${keyPlaceholder}`,
-            },
-          },
-        },
-      },
-      null,
-      2,
-    );
-    return {
-      configSnippet: snippet,
-      cliCommand,
-      instructions: baseInstructions,
-    };
-  }
-
-  if (tab.id === 'antigravity' || tab.id === 'windsurf') {
-    const snippet = JSON.stringify(
-      {
-        mcpServers: {
-          brain: {
-            serverUrl: mcpUrl,
-            headers: {
-              Authorization: `Bearer ${keyPlaceholder}`,
-            },
-          },
-        },
-      },
-      null,
-      2,
-    );
-    return {
-      configSnippet: snippet,
-      cliCommand,
-      instructions: baseInstructions,
-    };
-  }
-
-  if (tab.id === 'cursor') {
-    const snippet = JSON.stringify(
-      {
-        mcpServers: {
-          brain: {
-            url: mcpUrl,
-            headers: {
-              Authorization: `Bearer ${keyPlaceholder}`,
-            },
-          },
-        },
-      },
-      null,
-      2,
-    );
-    return {
-      configSnippet: snippet,
-      cliCommand,
-      instructions: baseInstructions,
-    };
-  }
-
-  const snippet = JSON.stringify(
-    {
-      mcpServers: {
-        brain: {
-          type: 'http',
-          url: mcpUrl,
-          headers: {
-            Authorization: `Bearer ${keyPlaceholder}`,
-          },
-        },
-      },
-    },
-    null,
-    2,
-  );
-
-  return {
-    configSnippet: snippet,
-    cliCommand,
-    instructions: baseInstructions,
-  };
+  return { configSnippet: snippet(), cliCommand, instructions, oauthInfo, endpoint: web ? remoteUrl : url };
 }
 
 export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) {
@@ -381,9 +270,11 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
       ? defaultPublicUrl
       : 'https://brain.yourdomain.com',
   );
+  const apiKeysRef = useRef<HTMLElement>(null);
   const remoteEditedRef = useRef(false);
   const [activeAgentId, setActiveAgentId] = useState<string>('antigravity');
 
+  const [customId, setCustomId] = useState('');
   const [serverConfigs, setServerConfigs] = useState<SetupConfigsResponse | null>(null);
   const [loadingConfigs, setLoadingConfigs] = useState(false);
   const [configRefreshTick, setConfigRefreshTick] = useState(0);
@@ -402,10 +293,13 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
   }, [defaultPublicUrl]);
 
   const localUrl = useMemo(() => deriveLocalUrl(defaultPublicUrl), [defaultPublicUrl]);
-  const activeUrl =
-    urlMode === 'local' ? localUrl : remoteUrl.trim() || 'https://brain.yourdomain.com';
+  const activeUrl = setupUrl(urlMode === 'local' ? localUrl : remoteUrl, urlMode === 'remote');
 
   useEffect(() => {
+    if (!activeUrl) {
+      setLoadingConfigs(false);
+      return;
+    }
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       setLoadingConfigs(true);
@@ -466,8 +360,10 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
   };
 
   const handleRevokeKey = async (id: string, name: string) => {
+    if (!window.confirm(`Revoke “${name}”? Clients using this key will lose access.`)) return;
     try {
       await api.revokeApiKey(id);
+      setNewlyCreatedSecret(null);
       onNotify('info', `Revoked API key "${name}".`);
       await fetchKeys();
     } catch (err) {
@@ -478,11 +374,10 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
   const activeTab = AGENT_TABS.find((t) => t.id === activeAgentId) || AGENT_TABS[0];
 
   const resolvedAgentContent = useMemo(() => {
-    const secret = newlyCreatedSecret || '';
-    const fallback = buildDefaultConfig(activeTab, activeUrl, secret);
+    const fallback = buildDefaultConfig(activeTab, activeUrl, customId);
     let remoteCfg: AgentSetupConfig | undefined;
 
-    if (serverConfigs?.agents) {
+    if (serverConfigs?.base_url === activeUrl && serverConfigs.agents) {
       if (Array.isArray(serverConfigs.agents)) {
         remoteCfg = serverConfigs.agents.find(
           (a) =>
@@ -496,25 +391,25 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
       }
     }
 
-    const rawConfigSnippet = remoteCfg?.config_snippet || fallback.configSnippet;
-    const rawCliCommand = remoteCfg?.cli_command || fallback.cliCommand;
-
+    // Keep copyable instructions current even when connected to an older server.
+    const current = remoteCfg?.instructions?.includes('expected_snapshot_id') && remoteCfg.instructions.includes('brain://guide');
     return {
-      configSnippet: substituteApiKeyInConfig(rawConfigSnippet, secret),
-      cliCommand: substituteApiKeyInCli(rawCliCommand, secret, activeTab.category === 'remote'),
-      instructions: remoteCfg?.instructions || fallback.instructions,
-      oauthInfo: remoteCfg?.oauth_info || fallback.oauthInfo,
+      ...fallback,
+      configSnippet: (current && remoteCfg?.config_snippet) || fallback.configSnippet,
+      cliCommand: (current && remoteCfg?.cli_command?.endsWith('--dry-run') && remoteCfg.cli_command) || fallback.cliCommand,
+      instructions: (current && remoteCfg?.instructions) || fallback.instructions,
+      oauthInfo: (current && remoteCfg?.oauth_info) || fallback.oauthInfo,
       configFile: remoteCfg?.config_filename || activeTab.configFile,
     };
-  }, [activeTab, activeUrl, newlyCreatedSecret, serverConfigs]);
+  }, [activeTab, activeUrl, customId, serverConfigs]);
 
   return (
     <div className="flex flex-col h-full overflow-hidden ui-canvas">
-      <header className="shrink-0 border-b ui-divider bg-[var(--bg-surface)] px-4 lg:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="pl-9 lg:pl-0">
-          <h1 className="text-sm font-semibold text-[var(--text-primary)]">Agent Setup Hub</h1>
+      <header className="page-heading">
+        <div>
+          <h1 className="text-sm font-semibold text-[var(--text-primary)]">Agent setup</h1>
           <p className="text-xs text-[var(--text-muted)]">
-            Connect all 9 AI agents to your shared Brain MCP server with one-click configs & keys
+            Connect a client to shared memory and synced projects with 14 MCP tools.
           </p>
         </div>
 
@@ -550,6 +445,7 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
           {urlMode === 'remote' ? (
             <input
               type="url"
+              aria-label="Remote HTTPS server URL"
               value={remoteUrl}
               onChange={(e) => {
                 remoteEditedRef.current = true;
@@ -560,16 +456,196 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
             />
           ) : (
             <span className="text-xs font-mono text-[var(--accent)] bg-[var(--accent-soft)] border border-[var(--accent-border)] px-3 py-1.5 rounded-lg">
-              {localUrl}/mcp
+              {activeUrl}/mcp
             </span>
           )}
+          <button
+            type="button"
+            className="ui-btn-secondary !text-xs"
+            onClick={() => apiKeysRef.current?.scrollIntoView({ block: 'start' })}
+          >
+            <Key className="h-3.5 w-3.5" />
+            API keys
+          </button>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
-        <div className="max-w-6xl mx-auto space-y-6">
+      <div className="page-body flex-1 overflow-y-auto space-y-6">
+        <div className="space-y-5">
+          <section className="ui-card px-5 py-4 space-y-3 text-xs text-[var(--text-secondary)] [overflow-wrap:anywhere]">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">Refresh installed agents</h2>
+                <p>Extract the ZIP on each machine. Preview updates to skills, rules and hooks with Node.js 22 or later.</p>
+              </div>
+              <a className="ui-btn-primary !text-xs" href="/brain-agents.zip" download="brain-agents.zip">
+                <Download className="h-3.5 w-3.5" />
+                Download brain-agents.zip
+              </a>
+            </div>
+            <div className="ui-subtle flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <code className="text-[var(--text-primary)]">{REFRESH_PREVIEW}</code>
+              <CopyButton text={REFRESH_PREVIEW} label="Copy preview" size="xs" />
+            </div>
+            <p className="leading-relaxed">
+              After review, replace <code>--dry-run</code> with <code>--apply</code>. Connections stay unchanged.
+              For Windows and Ubuntu 24.04 on WSL, preview with <code>.\scripts\refresh-brain-windows.ps1</code> in PowerShell.
+            </p>
+          </section>
+
+          <section className="ui-card overflow-hidden">
+            <div className="flex flex-wrap items-center gap-1.5 px-4 py-3 border-b ui-divider bg-[var(--bg-subtle)]/65">
+              {AGENT_TABS.map((tab) => {
+                const active = tab.id === activeAgentId;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setActiveAgentId(tab.id)}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium transition-all shrink-0 cursor-pointer ${
+                      active
+                        ? 'bg-[var(--bg-surface)] border-[var(--accent-border)] text-[var(--accent)] font-semibold shadow-xs'
+                        : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]/60'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    {tab.category === 'remote' && (
+                      <span className="text-[9.5px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-semibold">
+                        OAuth
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => setConfigRefreshTick((n) => n + 1)}
+                className="ml-auto ui-btn-ghost !p-1.5 shrink-0"
+                title="Refresh server config templates"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingConfigs ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+
+            <div className="p-5 sm:p-6 space-y-5 [overflow-wrap:anywhere]" key={activeTab.id}>
+              {activeTab.id === 'custom' && (
+                <label className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  <span>Agent ID</span>
+                  <input
+                    className="ui-input !w-48 !py-1.5 !text-xs font-mono"
+                    placeholder="e.g. editor-assistant"
+                    value={customId}
+                    maxLength={48}
+                    onChange={(e) => setCustomId(e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, ''))}
+                  />
+                  Use the same ID for future handoffs. Adapt the example to your client’s MCP settings.
+                </label>
+              )}
+              {!activeUrl ? (
+                <p role="alert" className="text-xs text-[var(--danger)]">
+                  Enter a valid HTTPS server URL without credentials, query parameters or fragments.
+                </p>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <AgentBadge agent={activeTab.badgeAgent} size="md" />
+                      <code className="text-xs text-[var(--accent)] font-mono font-medium">
+                        {resolvedAgentContent.endpoint}
+                      </code>
+                      <CopyButton text={resolvedAgentContent.endpoint} label="Copy endpoint" size="xs" />
+                    </div>
+                    {activeTab.category === 'remote' && (
+                      <span className="inline-flex items-center gap-1.5 text-xs text-[var(--accent)]">
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        OAuth 2.1 · PKCE S256
+                      </span>
+                    )}
+                  </div>
+
+                  {resolvedAgentContent.oauthInfo && (
+                    <p className="ui-subtle px-4 py-3 text-xs text-[var(--text-secondary)] leading-relaxed">
+                      For a web connector, choose Remote HTTPS and enter your secured Brain URL.
+                      OAuth discovery uses <code>{resolvedAgentContent.oauthInfo}</code>.
+                    </p>
+                  )}
+
+                  {resolvedAgentContent.cliCommand && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                          <Terminal className="h-4 w-4 text-[var(--accent)]" />
+                          Preview setup
+                        </h2>
+                        <CopyButton text={resolvedAgentContent.cliCommand} label="Copy Command" size="xs" />
+                      </div>
+                      <pre className="ui-subtle px-4 py-3 text-xs font-mono text-[var(--text-primary)] overflow-x-auto">
+                        {resolvedAgentContent.cliCommand}
+                      </pre>
+                      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                        Run from the extracted folder or Neural Workbench checkout.{' '}
+                        {activeTab.id === 'chatgpt'
+                          ? 'This prints the web connector instructions.'
+                          : <>Review the proposed client settings, skills and supported hooks. Replace <code>--dry-run</code> with <code>--apply</code> to install the reviewed changes.</>}
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <h2 className="flex flex-wrap items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                        <FileCode2 className="h-4 w-4 text-[var(--accent)]" />
+                        Manual configuration
+                        <code className="text-xs font-normal text-[var(--text-secondary)]">
+                          {resolvedAgentContent.configFile}
+                        </code>
+                      </h2>
+                      <CopyButton text={resolvedAgentContent.configSnippet} label="Copy Config" size="xs" />
+                    </div>
+                    <pre className="ui-subtle p-4 text-xs font-mono text-[var(--text-primary)] overflow-x-auto leading-relaxed">
+                      {resolvedAgentContent.configSnippet}
+                    </pre>
+                    {activeTab.id !== 'chatgpt' && (
+                      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                        {resolvedAgentContent.configSnippet.includes('/ABSOLUTE/PATH') &&
+                          'Replace the bridge path with its absolute path. '}
+                        For secured access, set <code>BRAIN_API_KEY</code> in the client environment or replace the placeholder in private settings.
+                        Keep credentials out of instructions, shell history and source control.
+                      </p>
+                    )}
+                  </div>
+                </>
+              )}
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <h2 className="flex flex-wrap items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                    <BookOpen className="h-4 w-4 text-[var(--accent)]" />
+                    {activeTab.instructionsLabel}
+                  </h2>
+                  <CopyButton
+                    text={resolvedAgentContent.instructions}
+                    label="Copy Instructions"
+                    variant="primary"
+                    size="xs"
+                  />
+                </div>
+                <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                  Paste these instructions if you configure the client manually. Reload the client and check
+                  that <code>tools/list</code> exposes 14 tools. Clients with resource support can read
+                  {' '}<code>brain://guide</code>. Use <code>brain-code</code> for a read-only graph walkthrough.
+                </p>
+                <pre className="ui-subtle p-4 text-xs font-mono text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed max-h-72 overflow-y-auto">
+                  {resolvedAgentContent.instructions}
+                </pre>
+              </div>
+            </div>
+          </section>
+
           {/* Inline API Key Manager */}
-          <section className="ui-card p-5 sm:p-6 space-y-4">
+          <section ref={apiKeysRef} className="ui-card p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div className="h-9 w-9 rounded-lg bg-amber-500/12 border border-amber-500/25 flex items-center justify-center">
@@ -577,7 +653,7 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                 </div>
                 <div>
                   <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                    Bearer API Key Manager
+                    API keys
                   </h2>
                   <p className="text-xs text-[var(--text-muted)]">
                     Issue per-agent Bearer tokens for MCP and REST authentication
@@ -585,7 +661,7 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                 </div>
               </div>
 
-              <form onSubmit={handleCreateKey} className="flex items-center gap-2">
+              <form onSubmit={handleCreateKey} className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
                   value={newKeyName}
@@ -622,9 +698,11 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                   />
                 </div>
                 <p className="text-[11px] text-[var(--text-secondary)]">
-                  The config snippets and CLI commands below automatically preview with this key
-                  while this banner is open.
+                  Commands and instructions always use placeholders. Store this key privately in your client.
                 </p>
+                <button type="button" className="ui-btn-secondary !text-xs" onClick={() => setNewlyCreatedSecret(null)}>
+                  Hide key
+                </button>
               </div>
             )}
 
@@ -637,7 +715,7 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
               <div className="text-xs text-[var(--text-secondary)] ui-subtle px-4 py-3">
                 No API keys created yet. In{' '}
                 <code className="font-mono font-medium text-[var(--text-primary)]">local_open</code>{' '}
-                mode keys are optional; create one before enabling{' '}
+                mode keys are optional. Create one before enabling{' '}
                 <code className="font-mono font-medium text-[var(--text-primary)]">secured</code>{' '}
                 mode.
               </div>
@@ -703,127 +781,6 @@ export function SetupHubView({ defaultPublicUrl, onNotify }: SetupHubViewProps) 
                 </table>
               </div>
             )}
-          </section>
-
-          {/* 9-Agent Tabs */}
-          <section className="ui-card overflow-hidden">
-            <div className="flex items-center gap-1.5 overflow-x-auto px-4 py-2.5 border-b ui-divider bg-[var(--bg-subtle)]/65">
-              {AGENT_TABS.map((tab) => {
-                const active = tab.id === activeAgentId;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveAgentId(tab.id)}
-                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium transition-all shrink-0 cursor-pointer ${
-                      active
-                        ? 'bg-[var(--bg-surface)] border-[var(--accent-border)] text-[var(--accent)] font-semibold shadow-xs'
-                        : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]/60'
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    {tab.category === 'remote' && (
-                      <span className="text-[9.5px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-semibold">
-                        OAuth
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-
-              <button
-                type="button"
-                onClick={() => setConfigRefreshTick((n) => n + 1)}
-                className="ml-auto ui-btn-ghost !p-1.5 shrink-0"
-                title="Refresh server config templates"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loadingConfigs ? 'animate-spin' : ''}`} />
-              </button>
-            </div>
-
-            <div className="p-5 sm:p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <AgentBadge agent={activeTab.badgeAgent} size="md" />
-                  <span className="text-xs text-[var(--text-secondary)]">
-                    Endpoint:{' '}
-                    <code className="text-[var(--accent)] font-mono font-medium">
-                      {activeUrl.replace(/\/+$/, '')}/mcp
-                    </code>
-                  </span>
-                </div>
-                {activeTab.category === 'remote' && (
-                  <span className="inline-flex items-center gap-1.5 text-xs text-[var(--accent)] bg-[var(--accent-soft)] border border-[var(--accent-border)] px-2.5 py-1 rounded-lg font-medium">
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    <span>OAuth 2.1 DCR + PKCE S256 Ready</span>
-                  </span>
-                )}
-              </div>
-
-              {resolvedAgentContent.oauthInfo && (
-                <div className="rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] px-4 py-3 text-xs text-[var(--text-primary)] leading-relaxed">
-                  {resolvedAgentContent.oauthInfo}
-                </div>
-              )}
-
-              {/* 1. One-Command CLI Installer */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                    <Terminal className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                    <span>One-Command CLI Installer</span>
-                  </div>
-                  <CopyButton
-                    text={resolvedAgentContent.cliCommand}
-                    label="Copy Command"
-                    size="xs"
-                  />
-                </div>
-                <pre className="ui-subtle px-4 py-3 text-xs font-mono text-emerald-700 dark:text-emerald-300 overflow-x-auto">
-                  {resolvedAgentContent.cliCommand}
-                </pre>
-              </div>
-
-              {/* 2. MCP Config / Connector JSON or TOML */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                    <FileCode2 className="h-4 w-4 text-[var(--accent)]" />
-                    <span>MCP Config — </span>
-                    <code className="text-xs font-mono text-[var(--accent)]">
-                      {resolvedAgentContent.configFile}
-                    </code>
-                  </div>
-                  <CopyButton
-                    text={resolvedAgentContent.configSnippet}
-                    label="Copy Config"
-                    variant="primary"
-                    size="xs"
-                  />
-                </div>
-                <pre className="ui-subtle p-4 text-xs font-mono text-[var(--text-primary)] overflow-x-auto leading-relaxed">
-                  {resolvedAgentContent.configSnippet}
-                </pre>
-              </div>
-
-              {/* 3. Mandatory Cross-Agent Memory Loop Instructions */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                    <BookOpen className="h-4 w-4 text-violet-600 dark:text-violet-400" />
-                    <span>{activeTab.instructionsLabel}</span>
-                  </div>
-                  <CopyButton
-                    text={resolvedAgentContent.instructions}
-                    label="Copy Instructions"
-                    size="xs"
-                  />
-                </div>
-                <pre className="ui-subtle p-4 text-xs font-mono text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed max-h-72 overflow-y-auto">
-                  {resolvedAgentContent.instructions}
-                </pre>
-              </div>
-            </div>
           </section>
         </div>
       </div>

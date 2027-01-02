@@ -1,0 +1,170 @@
+.monitor {
+  container: monitor / inline-size;
+  font-variant-numeric: tabular-nums;
+  --gap: 18px;
+  --inset: 20px;
+}
+.monitor-stack, .monitor-split, .monitor-cards {
+  display: grid;
+  gap: var(--gap);
+  grid-template-columns: minmax(0, 1fr);
+}
+.monitor-split { grid-template-columns: minmax(0, 1.85fr) minmax(315px, 1fr); }
+.monitor-cards { grid-template-columns: repeat(auto-fit, minmax(min(322px, 100%), 1fr)); align-items: start; }
+.monitor small, .monitor-note { color: var(--text-muted); font-size: 12px; }
+.monitor-note { margin: 0 var(--inset); }
+.monitor-tabs {
+  display: flex;
+  gap: 24px;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  scrollbar-width: thin;
+  margin-top: -8px;
+}
+.monitor-tabs button {
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-weight: 500;
+  font-size: 13px;
+  padding: 8px 0 11px;
+  border-bottom: 2px solid transparent;
+}
+.monitor-tabs button:hover { color: var(--text-primary); }
+.monitor-tabs button[aria-current] { border-color: currentColor; color: var(--accent); font-weight: 600; }
+.signal, .outcome, .monitor-link, .legend, .legend span, .monitor-filters label, .monitor-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.monitor .good { color: var(--success); }
+.monitor .bad, .monitor .danger { color: var(--danger); }
+.monitor .warn { color: var(--warning); }
+.signal { border-radius: 20px; background: color-mix(in srgb,currentColor 9%, transparent); padding: 3px 9px; }
+.signal::before, .outcome::before, .legend span::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 100%;
+}
+.monitor-link { color: var(--accent); font-weight: 550; gap: 3px; }
+.monitor-link:hover { text-decoration: underline; }
+.monitor-error { color: var(--danger); white-space: normal; }
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 18px 0;
+}
+.metric { padding: 0 var(--inset); }
+.metric + .metric { border-left: 1px solid var(--border-subtle); }
+.metric > span, .monitor-panel h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.metric > span svg { color: var(--text-muted); }
+.metric strong { display: block; font-size: clamp(22px, 2.2cqw, 29px); font-weight: 610; letter-spacing: -.04em; margin: 5px 0 2px; line-height: 1.25; }
+.monitor-panel { overflow: hidden; min-width: 0; }
+.monitor-panel > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 14px var(--inset);
+  min-height: 58px;
+}
+.monitor-panel h2 { font-size: 15px; font-weight: 600; letter-spacing: -.02em; color: var(--text-primary); }
+.monitor-panel h2 svg { color: var(--text-secondary); }
+.monitor-pad { padding: 0 var(--inset) var(--inset); }
+.monitor-pad > .monitor-link { margin-top: 17px; }
+.monitor-empty { text-align: center; font-size: 13px; padding: 30px var(--inset); color: var(--text-secondary); }
+.capacity, .details > div {
+  color: var(--text-secondary);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+.capacity b, .details dd { text-align: right; color: var(--text-primary); font-weight: 520; overflow-wrap: anywhere; }
+.details > div { padding: 8px 0; }
+.details > div + div { border-top: 1px solid var(--border-subtle); }
+.details > div:last-child { padding-bottom: 0; }
+.monitor progress {
+  display: block;
+  appearance: none;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  width: 100%;
+  height: 6px;
+  margin: 9px 0 12px;
+}
+.monitor progress::-webkit-progress-bar { background: var(--bg-subtle); }
+.monitor progress::-webkit-progress-value { background: var(--accent); border-radius: 6px; }
+.monitor progress::-moz-progress-bar { background: var(--accent); border-radius: 6px; }
+.monitor td progress { height: 3px; margin: 5px 0 0; }
+.monitor .segments { display: flex; background: var(--bg-subtle); border-radius: 7px; padding: 3px; font-size: 12px; }
+.monitor .segments button { border-radius: 5px; padding: 3px 10px; color: var(--text-secondary); text-transform: capitalize; }
+.monitor .segments button[aria-pressed=true] { box-shadow: var(--shadow-card); color: var(--text-primary); background: var(--bg-surface); font-weight: 550; }
+.legend { padding: 0 var(--inset); gap: 18px; color: var(--text-muted); }
+.legend span::before { width: 14px; height: 3px; border-radius: 2px; background: var(--accent); }
+.legend span + span::before { background: var(--danger); }
+.plot-empty { height: 200px; display: grid; justify-items: center; align-content: center; color: var(--text-muted); gap: 12px; font-size: 13px; text-align: center; }
+.plot { margin: 24px 40px 43px 56px; height: 160px; position: relative; font-size: 11px; color: var(--text-muted); }
+.plot svg, .plot-targets { position: absolute; width: 100%; height: 100%; inset: 0; overflow: visible; }
+.plot-targets { display: flex; }
+.plot-targets button { flex: 1; cursor: crosshair; min-width: 0; }
+.guide { position: absolute; width: 100%; border-bottom: 1px dashed var(--border-subtle); }
+.guide span { position: absolute; right: calc(100% + 11px); transform: translateY(-50%); }
+.ticks span { position: absolute; bottom: -27px; transform: translateX(-50%); white-space: nowrap; }
+.plot-marker { position: absolute; pointer-events: none; height: 100%; border-left: 1px dashed var(--accent); }
+.plot-marker i { position: absolute; width: 10px; height: 10px; background: var(--accent); border: 2px solid var(--bg-surface); border-radius: 100%; transform: translate(-55%, -50%); }
+.plot-marker div { display: grid; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border-subtle); background: var(--bg-elevated); box-shadow: var(--shadow-float); white-space: nowrap; position: absolute; left: 10px; top: 4px; font-size: 12px; color: var(--text-secondary); }
+.plot-marker div.flip { right: 10px; left: auto; }
+.monitor-scroll { max-height: 440px; overflow: auto; }
+.monitor table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }
+.monitor :is(th,td) { text-align: right; padding: 10px 12px; color: var(--text-secondary); }
+.monitor th { background: var(--bg-subtle); font-weight: 500; color: var(--text-muted); position: sticky; top: 0; padding-block: 8px; font-size: 12px; z-index: 1; }
+.monitor :is(th,td):first-child { text-align: left; padding-left: var(--inset); }
+.monitor :is(th,td):last-child { padding-right: var(--inset); }
+.monitor table:has(th:nth-child(4)) :is(th,td):nth-child(2) { text-align: left; }
+.monitor td { border-top: 1px solid var(--border-subtle); }
+.monitor td.topic { white-space: normal; overflow-wrap: anywhere; }
+.monitor td code { font-size: 12px; color: var(--text-primary); }
+.monitor tr:hover { background: color-mix(in srgb, var(--bg-subtle) 55%, transparent); }
+.monitor-filters, .activity-line { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 0 var(--inset) 14px; }
+.activity-line { padding-block: 12px; border-top: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 13px; }
+.activity-line span { flex: 1 1 220px; overflow-wrap: anywhere; }
+@container monitor (max-width: 880px) {
+  .monitor-split { grid-template-columns: minmax(0, 1fr); }
+  .monitor-stack { --gap: 14px; --inset: 15px; }
+}
+@container monitor (max-width: 720px) {
+  .metrics { grid-template-columns: 1fr 1fr; padding: 14px 0; row-gap: 16px; }
+  .metric:nth-child(3) { border: none; }
+  .monitor-tabs { gap: 16px; }
+  .monitor-tabs button { font-size: 12px; }
+  .monitor :is(th,td) { padding-inline: 8px; font-size: 12px; }
+  .metric > span { font-size: 12px; }
+  .monitor small { font-size: 11px; }
+}
+@container monitor (max-width: 480px) {
+  .ticks span:nth-child(even):not(:last-child) { display: none; }
+  .monitor-panel h2 { font-size: 14px; }
+  .monitor-tabs { gap: 13px; }
+  .monitor-stack { --inset: 12px; }
+}
+@container monitor (max-width: 480px) {
+  .monitor :is(th,td) { padding-inline: 5px; font-size: 11px; }
+  .monitor td code { font-size: 11px; overflow-wrap: anywhere; white-space: normal; }
+  .monitor .outcome { font-size: 11px; gap: 4px; }
+}

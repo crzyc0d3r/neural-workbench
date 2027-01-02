@@ -182,19 +182,19 @@ export function ImportExportView({ onNotify, onDataMutated }: ImportExportViewPr
 
   return (
     <div className="flex flex-col h-full overflow-hidden ui-canvas">
-      <header className="shrink-0 border-b ui-divider bg-[var(--bg-surface)] px-4 lg:px-6 py-3.5">
-        <div className="pl-9 lg:pl-0">
+      <header className="page-heading">
+        <div>
           <h1 className="text-sm font-semibold text-[var(--text-primary)]">
-            Import, Export & Backup
+            Import and backup
           </h1>
           <p className="text-xs text-[var(--text-muted)]">
-            Ingest ChatGPT, Claude, Grok, or Markdown archives and manage full Brain snapshots
+            Import conversations and notes or restore a Brain snapshot.
           </p>
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
-        <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="page-body flex-1 overflow-y-auto">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Left: Importer */}
           <section className="lg:col-span-8 ui-card p-5 sm:p-6 space-y-5">
             <div>

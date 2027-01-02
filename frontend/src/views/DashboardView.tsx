@@ -1,17 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
-  Sparkles,
   Plus,
-  Mail,
   Workflow,
+  Layers,
+  Network,
+  ChartNoAxesCombined,
   FolderGit2,
-  Search,
   Target,
   CheckCircle2,
   CircleDot,
   ArrowRight,
   RefreshCw,
-  Mic,
   MessagesSquare,
   Plug,
   Play,
@@ -37,6 +36,7 @@ import { AgentBadge, AgentTrail } from '../components/AgentBadge';
 export interface DashboardViewProps {
   refreshSignal: number;
   onSelectWorkspace: (ws: WorkspaceId) => void;
+  onOpenProject: (projectId: string, workspaceId: string) => void;
   onOpenThread: (threadId: string) => void;
   onQuickCapture: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', message: string) => void;
@@ -93,7 +93,7 @@ function buildFallbackDashboard(
       headline:
         totalMemories > 0
           ? `${formatNumber(totalMemories)} memories indexed across ${formatNumber(activeThreadsCount)} conversations and ${projects.length} projects.`
-          : 'Welcome to Brain Studio — capture notes, connect Microsoft 365, or sync a code workspace to begin.',
+          : 'Welcome to Brain Studio — capture notes, add a connector, or sync a code workspace to begin.',
       total_memories: totalMemories,
       memories_last_7d: totalMemories,
       active_threads_count: activeThreadsCount,
@@ -135,6 +135,7 @@ function connectorLabel(type: string): string {
 export function DashboardView({
   refreshSignal,
   onSelectWorkspace,
+  onOpenProject,
   onOpenThread,
   onQuickCapture,
   onNotify,
@@ -177,27 +178,6 @@ export function DashboardView({
     void loadDashboard();
   }, [loadDashboard, refreshSignal]);
 
-  const typeCounts = useMemo(() => {
-    const map = { conversations: 0, emails: 0, plaud: 0, mcp: 0 };
-    const list = data?.digest.memory_types || [];
-    for (const item of list) {
-      const k = (item.memory_type || 'turn').toLowerCase();
-      if (k.includes('email') || k.includes('mail')) {
-        map.emails += item.count;
-      } else if (k.includes('plaud') || k.includes('voice') || k.includes('audio')) {
-        map.plaud += item.count;
-      } else if (k.includes('mcp')) {
-        map.mcp += item.count;
-      } else {
-        map.conversations += item.count;
-      }
-    }
-    if (list.length === 0 && (data?.digest.total_memories ?? 0) > 0) {
-      map.conversations = data?.digest.total_memories ?? 0;
-    }
-    return map;
-  }, [data]);
-
   const handleTriggerSchedule = async (schedule: ScheduledTaskDto) => {
     setTriggeringId(schedule.id);
     try {
@@ -219,160 +199,49 @@ export function DashboardView({
 
   return (
     <div className="flex flex-col h-full overflow-y-auto ui-canvas">
-      <div className="max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
-        {/* 1. Executive Digest Hero Card */}
-        <section className="ui-card overflow-hidden">
-          <div className="h-1 w-full bg-gradient-to-r from-indigo-500 via-violet-500 to-sky-500" />
-          <div className="p-5 sm:p-6 space-y-5">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div className="space-y-1.5 max-w-3xl">
-                <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--accent)]">
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>Executive Memory Digest</span>
-                </div>
-                <h1 className="text-xl sm:text-2xl font-semibold text-[var(--text-primary)] tracking-tight leading-snug">
-                  {loading && !data
-                    ? 'Preparing your cross-agent briefing...'
-                    : data?.digest.headline ||
-                      'Your unified memory, code workspaces, and connected accounts at a glance.'}
-                </h1>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => void loadDashboard()}
-                className="ui-btn-secondary !py-1.5 !px-3"
-                title="Refresh dashboard"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                <span>Refresh</span>
-              </button>
-            </div>
-
-            {/* KPI Strip + Memory Source Breakdown */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div className="ui-subtle px-4 py-3">
-                <div className="text-xs text-[var(--text-muted)] font-medium">Total Memories</div>
-                <div className="text-2xl font-semibold text-[var(--text-primary)] mt-0.5 tracking-tight">
-                  {formatNumber(totalMemories)}
-                </div>
-                <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium mt-0.5">
-                  +{formatNumber(last7d)} in last 7 days
-                </div>
-              </div>
-
-              <div className="ui-subtle px-4 py-3">
-                <div className="text-xs text-[var(--text-muted)] font-medium">
-                  Active Conversations
-                </div>
-                <div className="text-2xl font-semibold text-[var(--text-primary)] mt-0.5 tracking-tight">
-                  {formatNumber(activeThreadsCount)}
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  {data?.digest.active_goals.length ?? 0} active goals tracked
-                </div>
-              </div>
-
-              <div className="ui-subtle px-4 py-3">
-                <div className="text-xs text-[var(--text-muted)] font-medium">Knowledge Graph</div>
-                <div className="text-2xl font-semibold text-[var(--text-primary)] mt-0.5 tracking-tight">
-                  {formatNumber(graphNodesCount)}
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  {formatNumber(status?.counts.edges ?? 0)} linked relations
-                </div>
-              </div>
-
-              <div className="ui-subtle px-4 py-3">
-                <div className="text-xs text-[var(--text-muted)] font-medium">
-                  Code & Automation
-                </div>
-                <div className="text-2xl font-semibold text-[var(--text-primary)] mt-0.5 tracking-tight">
-                  {formatNumber(data?.recent_workspaces.length ?? 0)}
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  workspaces · {formatNumber(data?.workflows_count ?? 0)} workflows
-                </div>
-              </div>
-            </div>
-
-            {/* Source Type Breakdown Pills + Quick Actions */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t ui-divider">
-              <div className="flex flex-wrap items-center gap-2 pt-2">
-                <span className="ui-badge">
-                  <MessagesSquare className="h-3.5 w-3.5 text-indigo-500" />
-                  <span>{formatNumber(typeCounts.conversations)} Conversations</span>
-                </span>
-                <span className="ui-badge">
-                  <Mail className="h-3.5 w-3.5 text-blue-500" />
-                  <span>{formatNumber(typeCounts.emails)} Emails</span>
-                </span>
-                <span className="ui-badge">
-                  <Mic className="h-3.5 w-3.5 text-fuchsia-500" />
-                  <span>{formatNumber(typeCounts.plaud)} Plaud Voice Notes</span>
-                </span>
-                <span className="ui-badge">
-                  <Plug className="h-3.5 w-3.5 text-violet-500" />
-                  <span>{formatNumber(typeCounts.mcp)} MCP Items</span>
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={onQuickCapture}
-                  className="ui-btn-primary"
-                >
-                  <Plus className="h-4 w-4" />
-                  <span>Quick Note</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSelectWorkspace('connectors')}
-                  className="ui-btn-secondary"
-                >
-                  <Mail className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                  <span>Connect Microsoft 365</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSelectWorkspace('workflows')}
-                  className="ui-btn-secondary"
-                >
-                  <Workflow className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
-                  <span>Design Workflow</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSelectWorkspace('projects')}
-                  className="ui-btn-secondary"
-                >
-                  <FolderGit2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span>Sync Code Workspace</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSelectWorkspace('search')}
-                  className="ui-btn-secondary"
-                >
-                  <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>Search Memory</span>
-                </button>
-              </div>
-            </div>
-          </div>
+      <header className="page-heading">
+        <h1>Dashboard</h1>
+        <div className="flex items-center gap-2">
+          <button className="ui-btn-secondary !px-2.5" onClick={() => void loadDashboard()} title="Refresh dashboard" aria-label="Refresh dashboard">
+            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+          </button>
+          <button className="ui-btn-secondary" onClick={() => onSelectWorkspace('analytics')}>
+            <ChartNoAxesCombined size={15} /> Analytics
+          </button>
+        </div>
+      </header>
+      <div className="page-body dashboard space-y-5">
+        <section className="dashboard-totals ui-card">
+          {([
+            ['Memories', totalMemories, formatNumber(last7d) + ' in the last 7 days', Layers, 'timeline'],
+            ['Conversations', activeThreadsCount, (data?.digest.active_goals.length ?? 0) + ' active goals', MessagesSquare, 'threads'],
+            ['Graph nodes', graphNodesCount, formatNumber(status?.counts.edges) + ' relationships', Network, 'graph'],
+            ['Workflows', data?.workflows_count ?? 0, 'Open workflow studio', Workflow, 'workflows'],
+          ] as const).map(([label, count, detail, Icon, target]) => (
+            <button key={label} onClick={() => onSelectWorkspace(target)}>
+              <span><Icon size={16} />{label}</span>
+              <strong>{loading && !data ? '—' : count.toLocaleString()}</strong>
+              <small>{detail}</small>
+            </button>
+          ))}
         </section>
+        {data && data.digest.memory_types.length > 0 && <div className="flex items-center flex-wrap gap-x-5 gap-y-2 text-[13px] text-[var(--text-secondary)]">
+          {data.digest.memory_types.map(t => <span key={t.memory_type} className="capitalize">
+            {t.memory_type === 'mcp' ? 'MCP' : t.memory_type.replaceAll('_', ' ')}
+            <b className="ml-2 font-medium text-[var(--text-primary)]">{t.count.toLocaleString()}</b>
+          </span>)}
+        </div>}
 
         {/* 2. 3-Column High-Signal Summary Grid */}
-        <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-          {/* Column 1: Active Goals & Open Action Items */}
+        <section className="grid grid-cols-1 xl:grid-cols-3 gap-5">
+          {/* Column 1: Active Goals & Open action items */}
           <div className="ui-card p-5 flex flex-col justify-between space-y-5">
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Target className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                   <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                    Active Goals & Next Steps
+                    Goals and next steps
                   </h2>
                 </div>
                 <span className="ui-badge !text-[11px]">
@@ -384,8 +253,8 @@ export function DashboardView({
               {/* Active Goals */}
               {data && data.digest.active_goals.length > 0 && (
                 <div className="space-y-2">
-                  <div className="ui-section-title">Current Goals</div>
-                  {data.digest.active_goals.slice(0, 3).map((goal) => (
+                  <div className="ui-section-title">Current goals</div>
+                  {data.digest.active_goals.slice(0, 2).map((goal) => (
                     <button
                       key={goal.thread_id}
                       type="button"
@@ -408,7 +277,7 @@ export function DashboardView({
 
               {/* Aggregated Action Items */}
               <div className="space-y-2">
-                <div className="ui-section-title">Open Action Items</div>
+                <div className="ui-section-title">Open action items</div>
                 {!data || data.digest.open_action_items.length === 0 ? (
                   <p className="text-xs text-[var(--text-muted)] py-3">
                     No open action items yet. Next steps from agent handoffs, Plaud recordings, and
@@ -458,18 +327,18 @@ export function DashboardView({
             </button>
           </div>
 
-          {/* Column 2: Continue Where You Left Off */}
+          {/* Column 2: Recent conversations */}
           <div className="ui-card p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-3.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <MessagesSquare className="h-4 w-4 text-[var(--accent)]" />
                   <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                    Continue Where You Left Off
+                    Recent conversations
                   </h2>
                 </div>
                 <span className="ui-badge !text-[11px]">
-                  {data?.continue_threads.length ?? 0} recent
+                  {Math.min(3, data?.continue_threads.length ?? 0)} recent
                 </span>
               </div>
 
@@ -495,7 +364,7 @@ export function DashboardView({
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {data.continue_threads.slice(0, 5).map((thread) => (
+                  {data.continue_threads.slice(0, 3).map((thread) => (
                     <button
                       key={thread.id}
                       type="button"
@@ -548,14 +417,14 @@ export function DashboardView({
             </button>
           </div>
 
-          {/* Column 3: Key Decisions Log */}
+          {/* Column 3: Recent decisions */}
           <div className="ui-card p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-3.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="h-4 w-4 text-amber-600 dark:text-amber-400" />
                   <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                    Key Decisions Log
+                    Recent decisions
                   </h2>
                 </div>
                 <span className="ui-badge !text-[11px]">
@@ -604,10 +473,10 @@ export function DashboardView({
           </div>
         </section>
 
-        {/* 3. Bottom Operational Row: Code Workspaces + Connected Accounts & Automation */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* 3. Bottom Operational Row: Code Workspaces + Connectors and schedules */}
+        <section className="grid grid-cols-1 xl:grid-cols-12 gap-5">
           {/* Code Workspaces & Projects */}
-          <div className="lg:col-span-6 ui-card p-5 flex flex-col justify-between space-y-4">
+          <div className="xl:col-span-6 ui-card p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -617,7 +486,7 @@ export function DashboardView({
                       Code Workspaces & Projects
                     </h2>
                     <p className="text-xs text-[var(--text-muted)]">
-                      Synced multi-machine trees & indexed AST code symbols
+                      Browse files, snapshots and changes.
                     </p>
                   </div>
                 </div>
@@ -626,7 +495,7 @@ export function DashboardView({
                   onClick={() => onSelectWorkspace('projects')}
                   className="ui-btn-secondary !py-1 !px-2.5 !text-xs"
                 >
-                  <span>Open Studio</span>
+                  <span>Open projects</span>
                 </button>
               </div>
 
@@ -651,7 +520,7 @@ export function DashboardView({
                     <button
                       key={ws.id}
                       type="button"
-                      onClick={() => onSelectWorkspace('projects')}
+                      onClick={() => onOpenProject(ws.project_id, ws.id)}
                       className="w-full text-left ui-subtle hover:border-[var(--border-strong)] p-3 flex flex-wrap items-center justify-between gap-3 transition-colors cursor-pointer"
                     >
                       <div className="min-w-0 space-y-1">
@@ -684,17 +553,17 @@ export function DashboardView({
           </div>
 
           {/* Connected Accounts & Scheduled Automation */}
-          <div className="lg:col-span-6 ui-card p-5 flex flex-col justify-between space-y-4">
+          <div className="xl:col-span-6 ui-card p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Mail className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                  <Plug className="h-4 w-4 text-blue-600 dark:text-blue-400" />
                   <div>
                     <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                      Connected Accounts & Automation
+                      Connectors and schedules
                     </h2>
                     <p className="text-xs text-[var(--text-muted)]">
-                      Microsoft 365, email/voice feeds & scheduled workflows
+                      Data sources and upcoming runs.
                     </p>
                   </div>
                 </div>
@@ -709,19 +578,19 @@ export function DashboardView({
 
               {/* Connectors Pills */}
               <div className="space-y-2">
-                <div className="ui-section-title">Connected Feeds</div>
+                <div className="ui-section-title">Linked sources</div>
                 {!data || data.connectors.length === 0 ? (
                   <div className="ui-subtle p-3.5 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs text-[var(--text-secondary)]">
-                      Connect Microsoft 365 Outlook, Gmail, or Plaud voice notes.
+                      Choose a source to start importing records.
                     </span>
                     <button
                       type="button"
                       onClick={() => onSelectWorkspace('connectors')}
                       className="ui-btn-primary !py-1.5 !px-3 !text-xs"
                     >
-                      <Mail className="h-3.5 w-3.5" />
-                      <span>Connect Microsoft 365</span>
+                      <Plug className="h-3.5 w-3.5" />
+                      <span>Add connector</span>
                     </button>
                   </div>
                 ) : (

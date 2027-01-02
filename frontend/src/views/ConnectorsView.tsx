@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from 'react';
 import {
   Mail,
   Mic,
@@ -16,16 +16,23 @@ import {
   X,
   ExternalLink,
   KeyRound,
-  ChevronDown,
   ChevronUp,
-  Sparkles,
+  Archive,
+  Braces,
+  ChevronRight,
+  Pause,
+  Plug,
+  Search,
   Check,
   Server,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { ConnectorEditor } from '../components/connectors/ConnectorEditor';
+import { IncomingRecords } from '../components/connectors/IncomingRecords';
 import { formatDateTime, formatRelativeTime } from '../lib/agents';
 import { CopyButton } from '../components/CopyButton';
 import type {
+  ConnectorDefinition,
   IngestResponse,
   IngestionConnectorDto,
   IngestionRunDto,
@@ -40,75 +47,10 @@ interface ConnectorsViewProps {
 
 type DirectIngestTab = 'email' | 'plaud' | 'mcp';
 type GmailAuthTab = 'app_password' | 'oauth';
-type OtherModalKind = 'email' | 'mcp' | null;
 
 const DEFAULT_PLAUD_MCP_URL = 'https://mcp.plaud.ai/mcp';
 
-const CONNECTOR_TYPE_LABELS: Record<string, string> = {
-  email_m365: 'Microsoft 365',
-  email_gmail: 'Google Gmail (OAuth)',
-  email_imap: 'Email (IMAP)',
-  email_mbox: 'Email Archive (MBOX)',
-  plaud: 'Plaud Voice Notes (MCP)',
-  mcp_source: 'External MCP Server',
-};
-
-const SECRET_KEYS = new Set([
-  'password',
-  'app_password',
-  'access_token',
-  'refresh_token',
-  'client_secret',
-  'api_key',
-  'bearer_token',
-  'code_verifier',
-  'device_code',
-  'oauth_state',
-]);
-
-const HIDDEN_CONFIG_DISPLAY_KEYS = new Set([
-  'code_verifier',
-  'device_code',
-  'oauth_state',
-  'token_expires_at',
-  'client_id',
-  'tenant_id',
-  'auth_base_url',
-  'token_url',
-  'registration_url',
-  'redirect_uri',
-]);
-
 const M365_FOLDERS = ['Inbox', 'SentItems', 'Archive'] as const;
-
-function inferImapProvider(email: string): { label: string; host: string } | null {
-  const at = email.lastIndexOf('@');
-  if (at < 0) return null;
-  const domain = email.slice(at + 1).trim().toLowerCase();
-  if (!domain) return null;
-  if (domain === 'gmail.com' || domain === 'googlemail.com') {
-    return { label: 'Gmail', host: 'imap.gmail.com' };
-  }
-  if (
-    domain === 'outlook.com' ||
-    domain === 'hotmail.com' ||
-    domain === 'live.com' ||
-    domain === 'msn.com' ||
-    domain === 'office365.com'
-  ) {
-    return { label: 'Outlook / Hotmail', host: 'outlook.office365.com' };
-  }
-  if (domain === 'icloud.com' || domain === 'me.com' || domain === 'mac.com') {
-    return { label: 'iCloud Mail', host: 'imap.mail.me.com' };
-  }
-  if (domain === 'yahoo.com' || domain === 'ymail.com') {
-    return { label: 'Yahoo Mail', host: 'imap.mail.yahoo.com' };
-  }
-  if (domain === 'fastmail.com' || domain === 'fastmail.fm') {
-    return { label: 'Fastmail', host: 'imap.fastmail.com' };
-  }
-  return null;
-}
 
 function MicrosoftLogo({ className = 'h-4 w-4' }: { className?: string }) {
   return (
@@ -129,6 +71,45 @@ function GoogleLogo({ className = 'h-4 w-4' }: { className?: string }) {
         d="M12 10.2v3.9h5.4c-.2 1.3-1.6 3.8-5.4 3.8-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.2-1.6H12z"
       />
     </svg>
+  );
+}
+
+function connectorKind(connector: IngestionConnectorDto) {
+  if (connector.connector_type.startsWith('custom:')) return 'custom';
+  if (connector.connector_type === 'email_imap' && String(connector.config?.host).toLowerCase() === 'imap.gmail.com') {
+    return 'email_gmail';
+  }
+  return connector.connector_type;
+}
+
+function ConnectorIcon({ kind }: { kind: string }) {
+  const icons: Record<string, ComponentType<{ className?: string }>> = {
+    email_m365: MicrosoftLogo, email_gmail: GoogleLogo, email_imap: Mail, email_mbox: Archive,
+    mcp_source: Server, custom: Braces, plaud: Mic,
+  };
+  const Icon = Object.hasOwn(icons, kind) ? icons[kind] : Plug;
+  return (
+    <span className="shrink-0 size-9 flex items-center justify-center rounded-lg border ui-divider bg-[var(--bg-subtle)] text-[var(--accent)]">
+      <Icon className="size-[18px]" />
+    </span>
+  );
+}
+
+function needsAttention(connector: IngestionConnectorDto) {
+  return connector.enabled && Boolean(connector.last_error || /pending|error|failed/i.test(connector.last_status));
+}
+
+function RunStatus({ status }: { status: string }) {
+  const ok = /^(ok|connected|completed|authorized)$/.test(status);
+  const color = ok ? 'var(--success)' : /error|failed/.test(status) ? 'var(--danger)'
+    : /pending|running/.test(status) ? 'var(--warning)' : 'var(--text-muted)';
+  const label = status === 'ok' ? 'Healthy' : status === 'never' ? 'Ready' :
+    status.startsWith('pending') ? 'Sign in' : status.replaceAll('_', ' ');
+  return (
+    <span className="inline-flex items-center gap-2 text-xs whitespace-nowrap capitalize" title={status}>
+      <span className="size-1.5 rounded-full" style={{ backgroundColor: color }} />
+      {label}
+    </span>
   );
 }
 
@@ -190,25 +171,6 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
   } | null>(null);
 
   // =========================================================================
-  // 3. Standard Email / Plaud / External MCP Modal State
-  // =========================================================================
-  const [otherModal, setOtherModal] = useState<OtherModalKind>(null);
-  const [editingConnector, setEditingConnector] = useState<IngestionConnectorDto | null>(null);
-  const [connName, setConnName] = useState('');
-  const [connTopic, setConnTopic] = useState('imported-sources');
-  const [connEnabled, setConnEnabled] = useState(true);
-  const [savingConnector, setSavingConnector] = useState(false);
-
-  // Standard Email (just Email + Password, auto-detecting IMAP host!)
-  const [emailAddress, setEmailAddress] = useState('');
-  const [emailPassword, setEmailPassword] = useState('');
-  const [customImapHost, setCustomImapHost] = useState('');
-  const [customImapPort, setCustomImapPort] = useState('993');
-  const [customImapFolder, setCustomImapFolder] = useState('INBOX');
-  const [customImapTls, setCustomImapTls] = useState(true);
-  const [useMboxInstead, setUseMboxInstead] = useState(false);
-  const [mboxPath, setMboxPath] = useState('');
-
   // Plaud MCP OAuth 2.1 + Streamable HTTP Modal State
   const [showPlaudModal, setShowPlaudModal] = useState(false);
   const [plaudConnectorId, setPlaudConnectorId] = useState<string | undefined>(undefined);
@@ -229,11 +191,6 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     accountEmail: string;
     accountName?: string | null;
   } | null>(null);
-
-  // External MCP
-  const [mcpUrl, setMcpUrl] = useState('');
-  const [mcpBearerToken, setMcpBearerToken] = useState('');
-  const [mcpToolName, setMcpToolName] = useState('');
 
   // =========================================================================
   // 4. Collapsible Direct File / Fixture Import Drawer
@@ -288,53 +245,68 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     [],
   );
 
-  const detectedProvider = useMemo(() => inferImapProvider(emailAddress), [emailAddress]);
+  const catalogRef = useRef<HTMLInputElement>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const requestId = useRef(0);
+  const historyRequestId = useRef(0);
+  const [catalog, setCatalog] = useState<ConnectorDefinition[]>([]);
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [query, setQuery] = useState('');
+  const [status, setStatus] = useState('all');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [editor, setEditor] = useState<{ definition: ConnectorDefinition; existing?: IngestionConnectorDto } | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [runError, setRunError] = useState('');
 
   const loadConnectors = useCallback(async () => {
+    const id = ++requestId.current;
     setLoading(true);
     try {
-      const list = await api.listConnectors();
-      setConnectors(list);
-      setSelectedConnectorId((prev) => {
-        if (prev && list.some((c) => c.id === prev)) return prev;
-        return list[0]?.id || '';
-      });
+      const { connectors: list, catalog, oauth_defaults } = await api.getConnectorInventory();
+      if (id === requestId.current) {
+        setConnectors(list);
+        setCatalog(catalog);
+        setGoogleClientConfigured(Boolean(oauth_defaults?.google_client_id_configured));
+        setLoadError('');
+      }
       return list;
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Failed to load connectors');
-      return [] as IngestionConnectorDto[];
+      if (id === requestId.current) setLoadError(err instanceof Error ? err.message : 'Try again.');
+      return [];
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
-  }, [onNotify]);
+  }, []);
 
   useEffect(() => {
     void loadConnectors();
-    api
-      .getConnectorOAuthDefaults()
-      .then((defs) => setGoogleClientConfigured(Boolean(defs.google_client_id_configured)))
-      .catch(() => {});
   }, [loadConnectors, refreshSignal]);
 
   const loadRuns = useCallback(async (connectorId: string) => {
+    const id = ++historyRequestId.current;
+    setRunError('');
     if (!connectorId) {
       setRuns([]);
+      setRunsLoading(false);
       return;
     }
     setRunsLoading(true);
     try {
       const list = await api.listConnectorRuns(connectorId);
-      setRuns(list);
-    } catch {
-      setRuns([]);
+      if (id === historyRequestId.current) setRuns(list);
+    } catch (err) {
+      if (id === historyRequestId.current) {
+        setRuns([]);
+        setRunError(err instanceof Error ? err.message : 'Could not load history.');
+      }
     } finally {
-      setRunsLoading(false);
+      if (id === historyRequestId.current) setRunsLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadRuns(selectedConnectorId);
-  }, [selectedConnectorId, loadRuns]);
+  }, [selectedConnectorId, loadRuns, refreshSignal]);
 
   const closeAllModals = useCallback(() => {
     setShowM365Modal(false);
@@ -344,13 +316,12 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     setGmailWaitingPopup(false);
     setShowPlaudModal(false);
     setPlaudWaitingPopup(false);
-    setOtherModal(null);
-    setEditingConnector(null);
+    setEditor(null);
   }, []);
 
   // Dismiss any open modal cleanly on Escape
   useEffect(() => {
-    if (!showM365Modal && !showGmailModal && !showPlaudModal && !otherModal) return;
+    if (!showM365Modal && !showGmailModal && !showPlaudModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         closeAllModals();
@@ -358,7 +329,7 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showM365Modal, showGmailModal, showPlaudModal, otherModal, closeAllModals]);
+  }, [showM365Modal, showGmailModal, showPlaudModal, closeAllModals]);
 
   // Listen for OAuth popup callbacks (`brain_m365_oauth_complete`, `brain_gmail_oauth_complete`, `brain_plaud_oauth_complete`)
   useEffect(() => {
@@ -602,62 +573,37 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     setShowPlaudModal(true);
   };
 
-  const openOtherModal = (kind: Exclude<OtherModalKind, null>, existing?: IngestionConnectorDto) => {
+  const openConnector = (kind: string, existing?: IngestionConnectorDto) => {
     closeAllModals();
-    setEditingConnector(existing || null);
-    setConnEnabled(existing ? existing.enabled : true);
-    setEmailPassword('');
-    setMcpBearerToken('');
-
-    if (existing) {
-      const cfg = existing.config || {};
-      setConnName(existing.name);
-      setConnTopic(existing.topic_slug || 'imported-sources');
-      setEmailAddress(String(cfg.username || ''));
-      setCustomImapHost(String(cfg.host || ''));
-      setCustomImapPort(String(cfg.port || 993));
-      setCustomImapFolder(String(cfg.folder || 'INBOX'));
-      setCustomImapTls(cfg.tls !== false);
-      setUseMboxInstead(existing.connector_type === 'email_mbox');
-      setMboxPath(String(cfg.mbox_path || ''));
-      setMcpUrl(String(cfg.mcp_url || ''));
-      setMcpToolName(String(cfg.tool_name || ''));
-    } else {
-      setEmailAddress('');
-      setCustomImapHost('');
-      setCustomImapPort('993');
-      setCustomImapFolder('INBOX');
-      setCustomImapTls(true);
-      setUseMboxInstead(false);
-      setMboxPath('');
-      setMcpUrl('');
-      setMcpToolName('');
-      if (kind === 'email') {
-        setConnName('');
-        setConnTopic('email');
-      } else {
-        setConnName('External MCP Feed');
-        setConnTopic('mcp-sources');
-      }
-    }
-    setOtherModal(kind);
+    if (kind === 'email_m365') return openM365Modal(existing);
+    if (kind === 'email_gmail') return openGmailModal(existing);
+    if (kind === 'plaud') return openPlaudModal(existing);
+    openSettings(kind, existing);
   };
 
-  const handleEditConnector = (c: IngestionConnectorDto) => {
-    if (c.connector_type === 'email_m365') {
-      openM365Modal(c);
-    } else if (
-      c.connector_type === 'email_gmail' ||
-      (c.connector_type === 'email_imap' &&
-        String(c.config?.host || '').toLowerCase() === 'imap.gmail.com')
-    ) {
-      openGmailModal(c);
-    } else if (c.connector_type === 'plaud') {
-      openPlaudModal(c);
-    } else if (c.connector_type === 'mcp_source') {
-      openOtherModal('mcp', c);
-    } else {
-      openOtherModal('email', c);
+  const openSettings = (kind: string, existing?: IngestionConnectorDto) => {
+    const definition = catalog.find((item) => item.connector_type === kind) || {
+      connector_type: kind,
+      label: kind,
+      category: 'Integration',
+      description: 'Update this connector’s settings.',
+      default_topic: existing?.topic_slug || 'imported-sources',
+      mode: 'sync',
+      fields: [],
+    };
+    setEditor({ definition, existing });
+  };
+
+  const toggleEnabled = async (connector: IngestionConnectorDto) => {
+    setBusyId(connector.id);
+    try {
+      const updated = await api.updateConnector(connector.id, { enabled: !connector.enabled });
+      setConnectors((prev) => prev.map((c) => c.id === updated.id ? updated : c));
+      onDataMutated();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Could not change connector status.');
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -1023,80 +969,6 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     }
   };
 
-  const handleSaveOtherConnector = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!otherModal) return;
-
-    setSavingConnector(true);
-    try {
-      let connectorType = editingConnector?.connector_type || 'email_imap';
-      let resolvedName = connName.trim();
-      const cfg: Record<string, unknown> = {};
-
-      if (otherModal === 'email') {
-        if (useMboxInstead) {
-          connectorType = 'email_mbox';
-          if (mboxPath.trim()) cfg.mbox_path = mboxPath.trim();
-          if (!resolvedName) resolvedName = 'Local MBOX Archive';
-        } else {
-          connectorType = 'email_imap';
-          const email = emailAddress.trim();
-          if (!email) throw new Error('Please enter your email address.');
-          cfg.username = email;
-          // Auto-detect IMAP host on client & server when custom host is blank!
-          const host = customImapHost.trim() || detectedProvider?.host || '';
-          if (host) cfg.host = host;
-          cfg.port = Number(customImapPort) || 993;
-          cfg.folder = customImapFolder.trim() || 'INBOX';
-          cfg.tls = customImapTls;
-          if (emailPassword.trim() && emailPassword.trim() !== '***') {
-            cfg.password = emailPassword.trim();
-          }
-          if (!resolvedName) {
-            resolvedName = detectedProvider ? `${detectedProvider.label} (${email})` : email;
-          }
-        }
-      } else if (otherModal === 'mcp') {
-        connectorType = 'mcp_source';
-        if (!mcpUrl.trim()) throw new Error('Please enter the External MCP Server URL.');
-        if (!resolvedName) resolvedName = 'External MCP Server';
-        cfg.mcp_url = mcpUrl.trim();
-        if (mcpToolName.trim()) cfg.tool_name = mcpToolName.trim();
-        if (mcpBearerToken.trim() && mcpBearerToken.trim() !== '***') {
-          cfg.bearer_token = mcpBearerToken.trim();
-        }
-      }
-
-      if (editingConnector) {
-        await api.updateConnector(editingConnector.id, {
-          name: resolvedName,
-          topic_slug: connTopic.trim() || 'imported-sources',
-          config: cfg,
-          enabled: connEnabled,
-        });
-        onNotify('success', `Updated "${resolvedName}".`);
-      } else {
-        const created = await api.createConnector({
-          name: resolvedName,
-          connector_type: connectorType,
-          topic_slug: connTopic.trim() || 'imported-sources',
-          config: cfg,
-          enabled: connEnabled,
-        });
-        setSelectedConnectorId(created.id);
-        onNotify('success', `Connected "${created.name}".`);
-      }
-
-      closeAllModals();
-      await loadConnectors();
-      onDataMutated();
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Failed to save connector');
-    } finally {
-      setSavingConnector(false);
-    }
-  };
-
   const handleSyncNow = async (c: IngestionConnectorDto) => {
     setSyncingId(c.id);
     setSelectedConnectorId(c.id);
@@ -1112,6 +984,7 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
       await Promise.all([loadConnectors(), loadRuns(c.id)]);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Sync failed');
+      await Promise.all([loadConnectors(), loadRuns(c.id)]);
     } finally {
       setSyncingId(null);
     }
@@ -1131,13 +1004,18 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
   };
 
   const handleDeleteConnector = async (c: IngestionConnectorDto) => {
+    if (!window.confirm(`Remove “${c.name}” and its run history? Imported memories will be kept.`)) return;
+    setBusyId(c.id);
     try {
       await api.deleteConnector(c.id);
+      setSelectedConnectorId('');
       onNotify('info', `Removed "${c.name}".`);
       onDataMutated();
       await loadConnectors();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to delete connector');
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -1245,598 +1123,57 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     }
   };
 
-  const m365Connectors = useMemo(
-    () => connectors.filter((c) => c.connector_type === 'email_m365'),
-    [connectors],
-  );
-  const selectedConnector = useMemo(
-    () => connectors.find((c) => c.id === selectedConnectorId) || null,
-    [connectors, selectedConnectorId],
-  );
-
-  const renderStatusBadge = (status: string) => {
-    const norm = (status || 'idle').toLowerCase();
-    if (norm === 'connected' || norm === 'ok' || norm === 'completed') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-400/30">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />
-          {status}
-        </span>
-      );
-    }
-    if (norm === 'error' || norm === 'failed') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-400/30">
-          <span className="h-1.5 w-1.5 rounded-full bg-rose-500 dark:bg-rose-400" />
-          {status}
-        </span>
-      );
-    }
-    if (norm.includes('pending') || norm === 'running') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-400/30">
-          <span className="h-1.5 w-1.5 rounded-full bg-amber-500 dark:bg-amber-400" />
-          {status}
-        </span>
-      );
-    }
-    return <span className="ui-badge !text-[11px]">{status || 'idle'}</span>;
-  };
+  const attention = connectors.filter(needsAttention).length;
+  const enabled = connectors.filter((c) => c.enabled).length;
+  const filtered = connectors.filter((c) => {
+    const label = catalog.find((def) => def.connector_type === connectorKind(c))?.label;
+    const matches = [label, c.name, c.connector_type, c.topic_slug, c.config?.account_email, c.config?.username]
+      .some((value) => String(value || '').toLowerCase().includes(query.trim().toLowerCase()));
+    return matches && (status === 'all' || (status === 'enabled' && c.enabled) ||
+      (status === 'paused' && !c.enabled) || (status === 'attention' && needsAttention(c)));
+  });
+  const available = catalog.filter((def) => [def.label, def.category, def.description, def.connector_type]
+    .some((field) => field.toLowerCase().includes(catalogQuery.trim().toLowerCase())));
 
   return (
-    <div className="flex flex-col h-full overflow-hidden ui-canvas" data-testid="connectors-view">
-      {/* Main Scrollable Workspace */}
-      <div className="flex-1 overflow-y-auto p-4 lg:p-6">
-        <div className="max-w-7xl mx-auto space-y-6">
-          {/* 1. One-Click Account Connection Cards */}
-          <section className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                  Connect Your Accounts
-                </h2>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  Sign in directly with Microsoft 365, Gmail, iCloud/IMAP, Plaud Voice Notes, or MCP servers — no developer setup needed
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="new-connector-btn"
-                  onClick={() => openOtherModal('email')}
-                  className="ui-btn-secondary !text-xs"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Connect Any Email</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void loadConnectors()}
-                  className="ui-btn-secondary !px-2.5"
-                  title="Refresh accounts"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-3.5">
-              {/* Card 1: Microsoft 365 / Outlook (1-Click Sign-In, ZERO Azure ID!) */}
-              <div
-                data-testid="featured-card-m365"
-                onClick={() => openM365Modal()}
-                className="xl:col-span-4 ui-card ui-card-hover p-4 flex flex-col justify-between gap-3.5 border-blue-200 dark:border-blue-500/35 cursor-pointer"
-                style={{
-                  backgroundImage:
-                    'linear-gradient(135deg, rgba(0, 120, 212, 0.07) 0%, transparent 60%)',
-                }}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="inline-flex items-center gap-2.5">
-                      <div className="h-9 w-9 rounded-lg bg-white dark:bg-zinc-900 border border-[var(--border-subtle)] shadow-xs flex items-center justify-center shrink-0">
-                        <MicrosoftLogo className="h-4 w-4" />
-                      </div>
-                      <div>
-                        <div className="text-sm font-semibold text-[var(--text-primary)] leading-tight">
-                          Microsoft 365 / Outlook
-                        </div>
-                        <div className="text-[11px] font-medium text-blue-700 dark:text-blue-300">
-                          1-Click Microsoft Sign-In
-                        </div>
-                      </div>
-                    </div>
-                    <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-blue-50 text-blue-700 border border-blue-200 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-400/30">
-                      <Sparkles className="h-2.5 w-2.5" />
-                      Instant
-                    </span>
-                  </div>
-                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                    Sign in with any personal Outlook/Hotmail or work/school Microsoft 365 account in seconds.
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  {m365Connectors.length > 0 ? (
-                    <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 truncate">
-                      {m365Connectors.length} account{m365Connectors.length > 1 ? 's' : ''} connected
-                    </span>
-                  ) : (
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      No Azure ID required
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openM365Modal();
-                    }}
-                    className="ui-btn-primary !py-1.5 !px-3 !text-xs shrink-0"
-                  >
-                    <span>Connect Microsoft 365</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Card 2: Google Gmail */}
-              <div
-                data-testid="featured-card-gmail"
-                onClick={() => openGmailModal()}
-                className="xl:col-span-3 ui-card ui-card-hover p-4 flex flex-col justify-between gap-3 cursor-pointer"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2.5">
-                    <div className="h-9 w-9 rounded-lg bg-white dark:bg-zinc-900 border border-[var(--border-subtle)] shadow-xs flex items-center justify-center shrink-0">
-                      <GoogleLogo className="h-4 w-4" />
-                    </div>
-                    <div>
-                      <div className="text-sm font-semibold text-[var(--text-primary)] leading-tight">
-                        Google Gmail
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)]">
-                        Email + App Password or OAuth
-                      </div>
-                    </div>
-                  </div>
-                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                    Connect your Gmail inbox in two quick fields or via Google OAuth 2.0.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openGmailModal();
-                  }}
-                  className="ui-btn-secondary w-full !py-1.5 !text-xs"
-                >
-                  <GoogleLogo className="h-3.5 w-3.5" />
-                  <span>Connect Gmail</span>
-                </button>
-              </div>
-
-              {/* Card 3: Any Email (iCloud, Yahoo, Fastmail, IMAP) */}
-              <div
-                data-testid="featured-card-imap"
-                onClick={() => openOtherModal('email')}
-                className="xl:col-span-2 ui-card ui-card-hover p-4 flex flex-col justify-between gap-3 cursor-pointer"
-              >
-                <div className="space-y-2">
-                  <div className="h-8 w-8 rounded-lg bg-sky-50 dark:bg-sky-500/15 border border-sky-200 dark:border-sky-400/30 flex items-center justify-center text-sky-600 dark:text-sky-300">
-                    <Mail className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--text-primary)]">
-                      Any Email
-                    </div>
-                    <p className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
-                      iCloud, Yahoo, Fastmail, or custom IMAP.
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openOtherModal('email');
-                  }}
-                  className="ui-btn-secondary w-full !py-1.5 !text-xs"
-                >
-                  <span>Connect Email</span>
-                </button>
-              </div>
-
-              {/* Card 4: Plaud Voice Notes (MCP) + External MCP stacked / side-by-side */}
-              <div
-                data-testid="featured-card-plaud"
-                onClick={() => openPlaudModal()}
-                className="xl:col-span-3 ui-card ui-card-hover p-4 flex flex-col justify-between gap-3 cursor-pointer"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="inline-flex items-center gap-2">
-                      <div className="h-8 w-8 rounded-lg bg-fuchsia-50 dark:bg-fuchsia-500/15 border border-fuchsia-200 dark:border-fuchsia-400/30 flex items-center justify-center text-fuchsia-600 dark:text-fuchsia-300">
-                        <Mic className="h-4 w-4" />
-                      </div>
-                      <div>
-                        <div className="text-sm font-semibold text-[var(--text-primary)] leading-tight">
-                          Plaud MCP &amp; Servers
-                        </div>
-                        <div className="text-[11px] text-[var(--text-muted)]">
-                          1-Click Plaud MCP OAuth
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                    Sign in to Plaud over official MCP (<code className="font-mono text-[11px]">mcp.plaud.ai</code>) or link custom MCP servers.
-                  </p>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openPlaudModal();
-                    }}
-                    className="ui-btn-secondary !py-1.5 !px-2 !text-xs"
-                  >
-                    <Mic className="h-3.5 w-3.5" />
-                    <span>Plaud MCP</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="featured-card-mcp"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openOtherModal('mcp');
-                    }}
-                    className="ui-btn-secondary !py-1.5 !px-2 !text-xs"
-                  >
-                    <Server className="h-3.5 w-3.5" />
-                    <span>MCP Server</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          {/* 2. Connected Accounts & Sync Run History */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Left: Connected Accounts */}
-            <section className="lg:col-span-7 ui-card p-5 space-y-4">
-              <div>
-                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Connected Accounts ({connectors.length})
-                </h2>
-                <p className="text-xs text-[var(--text-muted)]">
-                  Click any account to inspect recent sync runs or pull new messages immediately
-                </p>
-              </div>
-
-              {loading && connectors.length === 0 ? (
-                <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] py-8 justify-center">
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-                  <span>Loading connected accounts...</span>
-                </div>
-              ) : connectors.length === 0 ? (
-                <div className="ui-subtle p-6 text-center space-y-3">
-                  <div className="mx-auto h-10 w-10 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--accent)]">
-                    <Mail className="h-5 w-5" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-medium text-[var(--text-primary)]">
-                      No accounts connected yet
-                    </div>
-                    <p className="text-xs text-[var(--text-secondary)] mt-1 max-w-md mx-auto">
-                      Click <strong>Connect Microsoft 365</strong> or <strong>Connect Gmail</strong> above to link your inbox in seconds.
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {connectors.map((c) => {
-                    const active = c.id === selectedConnectorId;
-                    const cfg = c.config || {};
-                    const accountEmail =
-                      typeof cfg.account_email === 'string' && cfg.account_email.trim()
-                        ? cfg.account_email.trim()
-                        : typeof cfg.username === 'string' && cfg.username.includes('@')
-                          ? cfg.username.trim()
-                          : null;
-                    const accountName =
-                      typeof cfg.account_name === 'string' && cfg.account_name.trim()
-                        ? cfg.account_name.trim()
-                        : null;
-                    const isM365 = c.connector_type === 'email_m365';
-                    const isGmail =
-                      c.connector_type === 'email_gmail' ||
-                      String(cfg.host || '').toLowerCase() === 'imap.gmail.com';
-                    const isPlaud = c.connector_type === 'plaud';
-
-                    const visibleConfig = Object.entries(cfg).filter(
-                      ([k, v]) =>
-                        v !== '' &&
-                        v !== null &&
-                        k !== 'account_email' &&
-                        k !== 'account_name' &&
-                        k !== 'username' &&
-                        !HIDDEN_CONFIG_DISPLAY_KEYS.has(k) &&
-                        !SECRET_KEYS.has(k),
-                    );
-
-                    return (
-                      <div
-                        key={c.id}
-                        onClick={() => setSelectedConnectorId(c.id)}
-                        className={`rounded-xl border p-4 space-y-3 cursor-pointer transition-all ${
-                          active
-                            ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] shadow-xs'
-                            : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]'
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              {isM365 && <MicrosoftLogo className="h-3.5 w-3.5 shrink-0" />}
-                              {!isM365 && isGmail && <GoogleLogo className="h-3.5 w-3.5 shrink-0" />}
-                              {isPlaud && (
-                                <Mic className="h-3.5 w-3.5 text-fuchsia-600 dark:text-fuchsia-400 shrink-0" />
-                              )}
-                              <span className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                                {c.name}
-                              </span>
-                              <span className="ui-badge !text-[11px]">
-                                {CONNECTOR_TYPE_LABELS[c.connector_type] || c.connector_type}
-                              </span>
-                              {renderStatusBadge(c.last_status)}
-                              {!c.enabled && (
-                                <span className="ui-badge !text-[11px] opacity-75">Paused</span>
-                              )}
-                            </div>
-
-                            {accountEmail && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-500/14 dark:text-emerald-200 dark:border-emerald-400/30">
-                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                                  <span>{accountEmail}</span>
-                                  {accountName && accountName !== accountEmail && (
-                                    <span className="text-emerald-600/80 dark:text-emerald-300/75">
-                                      ({accountName})
-                                    </span>
-                                  )}
-                                </span>
-                              </div>
-                            )}
-
-                            <div className="text-xs text-[var(--text-secondary)] flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                              <span>
-                                Topic:{' '}
-                                <code className="font-mono text-[11px] text-[var(--text-primary)]">
-                                  {c.topic_slug}
-                                </code>
-                              </span>
-                              <span>·</span>
-                              <span>
-                                <strong className="font-semibold text-[var(--text-primary)]">
-                                  {c.items_ingested}
-                                </strong>{' '}
-                                items synced
-                              </span>
-                              {c.last_sync_at && (
-                                <>
-                                  <span>·</span>
-                                  <span>Last sync {formatRelativeTime(c.last_sync_at)}</span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            {(isM365 || isGmail || isPlaud) && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (isM365) {
-                                    openM365Modal(c);
-                                  } else if (isPlaud) {
-                                    openPlaudModal(c);
-                                  } else {
-                                    openGmailModal(c);
-                                  }
-                                }}
-                                className="ui-btn-secondary !py-1.5 !px-2.5 !text-xs"
-                                title={
-                                  isM365
-                                    ? 'Reconnect Microsoft 365 account'
-                                    : isPlaud
-                                      ? 'Reconnect Plaud MCP account'
-                                      : 'Reconnect Google Gmail account'
-                                }
-                              >
-                                <KeyRound className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                                <span>Re-authenticate</span>
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={syncingId === c.id}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleSyncNow(c);
-                              }}
-                              className="ui-btn-primary !py-1.5 !px-3 !text-xs"
-                            >
-                              {syncingId === c.id ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Play className="h-3.5 w-3.5" />
-                              )}
-                              <span>Sync Now</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleEditConnector(c);
-                              }}
-                              className="ui-btn-ghost !p-1.5"
-                              title="Edit account settings"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleDeleteConnector(c);
-                              }}
-                              className="ui-btn-ghost !p-1.5 hover:!text-[var(--danger)]"
-                              title="Remove account"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-
-                        {visibleConfig.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5 pt-0.5">
-                            {visibleConfig.map(([k, v]) => (
-                              <span
-                                key={k}
-                                className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[var(--text-secondary)]"
-                              >
-                                {k}={typeof v === 'string' ? v : JSON.stringify(v)}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {c.last_error && (
-                          <div className="rounded-lg bg-[var(--danger-soft)] border border-[var(--danger-border)] px-3 py-2 text-xs text-[var(--danger)] flex items-start gap-2">
-                            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                            <span className="break-words">{c.last_error}</span>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-
-            {/* Right: Sync Run History */}
-            <section className="lg:col-span-5 ui-card p-5 space-y-4 flex flex-col">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <History className="h-4 w-4 text-[var(--accent)]" />
-                  <div>
-                    <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                      Sync History
-                    </h2>
-                    <p className="text-xs text-[var(--text-muted)]">
-                      {selectedConnector
-                        ? `Recent sync runs for ${selectedConnector.name}`
-                        : 'Select an account to view sync runs'}
-                    </p>
-                  </div>
-                </div>
-                {selectedConnectorId && (
-                  <button
-                    type="button"
-                    onClick={() => void loadRuns(selectedConnectorId)}
-                    className="ui-btn-ghost !p-1.5"
-                    title="Refresh history"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${runsLoading ? 'animate-spin' : ''}`} />
-                  </button>
-                )}
-              </div>
-
-              {!selectedConnectorId ? (
-                <div className="ui-subtle p-6 text-center text-xs text-[var(--text-muted)]">
-                  Select a connected account on the left to view its sync history.
-                </div>
-              ) : runsLoading ? (
-                <div className="flex items-center justify-center gap-2 text-xs text-[var(--text-muted)] py-8">
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-                  <span>Loading sync runs...</span>
-                </div>
-              ) : runs.length === 0 ? (
-                <div className="ui-subtle p-6 text-center text-xs text-[var(--text-muted)]">
-                  No sync runs yet. Click <strong>Sync Now</strong> to import messages.
-                </div>
-              ) : (
-                <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
-                  {runs.map((r) => (
-                    <div key={r.id} className="ui-subtle p-3.5 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        {renderStatusBadge(r.status)}
-                        <span className="text-[11px] text-[var(--text-muted)]">
-                          {formatDateTime(r.started_at)}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-1.5 text-center">
-                        <div className="rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2 py-1">
-                          <div className="text-xs font-semibold text-[var(--text-primary)]">
-                            {r.items_processed}
-                          </div>
-                          <div className="text-[10px] text-[var(--text-muted)]">Checked</div>
-                        </div>
-                        <div className="rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2 py-1">
-                          <div className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                            {r.memories_created}
-                          </div>
-                          <div className="text-[10px] text-[var(--text-muted)]">Imported</div>
-                        </div>
-                        <div className="rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2 py-1">
-                          <div className="text-xs font-semibold text-[var(--text-secondary)]">
-                            {r.memories_skipped}
-                          </div>
-                          <div className="text-[10px] text-[var(--text-muted)]">Skipped</div>
-                        </div>
-                        <div className="rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2 py-1">
-                          <div className="text-xs font-semibold text-[var(--accent)]">
-                            {r.nodes_created}
-                          </div>
-                          <div className="text-[10px] text-[var(--text-muted)]">Graph Nodes</div>
-                        </div>
-                      </div>
-                      {r.error && (
-                        <div className="text-xs text-[var(--danger)] break-words">{r.error}</div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
+    <div className="ui-canvas h-full overflow-y-auto" data-testid="connectors-view" ref={viewRef}>
+      <header className="page-heading">
+        <div>
+          <h1>Connectors</h1>
+          <p className="text-[13px] text-[var(--text-secondary)]">
+            {connectors.length ? `${enabled} enabled · ${connectors.length - enabled} paused`
+              : 'Bring data from your tools into shared memory.'}
+            {attention > 0 && <span className="text-[var(--warning)]"> · {attention} {attention === 1 ? 'needs' : 'need'} attention</span>}
+          </p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <button type="button" className="ui-btn-secondary !px-2.5" title="Refresh connectors" aria-label="Refresh connectors"
+            onClick={() => { void loadConnectors(); void loadRuns(selectedConnectorId); }}>
+            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+          </button>
+          <button type="button" className="ui-btn-secondary" aria-expanded={showDirectIngest} data-testid="toggle-direct-ingest"
+            onClick={() => setShowDirectIngest((show) => !show)}>
+            <Upload size={15} /> Import data
+          </button>
+          <button type="button" disabled={!catalog.length} className="ui-btn-primary" data-testid="new-connector-btn" onClick={() => {
+            setCatalogQuery('');
+            catalogRef.current?.scrollIntoView({ block: 'start' });
+            catalogRef.current?.focus({ preventScroll: true });
+          }}>
+            <Plus size={16} /> Add connector
+          </button>
+        </div>
+      </header>
+      <div className="page-body space-y-6">
+        {loadError && (
+          <div role="alert" className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] p-4 text-[var(--danger)]">
+            Could not refresh connectors. {loadError}
           </div>
-
-          {/* 3. Collapsible Direct File & Archive Import Drawer */}
+        )}
+        {showDirectIngest && (
           <section className="ui-card overflow-hidden">
-            <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-              <button
-                type="button"
-                data-testid="toggle-direct-ingest"
-                onClick={() => setShowDirectIngest((v) => !v)}
-                className="flex items-center gap-3 text-left cursor-pointer"
-              >
-                <div className="h-8 w-8 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--accent)]">
-                  <Upload className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="text-sm font-semibold text-[var(--text-primary)]">
-                    Import Local Email Archive or Transcript File
-                  </div>
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    Upload <code className="font-mono text-[11px]">.mbox</code>,{' '}
-                    <code className="font-mono text-[11px]">.eml</code>, Plaud JSON transcripts, or MCP JSON exports directly
-                  </div>
-                </div>
-              </button>
-
+            <div className="px-5 py-4 flex flex-wrap gap-3 items-center justify-between">
+              <h2 className="font-semibold">One-time import</h2>
               <div className="flex flex-wrap items-center gap-2">
                 {(
                   [
@@ -1855,7 +1192,6 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                       onClick={() => {
                         setIngestTab(t.id);
                         setIngestResult(null);
-                        setShowDirectIngest(true);
                       }}
                       className={
                         active
@@ -1874,17 +1210,12 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                   className="ui-btn-ghost !p-1.5"
                   aria-label="Toggle file import drawer"
                 >
-                  {showDirectIngest ? (
-                    <ChevronUp className="h-4 w-4" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4" />
-                  )}
+                  <ChevronUp className="h-4 w-4" />
                 </button>
               </div>
             </div>
 
-            {showDirectIngest && (
-              <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 p-5 space-y-4">
+            <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 p-5 space-y-4">
                 <form onSubmit={handleDirectIngest} className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                     <div className="sm:col-span-2">
@@ -2020,6 +1351,14 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                     </div>
                   )}
 
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    {ingestTab === 'email'
+                      ? 'This import saves original attachments with each message. Limit 16 files and 64 MiB combined per message.'
+                      : ingestTab === 'mcp' && mcpFetchLive
+                      ? 'A one-time live fetch skips binary files. To keep originals, enable attachment retention on a saved connector.'
+                      : <>Submitted files are saved with the memory. Each <code>attachments</code> entry needs
+                        {' '}<code>name</code> and <code>content_base64</code>. Limit 16 files and 64 MiB combined per record.</>}
+                  </p>
                   <div className="flex items-center justify-end">
                     <button
                       type="submit"
@@ -2049,11 +1388,210 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                     </div>
                   </div>
                 )}
+            </div>
+          </section>
+        )}
+        {loading && !connectors.length && !catalog.length && (
+          <p className="flex gap-2 items-center text-[var(--text-secondary)]"><Loader2 size={16} className="animate-spin" /> Loading connectors…</p>
+        )}
+        {connectors.length > 0 && (
+          <section className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-semibold text-[15px]">
+                Your connectors <span className="ml-1 font-normal text-[var(--text-muted)]">{filtered.length}</span>
+              </h2>
+              <div className="flex flex-wrap gap-2 items-center">
+                <label className="relative min-w-0 flex-1">
+                  <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+                  <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
+                    aria-label="Search connectors" placeholder="Search connectors" className="ui-input !pl-9 !text-[13px]" />
+                </label>
+                <select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Filter connector status" className="ui-select !w-auto !text-[13px]">
+                  <option value="all">All statuses</option>
+                  <option value="enabled">Enabled</option>
+                  <option value="paused">Paused</option>
+                  <option value="attention">Needs attention</option>
+                </select>
               </div>
+            </div>
+            <div className="ui-card overflow-hidden divide-y divide-[var(--border-subtle)]">
+              {!filtered.length && (
+                <div className="flex items-center justify-center gap-3 py-6 text-[var(--text-secondary)]">
+                  No matches
+                  <button className="ui-btn-secondary" onClick={() => { setQuery(''); setStatus('all'); }}>Clear filters</button>
+                </div>
+              )}
+              {filtered.map((c) => {
+                const kind = connectorKind(c);
+                const definition = catalog.find((def) => def.connector_type === kind);
+                const push = kind === 'custom' || definition?.mode === 'push';
+                const current = c.id === selectedConnectorId;
+                const countLabel = c.items_ingested === 1 ? 'item' : 'items';
+                const account = String(c.config?.account_email || c.config?.username || '');
+                const provider = kind === 'custom' ? c.connector_type : definition?.label || c.connector_type;
+                const reauth = kind === 'email_m365' ? 'Microsoft 365' : kind === 'email_gmail' ? 'Google Gmail' : kind === 'plaud' ? 'Plaud MCP' : null;
+                const status = syncingId === c.id ? 'running' : !c.enabled ? 'paused' : c.last_error ? 'error' : c.last_status || 'idle';
+                return (
+                  <div key={c.id} data-testid="connector-row" className="min-w-0">
+                    <div className={`flex items-center gap-2 pr-3 sm:pr-4 ${current ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-subtle)]'}`}>
+                      <button className="cursor-pointer py-3.5 pl-3 sm:pl-4 flex-1 min-w-0 flex gap-3 items-center text-left"
+                        aria-expanded={current} onClick={() => setSelectedConnectorId(current ? '' : c.id)}>
+                        <ChevronRight size={15} className={`shrink-0 text-[var(--text-muted)] transition-transform ${current ? 'rotate-90' : ''}`} />
+                        <ConnectorIcon kind={kind} />
+                        <span className="flex-1 min-w-0">
+                          <span className="font-medium text-[14px] block truncate" title={c.name}>{c.name}</span>
+                          <span className="block text-xs mt-1 text-[var(--text-secondary)] truncate">
+                            {provider} · {account && !c.name.includes(account) ? account : c.topic_slug}
+                          </span>
+                          <span className="sm:hidden"><RunStatus status={status} /></span>
+                        </span>
+                        <span className="hidden sm:inline-block w-24"><RunStatus status={status} /></span>
+                        <span className="hidden lg:block w-24 text-[13px] tabular-nums">
+                          {c.items_ingested.toLocaleString()} <span className="text-xs text-[var(--text-secondary)]">{countLabel}</span>
+                        </span>
+                        <span title={c.last_sync_at ? formatDateTime(c.last_sync_at) : undefined}
+                          className="hidden xl:block w-32 text-xs text-[var(--text-secondary)]">
+                          {c.last_sync_at ? formatRelativeTime(c.last_sync_at) : push ? 'No deliveries' : 'Never synced'}
+                        </span>
+                      </button>
+                      <div className="flex items-center gap-1 sm:w-[158px] sm:justify-end">
+                        {reauth && (
+                          <button type="button" className="ui-btn-ghost !p-2" title={`Reconnect ${reauth} account`} aria-label={`Reconnect ${reauth} account`}
+                            onClick={() => openConnector(kind, c)}>
+                            <KeyRound size={15} /><span className="sr-only">Re-authenticate</span>
+                          </button>
+                        )}
+                        <button type="button" className="ui-btn-ghost !p-2" title="Edit connector" aria-label={`Edit ${c.name}`}
+                          onClick={() => openSettings(kind === 'custom' ? kind : c.connector_type, c)}>
+                          <Pencil size={15} />
+                        </button>
+                        {push ? (
+                          <button className="ui-btn-secondary !p-2 sm:w-20 sm:!px-3" aria-label="View incoming records" title="View incoming records"
+                            onClick={() => setSelectedConnectorId(current ? '' : c.id)}>
+                            <Braces size={15} /> <span className="hidden sm:inline">Input</span>
+                          </button>
+                        ) : (
+                          <button className="ui-btn-secondary !p-2 sm:w-20 sm:!px-3" disabled={!!syncingId} title="Sync now" aria-label={`Sync ${c.name}`}
+                            onClick={() => void handleSyncNow(c)}>
+                            <RefreshCw size={14} className={syncingId === c.id ? 'animate-spin' : ''} /> <span className="hidden sm:inline">Sync</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {current && (
+                      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] p-4 sm:p-5 border-t ui-divider">
+                        <div className="min-w-0 space-y-4">
+                          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-5 gap-y-2 text-[13px] break-words [&_dt]:text-[var(--text-secondary)]">
+                            <dt>Topic</dt><dd>{c.topic_slug}</dd>
+                            <dt>Imported</dt><dd>{c.items_ingested.toLocaleString()} {countLabel}</dd>
+                            {definition?.fields.some(field => field.key === 'retain_attachments') && <>
+                              <dt>Original attachments</dt>
+                              <dd>{c.config?.retain_attachments === true ? 'Kept with memories' : 'Off · Edit to enable'}</dd>
+                            </>}
+                            <dt>Last run</dt><dd>{c.last_sync_at ? formatDateTime(c.last_sync_at) : 'Never'}</dd>
+                            <dt>{push ? 'Input' : 'Automatic sync'}</dt><dd>{c.enabled ? 'Enabled' : 'Paused'}</dd>
+                          </dl>
+                          {c.last_error && (
+                            <p className="text-xs text-[var(--danger)] break-words">{c.last_error}</p>
+                          )}
+                          <div className="flex gap-2 flex-wrap">
+                            <button className="ui-btn-secondary" disabled={busyId === c.id} onClick={() => void toggleEnabled(c)}>
+                              {c.enabled ? <Pause size={14} /> : <Play size={14} />}{c.enabled ? 'Pause' : 'Resume'} {push ? 'input' : 'auto-sync'}
+                            </button>
+                            <button className="ui-btn-danger" disabled={busyId === c.id} onClick={() => void handleDeleteConnector(c)}>
+                              <Trash2 size={14} />Remove
+                            </button>
+                          </div>
+                          {push && <IncomingRecords connector={c} onRun={() => { void loadConnectors(); void loadRuns(c.id); onDataMutated(); }} />}
+                        </div>
+                        <section className="min-w-0">
+                          <div className="flex gap-2 items-center justify-between">
+                            <h3 className="text-[13px] font-semibold flex gap-2 items-center"><History size={15} />Run history</h3>
+                            <button className="ui-btn-ghost !p-1.5" aria-label="Refresh run history" onClick={() => void loadRuns(c.id)}>
+                              <RefreshCw size={14} className={runsLoading ? 'animate-spin' : ''} />
+                            </button>
+                          </div>
+                          <div className="max-h-72 overflow-auto divide-y divide-[var(--border-subtle)]">
+                            {runError && <p className="text-[var(--danger)] py-2 text-xs">{runError}</p>}
+                            {!runError && !runsLoading && !runs.length && (
+                              <p className="text-xs text-[var(--text-secondary)] py-2">{push ? 'No deliveries yet. Send JSON to start.' : 'No runs yet. Select Sync to start.'}</p>
+                            )}
+                            {runs.filter((run) => run.connector_id === c.id).map((r) => (
+                              <div key={r.id} className="py-3 text-xs space-y-1.5">
+                                <div className="flex justify-between items-center flex-wrap gap-1">
+                                  <RunStatus status={r.status} />
+                                  <span className="text-[var(--text-secondary)]">{formatDateTime(r.started_at)}</span>
+                                </div>
+                                <p className="text-[var(--text-secondary)] tabular-nums">
+                                  {r.items_processed} checked · {r.memories_created} imported · {r.memories_skipped} skipped · {r.nodes_created} {r.nodes_created === 1 ? 'node' : 'nodes'} · {r.edges_created} {r.edges_created === 1 ? 'edge' : 'edges'}
+                                </p>
+                                {r.error && <p className="text-[var(--danger)] break-words">{r.error}</p>}
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {catalog.length > 0 && (
+          <section className="space-y-3">
+            <div className="flex gap-3 flex-wrap items-center justify-between">
+              <h2 className="font-semibold text-[15px]">{connectors.length ? 'Connector catalog' : 'Choose a connector'}</h2>
+              <label className="relative min-w-0">
+                <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+                <input ref={catalogRef} type="search" value={catalogQuery} onChange={(e) => setCatalogQuery(e.target.value)}
+                  className="ui-input !pl-9 !text-[13px] scroll-mt-6" placeholder="Search catalog" aria-label="Search catalog" />
+              </label>
+            </div>
+            <div className="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))]">
+              {available.map((def) => (
+                <button key={def.connector_type} type="button"
+                  data-testid={`catalog-${def.connector_type}`}
+                  aria-label={`Connect ${def.label}`}
+                  onClick={() => openConnector(def.connector_type)}
+                  className="ui-card ui-card-hover cursor-pointer p-4 text-left flex flex-col gap-3 hover:!border-[var(--accent-border)]">
+                  <span className="flex items-center w-full gap-3">
+                    <ConnectorIcon kind={def.connector_type} />
+                    <span className="min-w-0">
+                      <span className="block text-sm font-semibold">{def.label}</span>
+                      <span className="block text-xs text-[var(--text-muted)]">{def.category}</span>
+                    </span>
+                    <Plus size={16} className="ml-auto shrink-0 text-[var(--text-muted)]" />
+                  </span>
+                  <span className="text-[13px] text-[var(--text-secondary)]">{def.description}</span>
+                </button>
+              ))}
+            </div>
+            {!available.length && (
+              <p className="text-[var(--text-secondary)]">No matching connector. <button className="ui-btn-secondary" onClick={() => setCatalogQuery('')}>Show all</button></p>
             )}
           </section>
-        </div>
+        )}
+        {!loading && !loadError && !catalog.length && (
+          <p className="text-[var(--text-secondary)]">The connected server has no connector catalog. Update Brain to add connectors.</p>
+        )}
       </div>
+
+      {editor && (
+        <ConnectorEditor {...editor} onClose={() => setEditor(null)} onSave={(saved) => {
+          setEditor(null);
+          setQuery('');
+          setStatus('all');
+          setSelectedConnectorId(saved.id);
+          setConnectors((prev) => editor.existing
+            ? prev.map((c) => c.id === saved.id ? saved : c)
+            : [saved, ...prev.filter((c) => c.id !== saved.id)]);
+          onNotify('success', `Saved ${saved.name}.`);
+          onDataMutated();
+          if (!editor.existing) viewRef.current?.scrollTo({ top: 0 });
+        }} />
+      )}
 
       {/* =====================================================================
           MODAL 1: Zero-Azure-ID Microsoft 365 Sign-In Dialog
@@ -2975,253 +2513,6 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
         </div>
       )}
 
-      {/* =====================================================================
-          MODAL 4: Standard Email (Auto-IMAP) or External MCP
-         ===================================================================== */}
-      {otherModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-xs"
-          onClick={closeAllModals}
-        >
-          <form
-            onSubmit={handleSaveOtherConnector}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md max-h-[92vh] overflow-y-auto ui-card shadow-[var(--shadow-float)] flex flex-col"
-          >
-            <div className="px-6 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3">
-              <div>
-                <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                  {editingConnector
-                    ? `Edit ${editingConnector.name}`
-                    : otherModal === 'email'
-                      ? 'Connect Any Email'
-                      : 'Connect External MCP Server'}
-                </h2>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  {otherModal === 'email'
-                    ? 'Auto-detects Outlook, iCloud, Yahoo, Fastmail, or custom IMAP'
-                    : 'Pull live resources or tools from an external HTTP MCP endpoint'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={closeAllModals}
-                className="ui-btn-ghost !p-1.5"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="p-6 space-y-4">
-              {otherModal === 'email' && (
-                <>
-                  {!useMboxInstead && (
-                    <>
-                      <div>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <label className="text-xs font-medium text-[var(--text-secondary)]">
-                            Email Address
-                          </label>
-                          {detectedProvider && (
-                            <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                              Auto-detected: {detectedProvider.label}
-                            </span>
-                          )}
-                        </div>
-                        <input
-                          type="email"
-                          required
-                          value={emailAddress}
-                          onChange={(e) => setEmailAddress(e.target.value)}
-                          placeholder="you@icloud.com, you@fastmail.com, you@domain.com"
-                          className="ui-input"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="ui-label">
-                          {editingConnector ? 'Password (leave blank to keep)' : 'Password / App Password'}
-                        </label>
-                        <input
-                          type="password"
-                          required={!editingConnector}
-                          value={emailPassword}
-                          onChange={(e) => setEmailPassword(e.target.value)}
-                          placeholder="••••••••••••"
-                          className="ui-input"
-                        />
-                      </div>
-                    </>
-                  )}
-
-                  <details className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-xs">
-                    <summary className="cursor-pointer font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] select-none">
-                      Custom IMAP Server or Local MBOX File (Optional)
-                    </summary>
-                    <div className="pt-3 pb-1 space-y-3 border-t border-[var(--border-subtle)] mt-2.5">
-                      <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={useMboxInstead}
-                          disabled={Boolean(editingConnector)}
-                          onChange={(e) => setUseMboxInstead(e.target.checked)}
-                          className="rounded accent-[var(--accent)]"
-                        />
-                        <span>Use local server MBOX file instead of IMAP</span>
-                      </label>
-
-                      {useMboxInstead ? (
-                        <div>
-                          <label className="ui-label">Server MBOX Path</label>
-                          <input
-                            type="text"
-                            value={mboxPath}
-                            onChange={(e) => setMboxPath(e.target.value)}
-                            placeholder="/data/mail/archive.mbox"
-                            className="ui-input font-mono !text-xs"
-                          />
-                        </div>
-                      ) : (
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <div className="col-span-2">
-                            <label className="ui-label">IMAP Server Host</label>
-                            <input
-                              type="text"
-                              value={customImapHost}
-                              onChange={(e) => setCustomImapHost(e.target.value)}
-                              placeholder={
-                                detectedProvider?.host || 'Auto-detected from email domain'
-                              }
-                              className="ui-input !text-xs"
-                            />
-                          </div>
-                          <div>
-                            <label className="ui-label">Port</label>
-                            <input
-                              type="number"
-                              value={customImapPort}
-                              onChange={(e) => setCustomImapPort(e.target.value)}
-                              placeholder="993"
-                              className="ui-input !text-xs"
-                            />
-                          </div>
-                          <div>
-                            <label className="ui-label">Folder</label>
-                            <input
-                              type="text"
-                              value={customImapFolder}
-                              onChange={(e) => setCustomImapFolder(e.target.value)}
-                              placeholder="INBOX"
-                              className="ui-input !text-xs"
-                            />
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <div>
-                          <label className="ui-label">Account Label</label>
-                          <input
-                            type="text"
-                            value={connName}
-                            onChange={(e) => setConnName(e.target.value)}
-                            placeholder="Optional label"
-                            className="ui-input !text-xs"
-                          />
-                        </div>
-                        <div>
-                          <label className="ui-label">Memory Topic</label>
-                          <input
-                            type="text"
-                            value={connTopic}
-                            onChange={(e) => setConnTopic(e.target.value)}
-                            placeholder="email"
-                            className="ui-input font-mono !text-xs"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  </details>
-                </>
-              )}
-
-              {otherModal === 'mcp' && (
-                <>
-                  <div>
-                    <label className="ui-label">External MCP Server URL</label>
-                    <input
-                      type="url"
-                      required
-                      value={mcpUrl}
-                      onChange={(e) => setMcpUrl(e.target.value)}
-                      placeholder="https://mcp.example.com/mcp"
-                      className="ui-input"
-                    />
-                  </div>
-                  <div>
-                    <label className="ui-label">
-                      {editingConnector
-                        ? 'Bearer Token (leave blank to keep)'
-                        : 'Bearer Token (optional)'}
-                    </label>
-                    <input
-                      type="password"
-                      value={mcpBearerToken}
-                      onChange={(e) => setMcpBearerToken(e.target.value)}
-                      placeholder="Optional auth token"
-                      className="ui-input"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="ui-label">Connection Name</label>
-                      <input
-                        type="text"
-                        value={connName}
-                        onChange={(e) => setConnName(e.target.value)}
-                        placeholder="External MCP Feed"
-                        className="ui-input"
-                      />
-                    </div>
-                    <div>
-                      <label className="ui-label">Tool Name (optional)</label>
-                      <input
-                        type="text"
-                        value={mcpToolName}
-                        onChange={(e) => setMcpToolName(e.target.value)}
-                        placeholder="list_items"
-                        className="ui-input"
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {editingConnector && (
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={connEnabled}
-                    onChange={(e) => setConnEnabled(e.target.checked)}
-                    className="rounded accent-[var(--accent)]"
-                  />
-                  <span>Automatic sync enabled</span>
-                </label>
-              )}
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button type="button" onClick={closeAllModals} className="ui-btn-ghost">
-                  Cancel
-                </button>
-                <button type="submit" disabled={savingConnector} className="ui-btn-primary">
-                  {savingConnector && <Loader2 className="h-4 w-4 animate-spin" />}
-                  <span>{editingConnector ? 'Save Changes' : 'Connect'}</span>
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
-      )}
     </div>
   );
 }

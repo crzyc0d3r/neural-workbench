@@ -154,10 +154,10 @@ const AGENTS_META = [
   },
   {
     id: 'cline',
-    name: 'Cline (VS Code / Cursor)',
+    name: 'Cline',
     type: 'local',
     defaultTransport: 'stdio',
-    summary: 'MCP stdio config (cline_mcp_settings.json in VS Code / Cursor globalStorage)',
+    summary: 'MCP stdio config (Cline or VS Code / Cursor globalStorage) + Skill',
   },
   {
     id: 'continue',
@@ -203,6 +203,7 @@ function parseCli(argv) {
     apiKey: process.env.BRAIN_API_KEY || '',
     transport: null, // 'http' | 'stdio' | null (use agent default)
     apply: false,
+    refresh: false,
     dryRun: true,
     explicitAgent: false,
     installCli: false,
@@ -239,6 +240,8 @@ function parseCli(argv) {
       opts.transport = argv[++i];
     } else if (arg.startsWith('--transport=')) {
       opts.transport = arg.slice('--transport='.length);
+    } else if (arg === '--refresh') {
+      opts.refresh = true;
     } else if (arg === '--install-cli') {
       opts.installCli = true;
     } else if (arg === '--upgrade-cli') {
@@ -269,6 +272,12 @@ function parseCli(argv) {
   }
 
   const schedActions = [opts.installScheduler, opts.uninstallScheduler, opts.schedulerStatus].filter(Boolean).length;
+  if (opts.refresh) {
+    if (opts.installCli || opts.cliStatus || schedActions || opts.transport) {
+      throw new Error('--refresh only updates existing Brain skills, rules and hook scripts. Run other configuration actions separately.');
+    }
+    opts.agent ||= 'all';
+  }
   if (schedActions > 1) {
     throw new Error('Specify at most one of --install-scheduler, --uninstall-scheduler, or --scheduler-status.');
   }
@@ -321,6 +330,8 @@ Options:
       --install-cli            Install missing CLI binaries for selected target(s) before configuring Brain
       --upgrade-cli            Install missing or upgrade existing CLI binaries to latest release
       --cli-status             Probe installed status, version, and binary path for supported AI CLIs
+      --refresh                Refresh installed Brain skills, rules and hook scripts only (default: all)
+                               Keep server URLs, secrets, configuration and hook registrations unchanged
       --install-scheduler      Also install/update a periodic background conversation harvester
       --uninstall-scheduler    Remove the periodic background conversation harvester
       --scheduler-status       Show current background conversation harvester schedule status
@@ -332,6 +343,7 @@ Options:
 Examples:
   node scripts/brain-connect.mjs --cli-status
   node scripts/brain-connect.mjs --agent clis --install-cli --url http://127.0.0.1:8787 --dry-run
+  node scripts/brain-connect.mjs --refresh --apply
   node scripts/brain-connect.mjs --agent antigravity-cli,codex-cli,cursor-cli,opencode,grok-cli,claude-code,gemini-cli,copilot-cli --install-cli --apply
   ./scripts/connect-agent.sh --agent all --install-scheduler --url http://127.0.0.1:8787 --apply
   node scripts/brain-connect.mjs --scheduler-status
@@ -371,12 +383,13 @@ function getClaudeDesktopConfigPath() {
 function getClineConfigPaths(explicit = false) {
   const root = getAppConfigRoot();
   const candidates = [
+    path.join(os.homedir(), '.cline', 'data', 'settings', 'cline_mcp_settings.json'),
     path.join(root, 'Cursor', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'),
     path.join(root, 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'),
   ];
   const existing = candidates.filter((p) => fs.existsSync(p) || fs.existsSync(path.dirname(p)));
   if (existing.length > 0) return existing;
-  return explicit ? [candidates[1]] : [];
+  return explicit ? [candidates[0]] : [];
 }
 
 function makeStdioServerEntry(baseUrl, apiKey, extra = {}) {
@@ -467,9 +480,15 @@ function executePlan(agentId, actions, notes, opts) {
 
   for (const action of actions) {
     const exists = fs.existsSync(action.target);
+    const outContent = action.forceLf ? action.content.replace(/\r\n/g, '\n') : action.content;
+    if (exists && fs.readFileSync(action.target, 'utf8') === outContent &&
+        (!action.executable || process.platform === 'win32' || (fs.statSync(action.target).mode & 0o100))) {
+      console.log(`  [current] ${action.target}`);
+      continue;
+    }
     if (!opts.apply) {
       console.log(`  [preview] ${action.kind} -> ${action.target} (${exists ? 'update + .bak backup' : 'create'})`);
-      if (action.preview) {
+      if (!opts.refresh && action.preview && !action.containsSecret && !contentLooksSecret(action.preview)) {
         console.log(previewSnippet(action.preview));
       }
       continue;
@@ -481,7 +500,6 @@ function executePlan(agentId, actions, notes, opts) {
     if (exists && action.backup !== false) {
       bak = backupFile(action.target, hasSecret);
     }
-    const outContent = action.forceLf ? action.content.replace(/\r\n/g, '\n') : action.content;
     fs.writeFileSync(action.target, outContent, 'utf8');
     try {
       if (action.executable) {
@@ -502,7 +520,7 @@ function executePlan(agentId, actions, notes, opts) {
   }
 }
 
-function buildJsonMergeAction(target, mutator, label, containsSecret = false) {
+function jsonConfig(target, mutator, label, containsSecret = false) {
   const { data } = readJsonSafe(target);
   const next = structuredClone(data);
   mutator(next);
@@ -511,7 +529,8 @@ function buildJsonMergeAction(target, mutator, label, containsSecret = false) {
     kind: label,
     target,
     content,
-    preview: content,
+    // Other entries in the user's settings may contain unrelated credentials.
+    preview: null,
     backup: true,
     containsSecret,
   };
@@ -522,6 +541,8 @@ function buildMarkdownMergeAction(target, integrationRelPath, label) {
   const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
   const content = mergeFencedBlock(existing, snippet, MD_START, MD_END);
   return {
+    integrationRelPath,
+    managed: existing.includes(MD_START) && existing.includes(MD_END),
     kind: label,
     target,
     content,
@@ -533,6 +554,8 @@ function buildMarkdownMergeAction(target, integrationRelPath, label) {
 function buildCopyFileAction(target, integrationRelPath, label, executable = false, forceLf = false) {
   const content = readIntegrationFile(integrationRelPath);
   return {
+    integrationRelPath,
+    managed: fs.existsSync(target),
     kind: label,
     target,
     content: forceLf ? content.replace(/\r\n/g, '\n') : content,
@@ -575,6 +598,8 @@ function buildAgentPlan(agentId, opts) {
   const transport = opts.transport || meta.defaultTransport;
   const actions = [];
   const notes = [];
+  // A refresh never needs to parse, serialize or replace client configuration.
+  const buildJsonMergeAction = opts.refresh ? target => ({ target }) : jsonConfig;
 
   switch (agentId) {
     case 'antigravity': {
@@ -621,7 +646,7 @@ function buildAgentPlan(agentId, opts) {
         ),
       );
       notes.push(
-        `  Next: Reload Antigravity (or inspect Additional Options (...) -> MCP Servers) to see all 12 Brain tools.`,
+        `  Next: Reload Antigravity (or inspect Additional Options (...) -> MCP Servers) to see all 14 Brain tools.`,
       );
       break;
     }
@@ -750,7 +775,7 @@ function buildAgentPlan(agentId, opts) {
         ),
       );
       notes.push(
-        `  Next: Run 'claude mcp list' to verify 'brain' is connected with all 12 Brain MCP tools.`,
+        `  Next: Run 'claude mcp list' to verify 'brain' is connected with all 14 Brain MCP tools.`,
       );
       break;
     }
@@ -1213,7 +1238,7 @@ function buildAgentPlan(agentId, opts) {
     case 'opencode': {
       const ocConfigDir = path.join(home, '.config', 'opencode');
       const ocDataDir = path.join(home, '.local', 'share', 'opencode');
-      const ocProbe = probeCliBinary('opencode');
+      const ocProbe = opts.refresh ? {} : probeCliBinary('opencode');
       if (!fs.existsSync(ocConfigDir) && !fs.existsSync(ocDataDir) && !ocProbe.installed && !opts.explicitAgent) {
         notes.push('  OpenCode directory/binary not found; skipping (pass --agent opencode or --install-cli to install).');
         break;
@@ -1276,7 +1301,7 @@ function buildAgentPlan(agentId, opts) {
 
     case 'copilot': {
       const copilotDir = process.env.COPILOT_HOME || path.join(home, '.copilot');
-      const copilotProbe = probeCliBinary('copilot');
+      const copilotProbe = opts.refresh ? {} : probeCliBinary('copilot');
       if (!fs.existsSync(copilotDir) && !copilotProbe.installed && !opts.explicitAgent) {
         notes.push('  ~/.copilot directory/binary not found; skipping (pass --agent copilot or --install-cli to install).');
         break;
@@ -1378,10 +1403,18 @@ function buildAgentPlan(agentId, opts) {
 
     case 'cline': {
       const clinePaths = getClineConfigPaths(opts.explicitAgent);
-      if (clinePaths.length === 0) {
-        notes.push('  Cline extension directory not found in VS Code or Cursor globalStorage; skipping.');
+      const skillPath = path.join(home, '.cline', 'skills', 'brain-memory', 'SKILL.md');
+      if (clinePaths.length === 0 && !fs.existsSync(skillPath)) {
+        notes.push('  Cline settings not found. Skipping.');
         break;
       }
+      const skill = buildCopyFileAction(skillPath, 'cline/SKILL.md', 'Install Cline Skill');
+      // Earlier Cline installs only had a server entry.
+      if (opts.refresh && !skill.managed) {
+        skill.managed = clinePaths.some(target => fs.existsSync(target) &&
+          /"brain"\s*:/.test(fs.readFileSync(target, 'utf8')));
+      }
+      actions.push(skill);
       const serverCfg = {
         ...makeStdioServerEntry(opts.baseUrl, opts.apiKey),
         disabled: false,
@@ -1463,6 +1496,18 @@ function buildAgentPlan(agentId, opts) {
       throw new Error(`Unsupported agent: "${agentId}". Run with --agent list.`);
   }
 
+  if (opts.refresh) {
+    const files = actions.filter(action => action.integrationRelPath);
+    // The shared skill can be present even when Antigravity is absent.
+    const installed = files.some(file => file.managed && file.integrationRelPath !== 'universal-skill.md');
+    // The stop hook imports its prompt sibling. Repair incomplete pairs without
+    // creating new hook registrations or touching a deliberately disabled hook.
+    const hasHooks = files.some(file => file.managed && file.integrationRelPath.includes('/hooks/'));
+    const refresh = files.filter(file =>
+      file.managed || (installed && file.integrationRelPath.endsWith('/SKILL.md')) ||
+      (hasHooks && file.integrationRelPath.includes('/hooks/') && file.target.endsWith('.mjs')));
+    return { actions: refresh, notes: [] };
+  }
   return { actions, notes };
 }
 
@@ -2079,7 +2124,9 @@ function main() {
     }
   }
 
-  if (targetIds.length > 0 || (hasSchedulerFlag && !opts.schedulerStatus)) {
+  if (opts.refresh) {
+    console.log('Refreshing installed Brain instructions and hook scripts. Connection settings and registrations stay unchanged.');
+  } else if (targetIds.length > 0 || (hasSchedulerFlag && !opts.schedulerStatus)) {
     console.log(
       `Brain Connector | Mode: ${opts.apply ? 'APPLY (writing files)' : 'DRY-RUN (no files modified)'} | URL: ${opts.mcpUrl}`,
     );
@@ -2091,6 +2138,7 @@ function main() {
 
   for (const id of targetIds) {
     const { actions, notes } = buildAgentPlan(id, opts);
+    if (opts.refresh && actions.length === 0) continue;
     executePlan(id, actions, notes, opts);
   }
 

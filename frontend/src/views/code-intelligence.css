@@ -1,0 +1,183 @@
+.ci {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-width: 0;
+  container: code-map / inline-size;
+  font-size: 13px;
+}
+.ci button { cursor: pointer }
+.ci button:disabled { cursor: default }
+.ci button[aria-pressed=true] { color: var(--accent); background: var(--accent-soft) }
+.ci :is(button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+.ci svg { flex-shrink: 0 }
+.ci-toolbar, .ci-mini, .ci-caption, .ci footer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.ci-toolbar {
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 12px 14px;
+}
+.ci .ui-btn-ghost { min-height: 32px; padding: 7px 9px; font-size: 13px }
+.ci .ui-select { width: auto; font-size: 13px; padding: 6px 8px }
+.ci-search { position: relative; min-width: 180px; flex: 1 }
+.ci-search > svg {
+  position: absolute;
+  top: 50%;
+  left: 11px;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+}
+.ci-search .ui-input {
+  font-size: 13px;
+  padding: 8px 10px 8px 34px;
+  background: var(--bg-canvas);
+}
+.ci-results {
+  position: absolute;
+  z-index: 10;
+  inset: calc(100% + 6px) auto auto 0;
+  width: min(380px, 74cqw);
+  max-height: min(42vh, 340px);
+  overflow: auto;
+  padding: 4px;
+  box-shadow: var(--shadow-float);
+}
+.ci-results p { padding: 12px }
+.ci-trace strong { max-width: 35%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.ci-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(286px, 29%, 360px);
+  flex: 1;
+  min-height: 425px;
+}
+.ci-visual { display: flex; flex-direction: column; min-width: 0 }
+.ci-caption { justify-content: space-between; padding: 15px 20px; border-bottom: 1px solid var(--border-subtle) }
+.ci h3 { font-size: 14px; font-weight: 600; letter-spacing: -.01em; overflow-wrap: anywhere }
+.ci-caption span, .ci-mini, .ci-panel p, .ci-key, .ci footer { color: var(--text-secondary); font-size: 12px }
+.ci-caption button, .ci-path { color: var(--accent); font-weight: 500 }
+.ci-empty { display: flex; gap: 12px; align-items: center; justify-content: center; flex-direction: column; min-height: 280px; color: var(--text-secondary); padding: 16px }
+.ci-map { position: relative; flex: 1; min-height: 360px; isolation: isolate; overflow: hidden }
+.ci-map > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.ci-map > svg:active { cursor: grabbing }
+.ci-map [role=button] { cursor: pointer; transition: opacity .12s }
+.ci-map [role=button]:focus-visible { outline: 2px solid var(--accent) }
+.ci-zoom, .ci-key { position: absolute; display: flex; align-items: center; bottom: 14px }
+.ci-zoom { right: 14px; padding: 2px }
+.ci-key { left: 14px; gap: 6px; background-color: var(--bg-canvas); padding: 3px 6px; border-radius: 5px; pointer-events: none }
+.ci-key i { width: 16px; border-top: 2px solid var(--text-muted) }
+.ci-key i + i { margin-left: 6px; border-top-style: dashed }
+.ci-panel {
+  border-left: 1px solid var(--border-subtle);
+  min-height: 100%;
+  height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 8px 16px;
+}
+.ci-panel h4 { font-weight: 600; font-size: 13px; padding: 17px 12px 8px }
+.ci-panel p { padding: 0 12px 8px; line-height: 1.55; overflow-wrap: anywhere }
+.ci-details { padding: 15px 12px; border-bottom: 1px solid var(--border-subtle) }
+.ci-details h3 { margin: 6px 0; font-size: 17px }
+.ci-details code { display: block; padding: 9px; margin-top: 12px; border-radius: 6px; background: var(--bg-subtle); font-size: 12px; overflow-wrap: anywhere }
+.ci-path { display: flex; gap: 6px; align-items: center; text-align: left; font-size: 12px; overflow-wrap: anywhere }
+.ci-mini { justify-content: space-between; text-transform: capitalize }
+.ci-mini .ui-btn-ghost { min-height: 0; padding: 2px }
+.ci-actions { display: grid; grid-template-columns: 1fr 1.2fr; gap: 8px; margin-top: 16px }
+.ci-actions .ui-btn-secondary { font-size: 12px; padding: 8px 5px }
+.ci-row, .ci-results button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  padding: 8px 12px;
+  border-radius: 7px;
+}
+.ci-row i { width: 8px; height: 8px; flex-shrink: 0; border-radius: 50% }
+.ci-row > span, .ci-results button span { min-width: 0; flex: 1 }
+.ci-row strong, .ci-row small, .ci-results strong, .ci-results small, .ci-evidence > button:last-child span {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ci-row strong, .ci-results strong { font-weight: 500 }
+.ci-row small, .ci-results small, .ci-row b, .ci-row svg { font-size: 12px; font-weight: 400; color: var(--text-secondary) }
+.ci-row:hover, .ci-results button:hover, .ci-evidence:hover { background: var(--bg-subtle) }
+.ci-evidence { border-radius: 7px }
+.ci-evidence small::first-letter { text-transform: uppercase }
+.ci-evidence > button:last-child {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 6px;
+  padding: 0 12px 10px 30px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--accent);
+}
+.ci footer { border-top: 1px solid var(--border-subtle); padding: 11px 18px; column-gap: 18px; font-variant-numeric: tabular-nums }
+.ci-warning { color: var(--warning) }
+@container code-map (width < 800px) {
+  .ci-workspace { display: flex; flex-direction: column }
+  .ci-panel { min-height: auto; height: auto; max-height: 400px; border-left: 0; border-top: 1px solid var(--border-subtle) }
+  .ci-visual { flex: 1 }
+  .ci-map { min-height: clamp(280px, 60cqw, 440px) }
+  .ci-results { width: 100% }
+}
+@container code-map (width < 530px) {
+  .ci-toolbar { gap: 4px; padding: 8px }
+  .ci-search { flex-basis: calc(100% - 42px) }
+  .ci-caption { padding: 12px }
+  .ci-key { left: 5px; bottom: 8px; font-size: 10px }
+  .ci-zoom { bottom: 5px; right: 5px }
+  .ci-zoom .ui-btn-ghost { padding: 4px; min-height: 26px }
+  .ci-toolbar .ui-btn-ghost { font-size: 12px; padding: 7px 6px }
+  .ci-actions { grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)) }
+}
+
+.ci-comparison, .ci-impact {
+  background: color-mix(in srgb, var(--bg-subtle) 48%, transparent);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.ci-comparison .ui-select { width: min(55%, 380px); min-width: 0; text-overflow: ellipsis }
+.ci-impact { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; padding: 12px 18px; border-bottom: 1px solid var(--border-subtle) }
+.ci-impact strong { display: inline-block; border-radius: 5px; font-weight: 600; padding: 4px 8px; text-transform: capitalize }
+.ci-impact strong[data-risk=high] { color: var(--danger); background: var(--danger-soft) }
+.ci-impact strong[data-risk=medium] { color: var(--warning); background: var(--warning-soft) }
+.ci-impact strong[data-risk=low] { color: var(--success); background: var(--success-soft) }
+.ci-impact b { font-size: 14px; font-weight: 600; color: var(--text-primary) }
+.ci-impact details { margin-left: auto }
+.ci-impact details[open] { width: 100% }
+.ci-impact summary, .ci-list summary { cursor: pointer; color: var(--accent); font-weight: 550 }
+.ci-impact p { padding-top: 5px; line-height: 1.6 }
+.ci-list summary { padding: 8px 12px; font-size: 12px }
+.ci-list { border-bottom: 1px solid var(--border-subtle); margin-bottom: 5px }
+.ci-list .ci-row:disabled { cursor: default; opacity: .8 }
+.ci-flow { display: flex; gap: 4px 10px; flex-wrap: wrap; border-top: 1px solid var(--border-subtle); padding: 10px 12px }
+.ci-flow button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--accent); overflow-wrap: anywhere }
+.ci-flow button:hover { text-decoration: underline }
+.ci-flow small { flex-basis: 100%; color: var(--text-secondary) }
+.ci-details .ci-location { padding: 0 }
+.ci-actions button:nth-child(5) { grid-column: 1/-1 }
+@container code-map (width < 530px) {
+  .ci-impact details { margin-left: 0 }
+}
+.ci-key span { display: inline-flex; align-items: center; gap: 6px; margin-left: 5px }
+.ci-key b { width: 8px; height: 8px; border-radius: 50%; background: var(--warning) }
+@container code-map (width < 450px) {
+  .ci-key span { display: none }
+}
