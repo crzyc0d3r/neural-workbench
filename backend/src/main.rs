@@ -417,6 +417,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/connectors/{id}",
             patch(connectors::patch_connector_handler).delete(connectors::delete_connector_handler),
         )
+        .route("/api/connectors/{id}/history", post(connectors::history::control))
         .route(
             "/api/connectors/{id}/sync",
             post(connectors::sync_connector_handler),

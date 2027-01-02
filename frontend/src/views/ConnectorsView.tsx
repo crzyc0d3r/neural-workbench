@@ -27,6 +27,9 @@ import {
   Server,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import {
+  ConnectorHistory, HistorySummary, connectorBatchSize, historyActive,
+} from '../components/connectors/ConnectorHistory';
 import { ConnectorEditor } from '../components/connectors/ConnectorEditor';
 import { IncomingRecords } from '../components/connectors/IncomingRecords';
 import { formatDateTime, formatRelativeTime } from '../lib/agents';
@@ -37,6 +40,7 @@ import type {
   IngestionConnectorDto,
   IngestionRunDto,
   M365DeviceStartResponse,
+  SyncJob,
 } from '../types/api';
 
 interface ConnectorsViewProps {
@@ -119,6 +123,12 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
   const [selectedConnectorId, setSelectedConnectorId] = useState<string>('');
   const [runs, setRuns] = useState<IngestionRunDto[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
+  const [historyId, setHistoryId] = useState('');
+  const [jobs, setJobs] = useState<SyncJob[]>();
+  const jobsByConnector = useMemo(() => new Map(jobs?.map(job => [job.connector_id, job])), [jobs]);
+  const historyConnector = connectors.find(c => c.id === historyId);
+  const pollInterval = historyId || jobs?.some(job => historyActive(job) && job.status !== 'paused')
+    ? 3000 : jobs ? 15000 : 0;
   const [syncingId, setSyncingId] = useState<string | null>(null);
 
   // =========================================================================
@@ -258,13 +268,17 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
   const [loadError, setLoadError] = useState('');
   const [runError, setRunError] = useState('');
 
-  const loadConnectors = useCallback(async () => {
+  const inventoryPending = useRef(false);
+  const loadConnectors = useCallback(async (silent = false) => {
+    if (silent && inventoryPending.current) return [];
     const id = ++requestId.current;
-    setLoading(true);
+    inventoryPending.current = true;
+    if (!silent) setLoading(true);
     try {
-      const { connectors: list, catalog, oauth_defaults } = await api.getConnectorInventory();
+      const { connectors: list, catalog, oauth_defaults, sync_jobs } = await api.getConnectorInventory();
       if (id === requestId.current) {
         setConnectors(list);
+        setJobs(sync_jobs);
         setCatalog(catalog);
         setGoogleClientConfigured(Boolean(oauth_defaults?.google_client_id_configured));
         setLoadError('');
@@ -274,13 +288,42 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
       if (id === requestId.current) setLoadError(err instanceof Error ? err.message : 'Try again.');
       return [];
     } finally {
-      if (id === requestId.current) setLoading(false);
+      if (id === requestId.current) {
+        inventoryPending.current = false;
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadConnectors();
   }, [loadConnectors, refreshSignal]);
+
+  useEffect(() => {
+    if (!pollInterval) return;
+    const poll = () => {
+      if (!document.hidden) void loadConnectors(true);
+    };
+    const timer = window.setInterval(poll, pollInterval);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
+    };
+  }, [pollInterval, loadConnectors]);
+
+  function historyChanged(result?: SyncJob) {
+    if (result) {
+      // A GET started before the mutation cannot replace its response.
+      ++requestId.current;
+      inventoryPending.current = false;
+      setLoading(false);
+      setJobs(current => [...(current ?? []).filter(job => job.connector_id !== result.connector_id), result]);
+      onDataMutated();
+    } else {
+      void loadConnectors();
+    }
+  }
 
   const loadRuns = useCallback(async (connectorId: string) => {
     const id = ++historyRequestId.current;
@@ -317,6 +360,7 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     setShowPlaudModal(false);
     setPlaudWaitingPopup(false);
     setEditor(null);
+    setHistoryId('');
   }, []);
 
   // Dismiss any open modal cleanly on Escape
@@ -970,6 +1014,10 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
   };
 
   const handleSyncNow = async (c: IngestionConnectorDto) => {
+    if (historyActive(jobsByConnector.get(c.id))) {
+      setHistoryId(c.id);
+      return;
+    }
     setSyncingId(c.id);
     setSelectedConnectorId(c.id);
     try {
@@ -978,7 +1026,7 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
         run.status === 'failed' ? 'error' : 'success',
         run.status === 'failed'
           ? `Sync failed: ${run.error || 'unknown error'}`
-          : `Synced ${c.name}: ${run.memories_created} new, ${run.memories_skipped} already up to date.`,
+          : `One batch from ${c.name} · ${run.memories_created} new · ${run.memories_skipped} skipped.`,
       );
       onDataMutated();
       await Promise.all([loadConnectors(), loadRuns(c.id)]);
@@ -1123,14 +1171,15 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
     }
   };
 
-  const attention = connectors.filter(needsAttention).length;
+  const attention = connectors.filter(c => needsAttention(c) || jobsByConnector.get(c.id)?.status === 'failed').length;
   const enabled = connectors.filter((c) => c.enabled).length;
   const filtered = connectors.filter((c) => {
     const label = catalog.find((def) => def.connector_type === connectorKind(c))?.label;
     const matches = [label, c.name, c.connector_type, c.topic_slug, c.config?.account_email, c.config?.username]
       .some((value) => String(value || '').toLowerCase().includes(query.trim().toLowerCase()));
     return matches && (status === 'all' || (status === 'enabled' && c.enabled) ||
-      (status === 'paused' && !c.enabled) || (status === 'attention' && needsAttention(c)));
+      (status === 'paused' && !c.enabled) || (status === 'jobs' && historyActive(jobsByConnector.get(c.id))) ||
+      (status === 'attention' && (needsAttention(c) || jobsByConnector.get(c.id)?.status === 'failed')));
   });
   const available = catalog.filter((def) => [def.label, def.category, def.description, def.connector_type]
     .some((field) => field.toLowerCase().includes(catalogQuery.trim().toLowerCase())));
@@ -1410,6 +1459,7 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                   <option value="all">All statuses</option>
                   <option value="enabled">Enabled</option>
                   <option value="paused">Paused</option>
+                  {jobs && <option value="jobs">Active history jobs</option>}
                   <option value="attention">Needs attention</option>
                 </select>
               </div>
@@ -1426,14 +1476,17 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                 const definition = catalog.find((def) => def.connector_type === kind);
                 const push = kind === 'custom' || definition?.mode === 'push';
                 const current = c.id === selectedConnectorId;
+                const job = !push ? jobsByConnector.get(c.id) : undefined;
+                const active = historyActive(job);
+                const blocked = active || syncingId === c.id || busyId === c.id;
                 const countLabel = c.items_ingested === 1 ? 'item' : 'items';
                 const account = String(c.config?.account_email || c.config?.username || '');
                 const provider = kind === 'custom' ? c.connector_type : definition?.label || c.connector_type;
                 const reauth = kind === 'email_m365' ? 'Microsoft 365' : kind === 'email_gmail' ? 'Google Gmail' : kind === 'plaud' ? 'Plaud MCP' : null;
-                const status = syncingId === c.id ? 'running' : !c.enabled ? 'paused' : c.last_error ? 'error' : c.last_status || 'idle';
+                const status = syncingId === c.id ? 'running' : !c.enabled ? (push ? 'paused' : 'auto_paused') : c.last_error ? 'error' : c.last_status || 'idle';
                 return (
                   <div key={c.id} data-testid="connector-row" className="min-w-0">
-                    <div className={`flex items-center gap-2 pr-3 sm:pr-4 ${current ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-subtle)]'}`}>
+                    <div className={`flex flex-wrap sm:flex-nowrap items-center sm:gap-2 pr-3 sm:pr-4 ${current ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-subtle)]'}`}>
                       <button className="cursor-pointer py-3.5 pl-3 sm:pl-4 flex-1 min-w-0 flex gap-3 items-center text-left"
                         aria-expanded={current} onClick={() => setSelectedConnectorId(current ? '' : c.id)}>
                         <ChevronRight size={15} className={`shrink-0 text-[var(--text-muted)] transition-transform ${current ? 'rotate-90' : ''}`} />
@@ -1454,30 +1507,41 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                           {c.last_sync_at ? formatRelativeTime(c.last_sync_at) : push ? 'No deliveries' : 'Never synced'}
                         </span>
                       </button>
-                      <div className="flex items-center gap-1 sm:w-[158px] sm:justify-end">
+                      <div className="flex items-center gap-1 w-full sm:w-[248px] justify-end pb-3 sm:p-0">
                         {reauth && (
-                          <button type="button" className="ui-btn-ghost !p-2" title={`Reconnect ${reauth} account`} aria-label={`Reconnect ${reauth} account`}
+                          <button type="button" className="ui-btn-ghost !p-2" disabled={blocked} title={`Reconnect ${reauth} account`} aria-label={`Reconnect ${reauth} account`}
                             onClick={() => openConnector(kind, c)}>
                             <KeyRound size={15} /><span className="sr-only">Re-authenticate</span>
                           </button>
                         )}
-                        <button type="button" className="ui-btn-ghost !p-2" title="Edit connector" aria-label={`Edit ${c.name}`}
+                        <button type="button" className="ui-btn-ghost !p-2" disabled={blocked} title="Edit connector" aria-label={`Edit ${c.name}`}
                           onClick={() => openSettings(kind === 'custom' ? kind : c.connector_type, c)}>
                           <Pencil size={15} />
                         </button>
+                        {!push && jobs && (
+                          <button type="button" data-testid="connector-history" className="ui-btn-secondary !px-2.5" aria-haspopup="dialog"
+                            title="Backfill history, sync changes or reindex records" aria-label={`History for ${c.name}`}
+                            disabled={syncingId === c.id || busyId === c.id}
+                            onClick={() => setHistoryId(c.id)}>
+                            <History size={14} />History
+                          </button>
+                        )}
                         {push ? (
                           <button className="ui-btn-secondary !p-2 sm:w-20 sm:!px-3" aria-label="View incoming records" title="View incoming records"
                             onClick={() => setSelectedConnectorId(current ? '' : c.id)}>
                             <Braces size={15} /> <span className="hidden sm:inline">Input</span>
                           </button>
                         ) : (
-                          <button className="ui-btn-secondary !p-2 sm:w-20 sm:!px-3" disabled={!!syncingId} title="Sync now" aria-label={`Sync ${c.name}`}
+                          <button className="ui-btn-secondary !px-2.5" disabled={!!syncingId || blocked} title="Run a single sync batch" aria-label={`Sync ${c.name}`}
                             onClick={() => void handleSyncNow(c)}>
-                            <RefreshCw size={14} className={syncingId === c.id ? 'animate-spin' : ''} /> <span className="hidden sm:inline">Sync</span>
+                            <RefreshCw size={14} className={syncingId === c.id ? 'animate-spin' : ''} /> Sync
                           </button>
                         )}
                       </div>
                     </div>
+                    {job && (active || job.status === 'failed' || job.follow_updates || current) && (
+                      <HistorySummary job={job} onOpen={() => setHistoryId(c.id)} />
+                    )}
                     {current && (
                       <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] p-4 sm:p-5 border-t ui-divider">
                         <div className="min-w-0 space-y-4">
@@ -1489,16 +1553,24 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                               <dd>{c.config?.retain_attachments === true ? 'Kept with memories' : 'Off · Edit to enable'}</dd>
                             </>}
                             <dt>Last run</dt><dd>{c.last_sync_at ? formatDateTime(c.last_sync_at) : 'Never'}</dd>
-                            <dt>{push ? 'Input' : 'Automatic sync'}</dt><dd>{c.enabled ? 'Enabled' : 'Paused'}</dd>
+                            <dt>{push ? 'Input' : 'Automatic sync'}</dt>
+                            <dd>{c.enabled ? 'Enabled' : 'Paused'}{job?.follow_updates && job.status === 'completed' && ' · Incremental'}</dd>
                           </dl>
+                          {!push && jobs && (
+                            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                              <strong>Sync</strong> runs one batch{c.connector_type !== 'email_mbox' && ` of up to ${connectorBatchSize(c)}`}.{' '}
+                              <strong>History</strong> scans multiple batches, imports older records or rebuilds embeddings.
+                              {active && ' Finish or cancel the history job to change settings.'}
+                            </p>
+                          )}
                           {c.last_error && (
                             <p className="text-xs text-[var(--danger)] break-words">{c.last_error}</p>
                           )}
                           <div className="flex gap-2 flex-wrap">
-                            <button className="ui-btn-secondary" disabled={busyId === c.id} onClick={() => void toggleEnabled(c)}>
+                            <button className="ui-btn-secondary" disabled={blocked} onClick={() => void toggleEnabled(c)}>
                               {c.enabled ? <Pause size={14} /> : <Play size={14} />}{c.enabled ? 'Pause' : 'Resume'} {push ? 'input' : 'auto-sync'}
                             </button>
-                            <button className="ui-btn-danger" disabled={busyId === c.id} onClick={() => void handleDeleteConnector(c)}>
+                            <button className="ui-btn-danger" disabled={blocked} onClick={() => void handleDeleteConnector(c)}>
                               <Trash2 size={14} />Remove
                             </button>
                           </div>
@@ -1578,6 +1650,11 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
         )}
       </div>
 
+      {historyConnector && (
+        <ConnectorHistory key={historyConnector.id} connector={historyConnector}
+          job={jobsByConnector.get(historyConnector.id)} refreshError={!!loadError}
+          onClose={() => setHistoryId('')} onRefresh={historyChanged} />
+      )}
       {editor && (
         <ConnectorEditor {...editor} onClose={() => setEditor(null)} onSave={(saved) => {
           setEditor(null);
@@ -2453,7 +2530,7 @@ export function ConnectorsView({ refreshSignal, onNotify, onDataMutated }: Conne
                           />
                         </div>
                         <div>
-                          <label className="ui-label">Max Recordings</label>
+                          <label className="ui-label">Recordings per batch</label>
                           <input
                             type="number"
                             min={1}

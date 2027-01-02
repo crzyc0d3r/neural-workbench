@@ -355,6 +355,37 @@ CREATE TABLE IF NOT EXISTS ingestion_connectors (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- One resumable pull per connector. Cursors and receipts are never exposed by the API.
+CREATE TABLE IF NOT EXISTS connector_sync_jobs (
+    connector_id UUID PRIMARY KEY REFERENCES ingestion_connectors(id) ON DELETE CASCADE,
+    id UUID NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN
+        ('queued','running','retrying','paused','completed','failed','cancelled')),
+    mode TEXT NOT NULL CHECK (mode IN ('full','incremental','reindex')),
+    batch_size INT NOT NULL CHECK (batch_size BETWEEN 1 AND 200),
+    since DATE,
+    until DATE,
+    max_items BIGINT CHECK (max_items > 0),
+    follow_updates BOOLEAN NOT NULL DEFAULT false,
+    source_key TEXT NOT NULL,
+    cursor_data JSONB NOT NULL DEFAULT 'null',
+    watermark JSONB NOT NULL DEFAULT 'null',
+    page_receipts JSONB NOT NULL DEFAULT '{}',
+    available BIGINT,
+    scanned BIGINT NOT NULL DEFAULT 0,
+    processed BIGINT NOT NULL DEFAULT 0,
+    created BIGINT NOT NULL DEFAULT 0,
+    updated BIGINT NOT NULL DEFAULT 0,
+    skipped BIGINT NOT NULL DEFAULT 0,
+    deferred BIGINT NOT NULL DEFAULT 0,
+    failed INT NOT NULL DEFAULT 0,
+    attempts INT NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_retry_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ
+);
+
 -- 20. Ingestion Run History
 CREATE TABLE IF NOT EXISTS ingestion_runs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
