@@ -189,6 +189,7 @@ pub async fn track_mcp(State(state): State<Arc<AppState>>, req: Request, next: N
     let fallback = match req.method().as_str() {
         "DELETE" => "session/delete",
         "GET" => "GET",
+        "HEAD" => "HEAD",
         _ => "POST",
     };
     let mut response = next.run(req).await;
