@@ -18,7 +18,10 @@ The **workflow** is the editable definition. A **run** records the inputs, statu
 
 Count the workflows saved in Brain and turn the result into a sentence. This example uses the built-in database connection and needs no model, provider key, or code workspace.
 
-![Workflow count on the canvas, with Count workflows connected to Format the count and a read-only SQL query in the inspector](screens/workflows.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/workflows.png">
+  <img src="screens/light/workflows.png" width="100%" alt="Workflow canvas connecting a read-only count query to a formatting step">
+</picture>
 
 1. Choose **New Workflow**, select the starter **AI Analyst** step and press **Delete**. If the library is empty, **Start Blank Canvas** also works. Name the workflow `Workflow count` and choose the **Database** category.
 2. In the **Step Palette**, click **+** beside **SQL Query**. In the inspector, set the title to `Count workflows` and the key below it to `count`. Keep **Brain Postgres (Read-Only)** selected and replace the sample SQL with `SELECT count(*)::int AS total FROM workflows`.
@@ -53,7 +56,10 @@ The runner executes up to four ready steps at a time per run. **Condition Router
 
 Choose **Browse Template Gallery** → **Preview** → **Load into Canvas**. The 24 built-in templates include **Parallel Architecture Review Pipeline**, **Code Graph Refactor Planner**, and **Brain Database Health Report**. Check every step's inputs, model, database, connector, and commands before running. Use **Save as Template** to make your own version available under **My Custom Templates**.
 
-![Workflow Template Gallery with category and capability filters, step previews, and Load into Canvas buttons](screens/workflow-templates.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/workflow-templates.png">
+  <img src="screens/light/workflow-templates.png" width="100%" alt="Workflow Template Gallery with category and capability filters, step previews, and Load into Canvas buttons">
+</picture>
 
 | I want to… | Steps to use |
 | --- | --- |
@@ -119,13 +125,22 @@ For code tasks, sync a project in **Projects**. Select it and its workspace in t
 3. The scheduler checks for due work every ten seconds while the server is running. Each scheduled workflow uses the saved definition at dispatch. **Run now** adds an immediate run and keeps the next scheduled time. **Pause** stops future automatic starts.
 4. Open **Run History**, expand a run, and choose **Open in Canvas** for the saved workflow. Compare **Raw JSON Input/Output** with **Execution Logs** to find the first failed step. **Cancel Run** requests cancellation of active work. Side effects already performed remain in place.
 
-![Schedules and Runs panel with the Workflow count selector and an existing Friday inventory schedule](screens/workflow-schedules.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/workflow-schedules.png">
+  <img src="screens/light/workflow-schedules.png" width="100%" alt="Schedules and Runs panel for a workflow inventory">
+</picture>
 
 Cron uses five numeric UTC fields in minute, hour, day of month, month and day of week order. Sunday is 0 or 7. When day of month and day of week are both restricted, either can match. The scheduler takes up to ten due schedules per poll. One-time schedules disable themselves after dispatch. Overdue recurring jobs start once and compute the next time from dispatch. Do not assume every missed interval will be replayed.
 
 Runs retain their results and logs in PostgreSQL. On server restart, queued and running jobs are marked failed with `server_restarted`. Check what completed before rerunning them.
 
 To make the report searchable, connect **Store Memory** after **Format the count** and set **Content** to `{{format.output}}`. This creates a non-private `agent_run` memory that can also include the prompt and upstream summaries. Review the data before saving it to shared memory.
+
+### Decide which steps to parallelize
+
+Run independent, read-only branches together when they spend time waiting on different inputs. Keep steps ordered if they modify the same record or depend on the effect of an earlier command. Give a retry a stable event ID when the destination supports it. Inspect the original run for completed side effects before retrying an entire workflow.
+
+The [workflow comparison](../benchmarks/baseline.md#workflow-execution) found a large benefit for eight artificial waits and almost no difference for eight small local transformations. For your workflow compare the same inputs, final output, retry count and wall time in both layouts.
 
 ## Diagnose a run
 

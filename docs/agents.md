@@ -14,6 +14,21 @@ Connect clients to **one Brain server** to share a conversation, project files a
 
 ## Connect one client
 
+### Decide what to capture
+
+Start with a single test conversation. A connection, a recording policy and a history import are three separate decisions.
+
+| If you want… | Enable | What to check |
+| --- | --- | --- |
+| Explicit, reviewed writes only | Configure the MCP endpoint manually and require approval for writes in the client. Leave capture hooks and scheduled imports off. | Ask for a read. Check the tool trace for any unrequested store or management call. |
+| A handoff at the end of each substantive exchange | Install the managed skill or instructions and allow `memory_store_turn`. Review the [hook behavior](#what-the-hooks-capture) for your profile. | Verify a stored thread UUID and the latest decision in a second client. The rules guide the model. The server sees only requests that actually reach it. |
+| A searchable copy of older chats | Preview the [harvester](#local-transcripts) separately on each authorized machine. | Review the client list and counts before uploading. Replays can replace earlier edits to an imported conversation. |
+| Code review without importing chat transcripts | Connect MCP and [push a reviewed workspace](#build-a-workspace-from-a-checkout). | Match the machine, branch, snapshot and file count before using impact analysis. |
+
+The ordinary MCP tool set allows changes and deletions. For a client that should only read, use an enforceable client tool allowlist or a separate copy of the data. A prompt asking the model to be careful provides no access control.
+
+### Configure and check the connection
+
 1. Open **Agent Setup** on your running server. Select a [client profile](#supported-agents) or **Other MCP client**. Choose **Local** for a local endpoint or **Remote HTTPS** for a secured deployment. The address must be reachable **from the client**. On a laptop, `127.0.0.1` refers to that laptop.
 2. In secured mode, create a separate key for the client or use the client's supported OAuth flow. Keep keys in private settings. The `mcp` scope permits writes, including memory management. Give access only to clients you trust.
 3. For local installation, download **brain-agents.zip**, extract it to a persistent directory, and run the commands below there or from the repository root. Use Node 22 or newer. For a web client, use the HTTPS endpoint, OAuth details and instructions from the selected profile instead.
@@ -29,6 +44,8 @@ node scripts/brain-connect.mjs --agent codex --apply
 ```
 
 `check-brain.mjs` tests discovery directly from your shell. A passing result confirms that the server speaks the expected protocol. The client still needs to load its configuration and permit the tools. A profile can also install [hooks that read local prompts and transcripts](#what-the-hooks-capture). Review their behavior before applying changes.
+
+**Check the address at each boundary.** Give the installer and sync CLI a base URL such as `https://brain.example.org`. A direct HTTP client uses `https://brain.example.org/mcp`. A stdio client launches Node on the machine running the client. If the shell check passes and the client fails, inspect the client's environment and working paths. A GUI launcher may have a different `PATH` and no `BRAIN_API_KEY`. For Codex HTTP the installer writes `bearer_token_env_var` only when a key is present during configuration. After switching to secured mode, run the normal installer preview with the key available, then launch Codex with the same environment.
 
 For a manual connection, copy the endpoint and instructions shown in **Agent Setup**. Replace any sample key or absolute path in a snippet. If you only need the protocol, see the [MCP request examples](mcp-protocol.md#example-handoff).
 
@@ -107,9 +124,20 @@ The [privacy instructions](mcp-protocol.md#privacy-escape-hatch) apply to a turn
 
 ### Verify a handoff
 
-1. Restart or reload the client and ask it to call `memory_list_timeline` with `limit: 1`. On a fresh server, the `days` and `heatmap` arrays can both be empty.
-2. Ask it to store a harmless decision under a new topic such as `demo-map`. Check the thread and agent badge in [Conversations](screens/threads-handoff.png).
-3. From another client pointing at the same server, call `memory_resume` with that topic and the new client's `target_agent`. Check that the decision appears in `handoff_brief`. Use the returned thread ID for subsequent writes.
+Use a disposable server or an approved test topic. These prompts intentionally create a conversation. Replace the client names with the [actual IDs](#supported-agents). Use a fresh topic suffix if you repeat the exercise.
+
+1. Restart or reload the first client. Ask it to call `memory_list_timeline` with `limit: 1`. On a fresh server the `days` and `heatmap` arrays can both be empty.
+2. Give the first client the following prompt.
+
+   > Save this exchange once using memory_store_turn as codex, under topic demo-map-check-01. Our goal is to map trailheads. We decided to store coordinates in decimal degrees. The next step is to validate the first marker. Put those facts into the handoff fields and return the thread ID from the tool response.
+
+3. Open a **new conversation** in the second client. Supply the actual UUID below without copying the decision or the next step.
+
+   > Call memory_resume as target_agent cursor with thread_id YOUR-UUID. Identify the last writer, the decision and the next step. Cite the relevant message ID from recent_memories.
+
+4. Check that the source message is attributed to Codex, the coordinate format is decimal degrees, and the next step concerns the first marker. Open [Conversations](screens/threads-handoff.png) and compare the returned message with the thread. A new client's own follow-up should have its own `source_agent` and the **same** `thread_id`.
+
+An exact resume reads the committed thread even while vector indexing catches up. If it succeeds and a semantic search still misses the decision, inspect the [embedding queue](reference.md#dashboard-sessions-and-live-events) before repeating the write. To test the same read outside a chat client, use the [protocol example](mcp-protocol.md#read-a-handoff-from-node).
 
 ### Troubleshoot a missing handoff
 
@@ -209,6 +237,14 @@ node scripts/harvest-local.mjs --agents codex,claude-code --no-wsl --url http://
 ```
 
 Check `changed_sessions`, `skipped_unchanged_sessions`, `uploaded` and `wsl` in the JSON report. The harvester tracks session fingerprints under `~/.cache/brain-harvest/`. Use `--full` to rescan unchanged sessions, `--state-file` to select a different cache file, and `--include-subagents` to include supported subagent histories. Use `--config <path>` to load local defaults. Keep `--host` stable across runs. Thread IDs depend on host, agent and session ID, and memory IDs depend on the thread and message position.
+
+### Before replaying a history import
+
+The [harvester](../scripts/harvest-local.mjs) sends a snapshot of **each changed session**. Its default local cache depends on the base URL and host label. A new URL can trigger an apparent first import. A changed host label can produce different thread IDs for the same chats. A live run also discards cached fingerprints if the server reports zero threads, so an empty dry run can understate work after a database reset.
+
+The [restore handler](../backend/src/import_export.rs) updates matching IDs. Replaying a transcript can overwrite handoff fields and reset message tags, pins and privacy choices made in Brain. For example, a locally unchanged first message in a growing session can be imported again as public even if you marked it private in the Workbench. Imported row counts include updates. The same conversation submitted independently over MCP can exist under a different ID.
+
+Before a server move, check the [scheduler](#periodic-local-scheduler) on every importing host. Keep the existing address, host labels and watermark files where possible. Rehearse a changed-session upload against an isolated restore and compare the handoff, flags and selected messages by ID. If you need curated decisions to outlive transcript refreshes, keep them in a separate, explicitly chosen thread outside the imported session. Exclude sensitive histories from harvesting entirely.
 
 ### Periodic local scheduler
 

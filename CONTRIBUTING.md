@@ -20,7 +20,10 @@ The [focused checks](docs/reference.md#focused-checks) cover the Rust server, ag
 node --test tests/documentation.mjs examples/atlas-transit/tests/trip.test.js
 node integrations/sync-templates.mjs --check
 node scripts/brain-mcp-stdio.mjs --self-test
+python3 -m unittest discover -s benchmarks -t .
 ```
+
+The [architecture benchmarks](benchmarks/README.md) have offline tests for fixtures and scoring. Use Python 3.11+ with SQLite FTS5. For an architecture change, run the relevant comparisons on a disposable host with the same seed, image configuration and corpus before and after the change. Keep case-level failures and record the measurement boundary.
 
 For end-to-end changes, [run the integration suite](docs/reference.md#end-to-end-docker-integration-suite) on a separate test stack with an empty database. It writes memories, creates credentials, runs workflows and exercises restore. The browser tests load Playwright via Node's module resolution. To keep test packages outside the checkout, use a Bash shell with these commands.
 

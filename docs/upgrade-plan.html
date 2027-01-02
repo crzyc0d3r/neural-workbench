@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Neural Workbench · Upgrade and data migration plan</title>
+<style>
+:root{--paper:#f5f6f2;--card:#fff;--ink:#152d34;--faint:#465f68;--line:#d5deda;--sea:#086455;--mint:#e2f3ec;--amber:#814007;--sand:#fff1dc;--nav:#102e35;--navink:#d2e4df;--blue:#254e9f;--track:#dbe3e1}
+*{box-sizing:border-box}
+html{scroll-padding-top:84px}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.56 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{background:var(--nav);color:#fff}
+.wrap{max-width:1260px;margin:auto;padding-inline:clamp(20px,4.8vw,65px)}
+.brand,.row,nav .wrap,.actions,.meta,.tags{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.row,.brand{justify-content:space-between}
+.brand{padding:24px 0;border-bottom:1px solid #456066}
+.logo{display:flex;align-items:center;gap:11px;font-size:18px;font-weight:680;letter-spacing:-.5px}
+.logo svg{width:32px;height:32px}
+.tag,.eyebrow,th,.number,label.small{font-size:11px;line-height:1.5;font-weight:730;text-transform:uppercase;letter-spacing:1.4px}
+.tag{display:inline-block;padding:5px 10px;border-radius:5px;background:var(--mint);color:var(--sea)}
+.warn{background:var(--sand);color:var(--amber)}
+.brand .tag{background:#21464a;color:#aff0d7}
+header .eyebrow{color:#8bdfc0}
+.hero{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(295px,1fr);gap:7%;padding:48px 0 44px;align-items:center}
+h1,h2,h3,h4,p{margin:0}
+h1,h2,h3{line-height:1.12;letter-spacing:-.04em}
+h1{font-size:clamp(38px,4.5vw,64px);max-width:760px;margin:14px 0 20px;font-weight:660}
+h2{font-size:clamp(27px,3.2vw,39px);margin:9px 0 14px}
+h3{font-size:21px;letter-spacing:-.025em;margin-bottom:10px;line-height:1.3}
+h4{font-size:16px}
+.hero p{color:var(--navink);font-size:17px;max-width:62ch}
+.hero aside{padding:23px 24px;border-radius:12px;background:#1c4047;border:1px solid #49656a}
+aside strong{font-size:23px;letter-spacing:-.5px;display:block;margin:10px 0}
+aside small{color:var(--navink)}
+.meta{color:#bcd1d1;margin-top:24px;font-size:13px}
+nav{position:sticky;top:0;background:var(--card);border-bottom:1px solid var(--line);z-index:2}
+nav .wrap{gap:25px;overflow:auto;flex-wrap:nowrap;scrollbar-width:thin}
+a{color:var(--blue);text-underline-offset:3px}
+nav a{display:block;padding:16px 0 13px;white-space:nowrap;color:var(--faint);font-size:14px;font-weight:600;text-decoration:none;border-bottom:3px solid transparent}
+nav a:hover,nav a.active{border-color:var(--sea);color:var(--sea)}
+main{padding-block:5px 70px}
+section{margin-top:43px}
+.eyebrow{color:var(--sea)}
+.intro{max-width:85ch;color:var(--faint);margin-bottom:23px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.card,.tablebox,details{border-radius:12px;border:1px solid var(--line);background:var(--card)}
+.card{padding:clamp(18px,2.4vw,28px)}
+.card p,details p,footer p{margin-top:9px}
+.card>h3{margin-top:7px}
+.callout{padding:18px 22px;margin:18px 0 0;border-left:4px solid var(--sea);background:var(--mint);border-radius:0 8px 8px 0}
+.callout.caution{background:var(--sand);border-color:var(--amber)}
+.callout strong{font-weight:720}
+.tablebox{overflow:auto;margin-top:18px}
+table{width:100%;border-collapse:collapse;font-size:14.5px;line-height:1.5;text-align:left}
+th{color:var(--faint);background:var(--paper)}
+th,td{padding:15px 18px;border-bottom:1px solid var(--line);vertical-align:top;min-width:152px}
+td:first-child{font-weight:650;width:17%}
+td:nth-child(2){width:33%}
+tbody tr:last-child td{border:0}
+table.dense td{width:auto}
+code{font:.91em ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;background:var(--paper);padding:1px 4px;border-radius:4px}
+ul,ol{margin:12px 0 0;padding-left:22px}
+li+li{margin-top:9px}
+li::marker{color:var(--sea);font-weight:700}
+small,.small{color:var(--faint);font-size:13.5px}
+.flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:22px 0}
+.flow div{background:var(--mint);padding:17px 18px;border-radius:8px}
+.flow strong{display:block;margin:4px 0}
+.flow span{display:block;color:var(--faint);font-size:14px}
+details{margin:10px 0}
+summary{font-size:17px;cursor:pointer;font-weight:680;padding:17px 21px;letter-spacing:-.3px}
+summary::marker{color:var(--sea)}
+details>div{border-top:1px solid var(--line);padding:10px 22px 22px}
+details[open] summary{color:var(--sea)}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--line);border-radius:6px;font-weight:650;padding:9px 14px;font-size:13px;background:var(--card)}
+button.primary{background:var(--sea);border-color:var(--sea);color:var(--card)}
+button:hover{box-shadow:0 0 0 2px var(--line)}
+:focus-visible{outline:3px solid #469ab8;outline-offset:3px}
+progress{display:block;width:100%;height:10px;appearance:none;background:#41676d;border:none;border-radius:8px;margin:15px 0;accent-color:#8bdfc0}
+progress::-webkit-progress-bar{background:#41676d;border-radius:8px}
+progress::-webkit-progress-value{background:#8bdfc0;border-radius:8px}
+#jump{display:inline-block;margin-top:15px;color:#bbf3db;font-weight:600;font-size:14px}
+.stat{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-top:20px;font-size:14px}
+.stat b{font-variant-numeric:tabular-nums}
+.track{background:var(--track);height:9px;border-radius:3px;margin:7px 0}
+.track span{display:block;background:var(--sea);height:100%;border-radius:3px}
+.track.alt span{background:#617fa2}
+#tasks{margin-top:18px}
+#tasks label{padding:13px 0;display:flex;gap:12px;cursor:pointer;align-items:flex-start;border-bottom:1px solid var(--line);font-size:15px}
+#tasks input{margin:3px 0 0;accent-color:var(--sea);width:18px;height:18px;flex:none}
+#tasks label:last-child{border:0;padding-bottom:0}
+#tasks h3{margin:0 0 4px}
+#tasks label:has(:checked){color:var(--sea)}
+#tasks .card.done{border-color:var(--sea)}
+.actions{margin-top:18px}
+#exportMsg{font-size:14px;color:var(--faint)}
+#evidence li{font-size:15px}
+footer{border-top:1px solid var(--line);margin-top:40px;padding-top:18px}
+@media(prefers-color-scheme:dark){:root{--paper:#111d22;--card:#18292f;--ink:#edf3f3;--faint:#bfd0d6;--line:#334950;--sea:#8ddbc4;--mint:#193d39;--amber:#ffd091;--sand:#402f20;--blue:#a8c5ff;--track:#354850}}
+@media(max-width:820px){.hero,.grid{grid-template-columns:1fr}.hero{gap:24px;padding-block:30px}.flow{grid-template-columns:1fr 1fr}.hero aside{padding:18px}nav .wrap{gap:20px}.intro{font-size:15px}td,th{min-width:195px;padding:12px}.brand .tag{font-size:10px}.tablebox{border-radius:8px}section{margin-top:32px}}
+@media(max-width:460px){.flow{grid-template-columns:1fr}.brand{padding-block:16px}}
+@media print{
+:root{color-scheme:light;--ink:#112a30;--faint:#384a50;--paper:#fff;--card:white;--line:#b6c4c4;--sea:#155543;--mint:#ecf6f2;--sand:#fff5e8;--blue:#152d34}
+body{font-size:10pt}nav,button,#jump,progress,.actions{display:none}.wrap{padding:0}.hero{padding:15px 0;display:block}.brand{padding:6px 0}.hero aside{padding:10px;margin-top:12px}header,.hero aside,.hero p,aside small,.meta,header .eyebrow{color:var(--ink);background:white}
+h1{font-size:29pt}h2{font-size:20pt}h3{font-size:13pt}section{margin-top:22px}.tablebox{overflow:visible}.grid{display:block}.card{margin:8px 0}.card,details,tr,.callout{break-inside:avoid}h2,h3,summary{break-after:avoid}td,th{min-width:0;padding:7px;font-size:9pt}a{color:inherit}.card,details>div,summary{padding:10px}.flow{display:block}.flow div{margin-bottom:4px;padding:8px}#tasks label{padding:7px;font-size:10pt}
+}
+</style>
+</head>
+<body>
+<header>
+<div class="wrap">
+<div class="brand"><div class="logo"><svg viewBox="0 0 36 36" fill="none" stroke="#9ae6cd" stroke-width="2" aria-hidden="true"><path d="M6 7L30 18 6 29V7M30 6V30"/><g fill="#102e35"><circle cx="6" cy="7" r="4"/><circle cx="6" cy="29" r="4"/><circle cx="30" cy="6" r="4"/><circle cx="30" cy="18" r="4"/><circle cx="30" cy="30" r="4"/></g></svg>Neural Workbench</div><div class="tags"><span class="tag">Proposed rollout</span><span class="tag">02 Jan 2027</span></div></div>
+<div class="hero">
+<div><div class="eyebrow">Engineering plan / 01</div>
+<h1>Upgrade the service.<br>Keep the data in place.</h1>
+<p>Keep PostgreSQL as the source of truth. Build new search and code indexes alongside the current ones. Prove they work before changing where reads go.</p>
+<div class="meta"><span>Baseline 681a9e9</span><span>·</span><span>9 benchmark suites</span><span>·</span><span>Target of zero lost acknowledgments</span></div></div>
+<aside>
+<div class="eyebrow">Rehearsal checklist</div>
+<strong id="total">Rehearsal required</strong>
+<progress id="progress" aria-label="Recorded checks" max="16" value="0"></progress>
+<small id="next" aria-live="polite">No live operations run from this page. Review each gate with the release owner.</small>
+<br><a href="#checklist" id="jump">Review release gates ↓</a>
+</aside>
+</div>
+</div>
+</header>
+<nav aria-label="Sections"><div class="wrap">
+<a href="#decision">Decision</a><a href="#priorities">Priorities</a><a href="#migration">Data migration</a><a href="#cutover">Cutover</a><a href="#rollback">Rollback</a><a href="#checklist">Checklist</a><a href="#evidence">Evidence</a>
+</div></nav>
+<main class="wrap">
+<section id="decision">
+<div class="eyebrow">01 / Decision</div>
+<h2>Start with a compatibility release</h2>
+<p class="intro">The first release changes how the server starts and hands off work. Keep the existing API, file formats, search defaults, access policy, hostname and credentials. Ship each feature later under a separate switch.</p>
+<div class="callout caution"><strong>Hold live deployment.</strong> Today a second ordinary Brain process can run schema changes, reset embedding claims and mark another process’s queued and running jobs as failed. A rolling restart on the same database is unsafe. If the prerequisites below cannot be demonstrated, keep serving the existing release and arrange an announced maintenance window.</div>
+<!-- PRIVATE_INVENTORY -->
+<div class="flow" aria-label="Migration sequence">
+<div><span class="number">01</span><strong>Protect</strong><span>Restore a backup in isolation. Record the current data and service baseline.</span></div>
+<div><span class="number">02</span><strong>Expand</strong><span>Add compatible tables and a durable change log. Leave existing readers intact.</span></div>
+<div><span class="number">03</span><strong>Compare</strong><span>Backfill, catch up, and compare both paths without changing production answers.</span></div>
+<div><span class="number">04</span><strong>Switch</strong><span>Move reads gradually. Keep a tested fallback until the retention window ends.</span></div>
+</div>
+<div class="grid">
+<div class="card"><h3>What must remain true</h3><ul>
+<li>Every acknowledged turn, edit, handoff, attachment and snapshot survives. Exact IDs, authorship, ordering, visibility, checksums and deletion state remain valid.</li>
+<li>Agents keep the same endpoint and tool contracts. A reader can retrieve a committed item by ID while a new index catches up.</li>
+<li>One owner dispatches each scheduled task and advances each connector cursor. No automatic replay of an uncertain external action.</li></ul></div>
+<div class="card"><h3>How to interpret continuity</h3><p>The target is continuous reads, no failed requests caused by the change and no loss of accepted writes. A short routing barrier may increase write latency. WebSockets can reconnect and must resynchronize. The present single-server deployment cannot guarantee uninterrupted cutover.</p><p>All switches, leases, replay machinery and new tables below are <strong>proposed work</strong>. This document neither installs them nor approves a migration.</p></div>
+</div>
+</section>
+<section id="priorities">
+<div class="eyebrow">02 / Roadmap</div>
+<h2>Which changes earn their cost?</h2>
+<p class="intro">Priorities reflect correctness risk first, then measurable benefits. Search alternatives were replayed from recorded rankings. Their live serving cost still needs measurement. The filters experiment used at most 4,096 vectors in the measured standard run.</p>
+<div class="grid">
+<div class="card"><span class="tag">Project search · nDCG@10</span>
+<div class="stat">Current hybrid <b>0.696</b></div><div class="track alt"><span style="width:69.6%"></span></div>
+<div class="stat">Tagged BM25 + vector <b>0.787</b></div><div class="track"><span style="width:78.7%"></span></div>
+<p>Removing the 16 alias questions narrowed the lead to 0.008. Test exact alias matching first. Require held-out projects and live latency before replacing the ranker.</p></div>
+<div class="card"><span class="tag">Affected tests · 54 edits</span>
+<div class="stat">Symbol impact <b>78 / 90</b></div><div class="track alt"><span style="width:86.67%"></span></div>
+<div class="stat">File impact <b>90 / 90</b></div><div class="track"><span style="width:100%"></span></div>
+<p>File impact suggested six extras. Present symbol matches first and flag potential file-level dependents separately. Preserve a full test fallback for incomplete graphs.</p></div>
+</div>
+<div class="tablebox" tabindex="0" aria-label="Prioritized updates">
+<table><thead><tr><th>Order / owner</th><th>Proposed update</th><th>Evidence required before enabling it</th></tr></thead><tbody>
+<tr><td>P0 · Platform</td><td>Split schema migration, API startup, background workers and restart recovery. Add explicit readiness, graceful drain and single-owner dispatch.</td><td>Starting a passive candidate causes zero writes, claim resets, key changes or failed live jobs. Prove failover and rollback with real concurrent submissions on a copy.</td></tr>
+<tr><td>P0 · Ingestion</td><td>Validate all attachment bodies and field mappings before committing a batch. Make acknowledged effects explicit with stable request IDs and receipts.</td><td>Today a bad second attachment can return HTTP 400 after saving the first item. Exercise a bad body, a lost reply and a stale retry. Demand one intended result per identity, no unexplained partial commits.</td></tr>
+<tr><td>P1 · Agent tools</td><td>Add revision checks to handoff edits and a visible conflict resolution path. Preserve complete decision lists and make the visibility of copied briefs explicit.</td><td>All 18 scripted decisions survived with maintained fields, only three with deltas. Test concurrent edits, stale clients, omitted versus empty lists, private turns and clipboard previews.</td></tr>
+<tr><td>P1 · Code analysis</td><td>Resolve renamed imports and local callback assignments. Return evidence, ambiguity and the fallback set in the UI, MCP and CLI.</td><td>Find every previously missed fixture without losing current true positives. Track extra tests separately and validate on previously unseen, executable changes in both languages.</td></tr>
+<tr><td>P1 · Retrieval</td><td>Compare a tagged lexical index, exact alias boost, vector fusion and current hybrid using matched candidate budgets. Evaluate exact scans for narrow scopes.</td><td>On Cranfield, BM25 + vector scored 0.424 vs 0.398 for hybrid. Require a positive paired result on independently judged agent queries, no filter leaks and acceptable p95 before adoption.</td></tr>
+<tr><td>P2 · Connectors</td><td>Offer opt-in revision history with a highest-revision view for feeds with reliable upstream versions. Keep first-delivery behavior as the default.</td><td>Latest-state fidelity improved from 60% to 100% on generated edits. Require origin and file history preservation across both full and stale replays.</td></tr>
+<tr><td>P2 · Storage</td><td>Keep incremental uploads. Pilot chunk storage only for large, frequently edited binaries if observed usage justifies it.</td><td>The sparse example saved 71% in upload bytes. Chunking saved about 60% of payload on byte edits. Measure total allocated space, read cost, garbage collection and recovery on a representative copy.</td></tr>
+<tr><td>Keep · Runtime</td><td>Retain asynchronous writes and bounded workflow parallelism. Improve visibility of queue age, job ownership and per-instance failures.</td><td>Shared-thread release p95 was 28 vs 85 ms with polling. Parallel waits benefited, small transforms did not. Compare queue drain and final output as well as request time.</td></tr>
+</tbody></table>
+</div>
+</section>
+
+<section id="migration">
+<div class="eyebrow">03 / Data migration</div>
+<h2>Separate permanent records from rebuildable indexes</h2>
+<p class="intro">Keep one authoritative database, the same data volume, stable identifiers and a single application writer. Do not use conversation export, replaying client history or a fresh Git push to reconstruct the service. They cannot reproduce all stored state.</p>
+<details open><summary>1 · Establish recovery and a baseline</summary><div>
+<ol>
+<li>Record the endpoint, Compose project, database target, data and model volumes, application and DB image digests, extension versions and model cache revision. Preserve environment, secrets, OAuth configuration and client settings in the existing secret store. Record only references in the release log.</li>
+<li>Inventory counts and outstanding work by table and state. Record both live and deleted workspace paths, parent chains, all snapshot references, legacy file encodings, attachment ownership and connector cursors. Record enabled schedules, last successful runs, next due times and ingest errors. Identify every producer, including desktop hooks, scheduled harvesters and webhook senders.</li>
+<li>Establish comparable peak and quiet windows for at least one full daily cycle. Record p50/p95 per operation, traffic, timeouts, 5xx, MCP errors, write-to-ready lag, lock waits, WAL growth, disk space and pool pressure. Capture cumulative counters twice to distinguish new failures from history. Store only approved aggregate telemetry.</li>
+<li>Back up PostgreSQL and configuration. Verify checksums and restore into an isolated database with matching extensions. Keep outbound access, schedulers, sync, CLI mounts and write-capable integrations disabled. Validate permissions, manifests, exact IDs, private behavior and file digests. Time the recovery and record a named recovery owner.</li>
+<li>Prove recovery through a recent acknowledged write. For protection against database loss, validate an existing continuous recovery system or commission a physical base backup and an uninterrupted WAL archive with a tested replay target. A logical dump alone cannot replay subsequent WAL. If this needs a restart, plan that prerequisite separately. A restored database may still lose writes beyond the recovered log. Require a separate zero-loss solution if that failure mode is in scope.</li>
+</ol>
+<p><strong>Exit evidence</strong> — signed rehearsal record, source and restored counts at the same consistency point, zero missing or corrupt content, approved recovery time and data-loss objectives. Protect and expire test copies under the same rules as production.</p>
+</div></details>
+<details open><summary>2 · Deploy compatibility controls before enabling features</summary><div>
+<p>Develop and test a mode that can start with migrations, key seeding, stale-claim recovery, scheduled tasks, background sync and embedding workers disabled. A read-only connection should enforce passive mode. Restrict its traffic to verified read operations. A POST may be a search or a mutation, and apparently read-only calls may still issue tickets or update metadata.</p>
+<p>Use an explicit migration job under one owner. Apply only additive changes compatible with the old app. Prefer separate tables, bounded lock waits and short transactions. Rehearse every DDL statement under concurrent load. Build supported indexes concurrently where suitable and check index validity after cancellation or failure. Confirm the actual extension version supports the chosen build mode. Otherwise build on a separate derived table before swapping references. Never put a long index build on the API startup path.</p>
+<p>Implement a durable owner lease with an increasing generation for runners, schedulers, embedding workers and connector polling. Verify ownership on commits. Prevent a prior owner from publishing results after losing its lease. An external system may already have performed an action. Persist a dispatch receipt and reconcile ambiguous results with the destination before retrying. Keep the original server the sole owner until it is drained and fenced at handoff.</p>
+</div></details>
+<details open><summary>3 · Capture changes and backfill in small, restartable batches</summary><div>
+<p>Enable a transactional change log covering inserts, updates, relationship changes, visibility changes and deletions <strong>before</strong> the first scan. For old writers, capture changes at the database boundary or complete the compatibility handoff first. Store operation, stable key, source revision and tombstone state. Avoid copying private bodies or credentials into logs.</p>
+<p>Scan in primary-key order with durable checkpoints. Start in rehearsal with one worker and batches of at most 250 records or 8 MiB. Limit large files to one streamed object at a time. Tune using actual WAL growth, free space, lock duration and request latency. Commit a checkpoint only after the derived data commits. A repeat must be safe. Re-read the current authoritative row on a change, reject stale revisions and propagate deletions. Track every committed event through replay, including late commits. A maximum sequence value alone can skip an earlier uncommitted transaction.</p>
+<p>Catch up in the background. At the final write barrier, drain in-flight transactions, reconcile the tail and compare at one consistent point. Require zero unresolved events through that point. Keep capture active after switching readers. Simulate a worker crash, a privacy change and a deletion mid-scan. Verify recovery never resurrects a removed or hidden record.</p>
+</div></details>
+<div class="tablebox" tabindex="0" aria-label="Record preservation matrix">
+<table class="dense"><thead><tr><th>Data family</th><th>Carry forward</th><th>Build alongside</th><th>Acceptance check</th></tr></thead><tbody>
+<tr><td>Memory and handoffs</td><td>Topic, thread and message UUIDs, ordered turns, source agent, timestamps, tags, pins, private flags and the four current handoff fields.</td><td>Optional handoff version rows keyed by thread. Preserve current update semantics for older clients. Surface concurrent edits before allowing automatic merges.</td><td>Compare ordered IDs, exact field values and authorship. Test resume by ID, a private/public pair and simultaneous writers. A stale writer cannot silently replace newer decisions.</td></tr>
+<tr><td>Search and graph</td><td>Graph node and edge identities, evidence links, original text, model identity and existing 384-dimensional vectors.</td><td>Versioned search projection and entity terms keyed by memory ID. Refresh terms when entities or links change. Separate models into different vector generations. Reuse valid existing vectors for the same model.</td><td>Compare filtered top ten results, alias, paraphrase and scoped cases, including deletes and privacy changes. Recheck access against current owners before returning any hit. Verify index validity and representative plans.</td></tr>
+<tr><td>Projects and code</td><td>Project and workspace IDs, machines, paths, snapshot IDs, parents, immutable manifests, live file hashes and media source hashes.</td><td>Build versioned symbol and binding evidence against a pinned head. Recompute when the head changes. Keep stale media separate and leave manual links intact.</td><td>Resolve every historical nondeleted manifest hash and verify each current head. Compare code context, impact, trace, flows and changes. An old rename preview must fail safely against a moved head.</td></tr>
+<tr><td>Original bytes</td><td>Whole-file hash and length, text, legacy base64 and native binary bytes, attachment links and names, <code>private_origin</code>, ownership and attachment-only cleanup rules.</td><td>Optional chunk manifests map the existing content digest to ordered blocks. Keep legacy reads and writes available through rollback. Check attachment deletion and snapshot pins before any future cleanup.</td><td>Reconstruct the entire file and compare SHA-256, length, ranges, empty files and binary downloads. Test an original shared by a message and an old snapshot. No premature reclamation.</td></tr>
+<tr><td>Connectors and imports</td><td>Connector UUIDs, scoped external IDs, retention choices, provider cursors, recorded runs and client-side harvest watermarks.</td><td>Optional identity and revision mapping. Associate old records as a baseline of unknown upstream order unless a reliable revision exists. Keep new versions separate. Never infer missing earlier files.</td><td>Retry an existing ID, deliver a new revision followed by an older one, check original attachments, and compare cursor progress. Prevent a re-import from overwriting edited handoffs or privacy.</td></tr>
+<tr><td>Execution and access</td><td>Definitions, templates, schedules, next-run timestamps, execution state, encrypted or sensitive configuration, grants, keys and identity mappings.</td><td>Dispatch ledger and owner generation. Isolate the shadow service from external calls. Preserve existing endpoint and credentials. Refresh client instructions only when a compatible capability is live.</td><td>One owner, one recorded outcome per due job. Test cancellation, restoration, OAuth redirects, valid and revoked credentials, agent discovery, REST and WebSocket reconnect.</td></tr>
+</tbody></table>
+</div>
+</section>
+<section id="cutover">
+<div class="eyebrow">04 / Release procedure</div>
+<h2>Move traffic in two distinct steps</h2>
+<p class="intro">First establish a safe application handoff. Only then migrate individual read paths. The percentages below are proposed starting points for a rehearsal. Adjust them to the observed workload before authorizing production.</p>
+<div class="grid">
+<div class="card"><span class="tag">A · Application handoff</span><h3>Keep one writer reachable</h3>
+<ol>
+<li>Confirm all traffic goes through a stable routing layer that can drain requests, preserve TLS and WebSocket upgrades, and block direct backend access. If the current app owns the only reachable port, first prepare and test a transparent routing transition. If no transition is possible, stop here and schedule a controlled interruption.</li>
+<li>Warm a passive candidate on an isolated copy. After the passive-mode audit, connect it to the authoritative database read-only. Compare verified read calls in shadow. Keep writes, OAuth, tickets, sockets, external actions and cancellation requests with the current owner.</li>
+<li>Stop new automated starts and drain active jobs, pushes, imports and connector syncs. Pause harvesters at their current checkpoints. Enforce a short write admission barrier, queueing only requests that can be kept safely within their client timeouts. Preserve request IDs, ordering and preconditions. Never acknowledge a write before its actual commit. Abort to the current owner if drain or the time budget fails.</li>
+<li>After all old transactions finish, fence the previous writer, including direct DB access and background processes. Verify it cannot dispatch or commit. Reconcile the tail, transfer the generation and enable one new owner. Route writes and consistent reads to it. Release held requests once and reconcile any lost reply by identity.</li>
+<li>Reissue single-use WebSocket tickets on the new process. Reconnect clients, refetch authoritative state and test cancellation. Compare connector cursors and due schedules before resuming one producer at a time. Account for each missed interval without duplicate external actions.</li>
+</ol></div>
+<div class="card"><span class="tag">B · Feature rollout</span><h3>Promote one change at a time</h3>
+<ol>
+<li>Stay on original formats and read paths through one normal working cycle after the application switch. Record the known-good compatibility release as the rollback target. Do not restart the older, unmodified server against active jobs.</li>
+<li>Run shadow comparisons on approved read samples. Enforce identical authentication, privacy, project, date and source filters. Store only de-identified aggregate comparisons. Keep raw input and results in the protected system.</li>
+<li>Enable a feature for a controlled internal workspace or client. Then route 5%, 25%, 50% and 100% of eligible reads using a stable assignment. Keep every writer on the authoritative path. Never divide ownership by chance.</li>
+<li>At each stage require at least 30 minutes and 100 representative operations, with all critical paths tested. Extend the window on low volume. Compare to matched baseline periods and the concurrent control. Validate a peak cycle and one scheduled interval before full promotion.</li>
+<li>At full traffic, retain the old path, change log and rollback-tested image for at least two complete backup cycles and 14 days, whichever is longer. Extend for infrequent jobs. Remove legacy data only under a new change request after a second restore and dependency audit.</li>
+</ol></div>
+</div>
+<div class="callout"><strong>Agent contract check.</strong> Verify all 14 current MCP tools, seven code graph modes, prompts, guide and attachment paging. Run a controlled store and resume from two clients, a pinned download, a path impact check and a rename preview. Keep local client URLs and harvest checkpoints stable. A new URL or full import can trigger replays. Do not distribute skills that depend on a capability until every serving version supports it.</div>
+</section>
+<section id="rollback">
+<div class="eyebrow">05 / Stop conditions</div>
+<h2>Roll back the smallest change first</h2>
+<p class="intro">Record measurements outside the application process. The live request buffer and WebSocket hub are process-local. A restart can hide a failure spike. The thresholds below are proposed guardrails, not existing service commitments.</p>
+<div class="tablebox" tabindex="0" aria-label="Decision rules">
+<table><thead><tr><th>Signal</th><th>Proposed stop rule</th><th>Immediate response</th></tr></thead><tbody>
+<tr><td>Correctness or privacy</td><td>Any missing acknowledged record, digest mismatch, private exposure, duplicate external action, lost deletion or unexplained ownership change.</td><td>Stop promotion immediately. Isolate the affected feature, preserve evidence, protect the write log and route reads to the last verified path. Escalate access incidents. Reconcile every affected ID before resuming.</td></tr>
+<tr><td>Backfill pressure</td><td>Any blocked production write over 2 seconds, a new migration-related deadlock, sustained queue growth for 5 minutes or breach of the measured free-space reserve.</td><td>Pause derived writes. Inspect locks, queue age, WAL and I/O. Reduce batch size or concurrency and resume only from the last committed checkpoint.</td></tr>
+<tr><td>Request failures</td><td>Over two consecutive five-minute windows, comparable p95 exceeds control by 20% or error rate rises by 0.5 percentage points. Any critical timeout during handoff also stops promotion.</td><td>Route the affected cohort to the old reader. If before writer transfer, abandon the switch and drain held requests on the original owner. Low traffic requires manual review before proceeding.</td></tr>
+<tr><td>Ranking quality</td><td>Unresolved filter differences, a missed mandatory regression fixture, or no credible improvement on the preselected held-out quality target.</td><td>Keep current ranking. Inspect query-level losses and language-specific impact misses. Revise and rerun on fresh judgments before another trial.</td></tr>
+</tbody></table>
+</div>
+<div class="grid" style="margin-top:16px">
+<div class="card"><h3>After the new writer has committed</h3><p>Stop new dispatch, drain work, reconcile receipts and compare all commits since the switch. Fall back to the compatibility release on the <strong>same</strong> database only after it proves it can read every new record shape. Transfer the writer lease once. Keep additive schema and derived data. If compatibility fails, isolate the fault and fix forward.</p></div>
+<div class="card"><h3>If the authoritative data is damaged</h3><p>Fence writers and preserve the affected database and logs. Recover a separate copy to a known point. Reconcile later valid writes, privacy changes, deletions and external side effects before redirecting clients. Do not overwrite live data with an old dump. If acknowledged data cannot be accounted for, declare an incident and keep the unsafe operation paused.</p></div>
+</div>
+</section>
+
+<section id="checklist">
+<div class="eyebrow">06 / Rehearsal record</div>
+<h2>Release gates</h2>
+<p class="intro">Check each item only after recording the supporting evidence in a private change log. The page has no server connection and resets when reloaded. Export the checklist before closing it. A checked box records your assessment. It cannot verify system health or authorize a release.</p>
+<div class="row"><strong id="verdict" role="status">Hold for recovery evidence</strong><span class="tag" id="counter">0 / 16 recorded</span></div>
+<div class="grid" id="tasks">
+<div class="card"><h3>1 · Recovery owner</h3>
+<label><input type="checkbox" id="inventory">Inventory, version digests, write sources, enabled jobs and baseline metrics are recorded.</label>
+<label><input type="checkbox" id="backup">Verified backups, protected configuration and the original model cache are recoverable.</label>
+<label><input type="checkbox" id="restore">Isolated restore and recent-write recovery meet the agreed objectives. No external job ran.</label>
+<label><input type="checkbox" id="integrity">All active and historical references, original hashes, owners and privacy checks match.</label>
+</div>
+<div class="card"><h3>2 · Platform owner</h3>
+<label><input type="checkbox" id="passive">Passive boot produces no writes, migrations, job resets or connector activity.</label>
+<label><input type="checkbox" id="routing">Stable ingress, drain budget, client retries and WebSocket reconnection are rehearsed.</label>
+<label><input type="checkbox" id="owners">Fencing prevents two owners from dispatching or committing. External effects have receipts.</label>
+<label><input type="checkbox" id="compat">Fallback release reads new records. A rollback drill preserved writes made after handoff.</label>
+</div>
+<div class="card"><h3>3 · Data and feature owners</h3>
+<label><input type="checkbox" id="capture">Change capture covers edits, deletes and visibility changes, including late commits.</label>
+<label><input type="checkbox" id="replay">A stopped backfill resumes safely. There are no missing events through the consistency point.</label>
+<label><input type="checkbox" id="quality">Held-out search, impact, revision history and file range checks meet preselected targets.</label>
+<label><input type="checkbox" id="contract">MCP, REST, authorization, UI and agent versions passed a two-client compatibility test.</label>
+</div>
+<div class="card"><h3>4 · Release owner</h3>
+<label><input type="checkbox" id="alerts">Alerts, stop rules and capacity reserves are agreed. A responder is available for rollback.</label>
+<label><input type="checkbox" id="jobs">The rehearsal drained all current jobs and reconciled every due schedule and provider cursor.</label>
+<label><input type="checkbox" id="canary">A limited rollout rehearsal passed quality, integrity, error and latency checks under realistic load.</label>
+<label><input type="checkbox" id="review">The release owner reviewed the evidence and documented the fallback and retention period.</label>
+</div>
+</div>
+<div class="actions"><button type="button" class="primary" id="download">Export checklist</button><button id="print" type="button">Print plan</button><a href="#decision">Back to decision ↑</a><span id="exportMsg" role="status"></span></div>
+<noscript><p>Use the browser’s print command to keep your manual checks. Live totals and JSON export need JavaScript.</p></noscript>
+</section>
+<section id="evidence">
+<div class="eyebrow">07 / Evidence</div>
+<h2>Review the underlying behavior</h2>
+<ul>
+<li>Read the <a href="https://github.com/crzyc0d3r/neural-workbench/blob/main/benchmarks/baseline.md">measured baseline</a> and <a href="https://github.com/crzyc0d3r/neural-workbench/blob/main/benchmarks/README.md">experimental design</a>. These measurements support prioritization. Production capacity, cutover timing and lossless failover require separate rehearsals.</li>
+<li>Check the tested revision’s <a href="https://github.com/crzyc0d3r/neural-workbench/blob/681a9e967c5092ab0b2fcad369813cf816ce99d9/backend/src/db.rs">startup changes</a>, <a href="https://github.com/crzyc0d3r/neural-workbench/blob/681a9e967c5092ab0b2fcad369813cf816ce99d9/backend/src/taskgraph.rs">workflow recovery</a>, <a href="https://github.com/crzyc0d3r/neural-workbench/blob/681a9e967c5092ab0b2fcad369813cf816ce99d9/backend/src/main.rs">process-local state</a> and <a href="https://github.com/crzyc0d3r/neural-workbench/blob/681a9e967c5092ab0b2fcad369813cf816ce99d9/backend/src/workspaces.rs">snapshot manifests</a>.</li>
+<li>Use the <a href="https://github.com/crzyc0d3r/neural-workbench/blob/main/docs/operations.md">current operating procedure and recovery drill</a> and <a href="https://github.com/crzyc0d3r/neural-workbench/blob/main/docs/deployment-security.md">access guide</a>. Confirm the actual deployment configuration before acting.</li>
+<li>Consult PostgreSQL 17 on <a href="https://www.postgresql.org/docs/17/explicit-locking.html">locks acquired by schema operations</a>, <a href="https://www.postgresql.org/docs/17/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY">concurrent index creation and invalid builds</a> and <a href="https://www.postgresql.org/docs/17/continuous-archiving.html">continuous archiving and point-in-time recovery</a>.</li>
+</ul>
+</section>
+<footer><p class="small">Neural Workbench · Proposed implementation sequence · No credentials, database access or external scripts are required to read this plan.</p></footer>
+</main>
+<script>
+'use strict';
+const byId=id=>document.getElementById(id);
+const groups=[...document.querySelectorAll('#tasks .card')];
+const checks=[...document.querySelectorAll('#tasks input')];
+const reasons=['recovery evidence','compatibility controls','data reconciliation','release review'];
+function update(){
+ const n=checks.filter(x=>x.checked).length;
+ groups.forEach(group=>group.classList.toggle('done',!group.querySelector('input:not(:checked)')));
+ const first=groups.findIndex(g=>!g.classList.contains('done'));
+ const total=n+' / '+checks.length+' recorded';
+ byId('progress').value=n;
+ byId('counter').textContent=total;
+ byId('total').textContent=total;
+ byId('next').textContent=first===-1?'All boxes checked. Obtain explicit release authorization separately.':'Next review · '+groups[first].querySelector('h3').textContent;
+ byId('verdict').textContent=first<0?'Checklist complete · human approval required':'Hold for '+reasons[first];
+ byId('exportMsg').textContent='';
+}
+checks.forEach(c=>{c.checked=false;c.addEventListener('change',update)});
+update();
+byId('download').onclick=()=>{
+ const record={release:'681a9e9',time:new Date().toISOString(),status:byId('verdict').textContent,
+   note:'Manual assessment only. No automatic checks or deployment performed.',
+   checks:checks.map(c=>({id:c.id,owner:c.closest('.card').querySelector('h3').textContent,check:c.parentElement.textContent.trim(),recorded:c.checked}))};
+ const link=document.createElement('a');
+ link.href=URL.createObjectURL(new Blob([JSON.stringify(record,null,2)],{type:'application/json'}));
+ link.download='workbench-rehearsal-'+record.time.slice(0,10)+'.json';link.click();
+ setTimeout(()=>URL.revokeObjectURL(link.href),2000);
+ byId('exportMsg').textContent='Checklist prepared for download.';
+};
+byId('print').onclick=()=>window.print();
+let folded=[];
+addEventListener('beforeprint',()=>{folded=[...document.querySelectorAll('details:not([open])')];folded.forEach(d=>d.open=true)});
+addEventListener('afterprint',()=>folded.forEach(d=>d.open=false));
+const nav=[...document.querySelectorAll('nav a')];
+function highlight(){
+ const active=nav.filter(link=>byId(link.hash.slice(1)).getBoundingClientRect().top<135).pop()||nav[0];
+ for(const l of nav)l.classList.toggle('active',l===active);
+}
+addEventListener('scroll',highlight,{passive:true});highlight();
+</script>
+</body>
+</html>

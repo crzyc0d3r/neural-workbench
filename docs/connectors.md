@@ -66,6 +66,8 @@ curl --fail-with-body "$INGEST_URL" \
 
 The response is an ingestion run. The first successful import reports `memories_created: 1`. Replaying the example reports `memories_skipped: 1`. Each request accepts one object or an array of 1–200 objects. The server checks field mappings across the batch before writing. A storage failure can leave a partially written batch, so keep IDs stable for retries.
 
+An HTTP 400 can also follow a partial write. In the [connector benchmark](../benchmarks/connectors.md#independent-checks-on-the-real-server), invalid base64 in the second item left the first item committed. Correcting the file and sending the batch with the same IDs recovered both items without a duplicate. Validate files before submission and preserve IDs across retries. For a source whose records change over time, include an upstream revision in the mapped ID if each version must be retained. Readers then need to select the intended revision explicitly.
+
 - Field paths select nested object keys with dots. Defaults are `content`, `title` and `id`. Each record needs nonempty content. Missing titles use the connector name.
 - **Source ID** is the stable connector type suffix, such as `transit` in `custom:transit`. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The delivery URL uses the connector UUID.
 - A string or numeric record ID of up to 512 bytes identifies a record within this connector. Use a new ID to capture a revision. Without an ID, Brain matches title and content. Imports create shared `note` memories. Map only fields appropriate for everyone who can access this Brain.

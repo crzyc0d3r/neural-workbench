@@ -6,7 +6,19 @@ The default [Compose stack](../docker-compose.yml) publishes Brain on `127.0.0.1
 
 For upgrades, monitoring, a PostgreSQL restore drill and recovery procedures, see [Operating Neural Workbench](operations.md).
 
+### Decide who can share a server
+
+| Situation | Starting point |
+| --- | --- |
+| One trusted operator on one machine | Loopback binding. Treat local programs and containers on the Compose network as potential clients. |
+| Several trusted clients sharing the same memory | Secured mode over an encrypted path, one revocable key per integration, and a separate admin session for configuration. |
+| Clients need independent secrets, private workspaces or strictly read-only access | Separate installations and databases for each trust boundary. See the [credential table](#security-model-in-auth_modesecured) before connecting an agent. |
+
+A project is an organizational boundary. A credential can reach across projects, and a client requesting private results can receive data omitted from ordinary searches. Before connecting a new tool, consider which repositories, historical files, provider records and workflow outputs the agent can read or change.
+
 ## Deployment modes
+
+For a new shared deployment, start with the proxy or tunnel stopped and restrict inbound traffic. Run `docker compose config --quiet`, then `docker compose up -d --build db brain` and [verify access at the origin](#check-access-before-connecting-agents). The table gives the commands for the full deployment after that check. For an existing installation, follow the [upgrade procedure](operations.md#upgrade-the-application).
 
 | Mode | Settings | Compose command |
 | --- | --- | --- |
@@ -51,16 +63,32 @@ Set `CONNECTOR_SYNC_INTERVAL_SECS=0` to disable automatic connector polling. Man
 
 ### Check access before connecting agents
 
-First test the loopback service while the proxy is stopped, using the actual published port. `curl -fsS http://127.0.0.1:8787/api/auth/me` must report secured mode before you start a proxy. If publishing to a particular LAN address, perform the equivalent check behind a firewall on that address. Then run these checks without a token through the selected network path. Substitute the actual public URL.
+First test the origin while the proxy is stopped. Use the actual published port. If publishing to a particular LAN address, perform the equivalent check behind a firewall on that address. Then repeat through the selected network path by replacing the first line with the public HTTPS origin. The anonymous checks use curl's [default configuration bypass](https://curl.se/docs/manpage.html#-q) so a saved header cannot silently authenticate them.
 
 ```sh
-curl -fsS https://brain.example.com/api/health
-curl -fsS https://brain.example.com/api/auth/me
-curl -sS -o /dev/null -w '%{http_code}\n' https://brain.example.com/api/status
-curl -fsS https://brain.example.com/.well-known/oauth-protected-resource
+export BRAIN_URL=http://127.0.0.1:8787
+curl -qfsS "$BRAIN_URL/api/health"
+curl -qfsS "$BRAIN_URL/api/auth/me"
+curl -qsS -o /dev/null -w 'REST %{http_code}\n' "$BRAIN_URL/api/status"
+curl -qsS -o /dev/null -w 'MCP %{http_code}\n' -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$BRAIN_URL/mcp"
+curl -qfsS "$BRAIN_URL/.well-known/oauth-protected-resource"
 ```
 
-Expect `db: "connected"` and `pgvectorscale: true`, then `auth_mode: "secured"` and `authenticated: false`. The status request should return `401`. The advertised resource should use your public HTTPS host and end in `/mcp`. If anonymous status returns `200`, take the public route offline and recheck the effective settings. A public health check tests database connectivity even when no credentials are supplied.
+Expect `db: "connected"` and `pgvectorscale: true` with the bundled database, then `auth_mode: "secured"` and `authenticated: false`. The two protected requests should both return `401` at Brain. A browser GET to `/mcp` returns `405` and does not test authorization. The advertised resource should use your public HTTPS host and end in `/mcp`. If anonymous status or tool discovery returns `200`, take the public route offline and recheck the effective settings. A public health check only establishes database connectivity. A redirect to an upstream login page requires a separate check at the origin.
+
+Next use **Agent Setup** to create a normal client key with `mcp` and `api` only. Load it privately into `BRAIN_CLIENT_TOKEN` in a separate shell, set `BRAIN_URL` to the trusted origin, and run the following commands from the repository root with shell tracing off.
+
+```sh
+for endpoint in status auth/keys
+do
+  printf 'Authorization: Bearer %s\n' "${BRAIN_CLIENT_TOKEN:?Load a client key first}" |
+    curl -qsS -H @- -o /dev/null -w "$endpoint %{http_code}\n" "$BRAIN_URL/api/$endpoint"
+done
+BRAIN_API_KEY="$BRAIN_CLIENT_TOKEN" node scripts/check-brain.mjs --url "$BRAIN_URL"
+```
+
+Expect `status 200`, `auth/keys 403` and successful MCP discovery. A `401` indicates an absent, invalid or expired credential. A `403` means Brain recognized the credential but denied this operation. If listing keys succeeds with the proposed client credential, investigate its scopes and the access mode before distributing it.
 
 ## Security model in `AUTH_MODE=secured`
 
@@ -73,15 +101,20 @@ Expect `db: "connected"` and `pgvectorscale: true`, then `auth_mode: "secured"` 
 
 Most [REST handlers](reference.md#rest-api-endpoints) accept any valid Bearer token, including an OAuth token. The [authentication code](../backend/src/auth.rs) checks specific scopes for MCP and admin operations. Treat each client as a trusted participant across projects. In particular, ordinary credentials can push workspace files, read historical file versions, attach files and use import routes. Giving a token only the `api` scope excludes it from MCP but still permits authenticated REST writes.
 
-**Private files and memories.** The private flag filters default results. Authorized API clients can request private data and [direct thread and handoff requests](../backend/src/api.rs) can return private turns by ID. Attachment listings and downloads check the parent thread or memory and accept `include_private=true` on each request. The server stores original content in the shared database. Anyone with sufficient application or database access can read it. Keep secrets out of agent uploads and treat the entire database as sensitive.
+**Private files and memories.** The private flag filters default results. Authorized API clients can request private data and [direct thread and handoff requests](../backend/src/api.rs) can return private turns by ID. [Attachment listings and downloads](../backend/src/attachments.rs) check the parent thread, memory and any retained private-origin marker from a thread merge. Each request needs its own `include_private=true` to include protected files. The server stores original content in the shared database. Anyone with sufficient application or database access can read it. Keep secrets out of agent uploads and treat the entire database as sensitive.
 
 **Admin operations** include key management, `/api/export`, `/api/restore`, connector configuration and manual sync, live MCP ingestion, Plaud OAuth start and exchange, applying a semantic rename, deleting an attachment link directly, and changes to workflow model profiles or database connections. Removing a parent memory or thread can also remove its attachments. Review the impact of ordinary write tools before granting access. The authenticated `/api/import` route also accepts Brain JSON and can update existing records. Only import snapshots you trust. Keep the user approval step for [rename previews](code-graph.md#rename-a-symbol) even when the caller has admin credentials.
 
-**Key rotation.** Revoke individual client keys in **Agent Setup**. A server-side `BRAIN_API_KEY` seeds an admin key at startup. [Database initialization](../backend/src/db.rs) reactivates the matching key if it is still configured. To retire it, remove or replace the server setting, recreate the service and revoke the old database entry.
+### Rotate access without losing track of clients
+
+- **Normal client key.** Record the client name and key ID, issue a replacement with explicit scopes and run the two access checks above. Update the client, reconnect it and revoke the old key in **Agent Setup**. Verify the old key now receives `401` on `/api/status`. Repeat for any local hooks or scheduled clients using that key.
+- **Server-provisioned key.** A server-side `BRAIN_API_KEY` seeds an admin key at startup. [Database initialization](../backend/src/db.rs) reactivates the matching key and grants it admin privileges whenever the setting remains present. To retire it, remove or replace the server setting, [recreate the service safely](operations.md#upgrade-the-application) and revoke the old database entry. Check local workflow MCP steps before removing the key.
+- **Admin session.** Changing the configured passcode and recreating the service invalidates prior admin sessions. API keys and OAuth credentials have separate lifetimes. If a credential may have leaked, restrict access immediately, revoke affected credentials and review external provider access and workflow history. A restored backup may reinstate credentials revoked since its capture.
 
 ### Workflows and connectors
 
 - **Execution.** Shell commands, external CLI agents and related schedules require admin privileges. Test Step executes the selected node. Check commands, provider destinations and input data before running a template or enabling a schedule.
+- **Delegated credentials.** A [local MCP workflow step](../backend/src/taskgraph.rs) can fall back to the server's configured admin key when the step provides no token. Its effective authority can differ from the operator's browser session. Review stored tool arguments and destinations as carefully as scheduled commands.
 - **Database access.** The [SQL checks](../backend/src/workflow_providers.rs) restrict write mode, inline connection strings and certain internal tables to admins. Use read-only database credentials where possible. Authenticated users can run permitted queries against saved connections.
 - **Secrets.** List responses mask configured secret fields. The database still contains provider credentials, connection strings and connector configuration needed at runtime. Protect database dumps, host mounts, `.env`, copied setup snippets and workflow output.
 - **Files.** Review a workspace upload before confirming it. Recursive imports can include ignored secrets. A newer snapshot can remove a current path while older snapshots still retain its contents. [Source extraction](code-graph.md#connect-documents-and-media) keeps text and provenance. Uploading an original via the file routes retains the bytes separately. **Keep original attachments** is opt-in for provider sync. Disable it to stop future retention and review existing files separately.
@@ -116,18 +149,25 @@ Brain JSON omits project and workspace records, workspace files and snapshots, e
 For a secured server, set `BRAIN_URL` to the base URL and load an admin Bearer token into `BRAIN_ADMIN_TOKEN` in the current shell. The example deliberately includes private material. Run the commands from a private backup directory outside the repository.
 
 ```sh
+set -eu
 umask 077
-curl -fsS -H "Authorization: Bearer $BRAIN_ADMIN_TOKEN" \
-  "$BRAIN_URL/api/export?format=json&include_private=true" \
-  -o brain-backup.json
+archive="brain-export-$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
+printf 'Authorization: Bearer %s\n' "${BRAIN_ADMIN_TOKEN:?Load an admin token first}" |
+  curl -qfsS -H @- "$BRAIN_URL/api/export?format=json&include_private=true" \
+    -o "$archive.partial"
+mv "$archive.partial" "$archive"
+wc -c "$archive"
 ```
 
-Test recovery in an isolated instance first. Verify `RESTORE_URL` and use a separate token for that target. Restore merges records by identity and can overwrite matching turns or handoffs. Back up the target before applying a snapshot. Compare the uncompressed JSON file size with the target's `IMPORT_MAX_BODY_MB` and any proxy limits. Use database recovery for very large installations.
+Test recovery in an isolated instance first. Verify `RESTORE_URL` and use a separate token for that target. Restore merges records by identity and can overwrite matching turns or handoffs. Back up the target before applying a snapshot. Compare the uncompressed JSON file size with the target's `IMPORT_MAX_BODY_MB` and any proxy limits. Use database recovery for very large installations. Keep `archive` set to the verified file in the same shell. The check below catches an identical URL. Different URLs can still reach the same database, so [verify the target independently](operations.md#identify-the-running-database).
 
 ```sh
-curl -fsS -H "Authorization: Bearer $RESTORE_ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' --data-binary @brain-backup.json \
-  "$RESTORE_URL/api/restore"
+set -eu
+test -s "$archive"
+test "${RESTORE_URL:?Choose a separate target}" != "${BRAIN_URL:?Set the original source URL}"
+printf 'Authorization: Bearer %s\n' "${RESTORE_ADMIN_TOKEN:?Load the target token}" |
+  curl -qfsS -H @- -H 'Content-Type: application/json' --data-binary "@$archive" \
+    "$RESTORE_URL/api/restore"
 ```
 
 Check the response counts, inspect a known thread and graph link, then watch `GET /api/status` until the embedding queue drains. Download one original attachment and verify its SHA-256 against the exported hash. For an instance-level check, follow the [isolated recovery drill](operations.md#rehearse-recovery-in-isolation).

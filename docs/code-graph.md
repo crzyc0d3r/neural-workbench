@@ -30,7 +30,10 @@ The [static parser](../backend/src/code_parser.rs) recognizes JavaScript, TypeSc
 
 ## Explore a workspace
 
-![Workspace code graph with files, links and the inspection panel](screens/code-graph.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/code-graph.png">
+  <img src="screens/light/code-graph.png" width="100%" alt="Workspace code graph with files, links and the inspection panel">
+</picture>
 
 | Question | Where to look | How to interpret it |
 | --- | --- | --- |
@@ -50,7 +53,10 @@ The graph infers some calls from names and imports. Dynamic dispatch, runtime re
 2. **After a push**, open **Changes**, select an earlier **From** snapshot, leave **To** on the latest, and choose **Analyze impact**. This action requires a nonempty comparison ending at the current head. Snapshot impact compares content hashes, then traces dependents of the changed files against the current graph.
 3. Check **Changed symbols**, **Upstream entry points** and **Affected tests** when present. For example, if an API handler still calls a removed calculator, inspect the call site and include a request-level test as well as a calculator test.
 
-![A sample comparison reaches four direct and eleven indirect dependents, including three test files](screens/code-impact.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/code-impact.png">
+  <img src="screens/light/code-impact.png" width="100%" alt="Why this rating and the affected files and tests for a change">
+</picture>
 
 Open **Why this rating?** for the evidence. The [rating rules](../backend/src/code_intelligence.rs) run in this order.
 
@@ -64,6 +70,12 @@ Open **Why this rating?** for the evidence. The [rating rules](../backend/src/co
 **Affected tests** suggests files by path and symbol name. Run them yourself. Direct and indirect counts measure distinct dependent nodes. Several callers can share one file. Counts are computed before the display limit. **Show more** expands a partial graph to 150 nodes. **Export this analysis as JSON** saves the current response, including its snapshot IDs, evidence and completeness indicators.
 
 For automated review, inspect `truncated`, `impact.depth_limited`, `impact.unmatched_paths`, `stats.ambiguous_calls`, `stats.skipped_files` and `skipped_diffs`. Symbol comparisons share a 24 MiB budget across changed source pairs, smallest first. Larger changes still receive file-level analysis. Responses include up to 100 suggested test files, 20 upstream entry points and 150 changed symbols.
+
+### Choose a test set
+
+Treat a symbol query as a starting point. Compare it with a second query in **Changes** mode using the affected file path. Review tests returned only by the file query. Inspect import aliases, callbacks and callers of sibling exports. When those two results disagree, include the disputed paths in the review and run the wider suite before merging.
+
+In the [measured example](../benchmarks/baseline.md#impact-analysis), symbol impact selected 78 of 90 affected tests and missed aliases and callbacks. File impact selected all 90 plus six unrelated tests. The benchmark uses generated Python and JavaScript programs. An empty list in a real project still needs an independent check.
 
 ## Check local Git changes
 
@@ -98,7 +110,10 @@ An agent can perform the same path-only check with [`code_graph_query`](mcp-prot
 node scripts/brain-sync.mjs pull --workspace "$WS" --snapshot "$SNAPSHOT" --path ../atlas-review --dry-run
 ```
 
-![Rename preview with the declaration, imported names, call sites and a test](screens/code-rename.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/code-rename.png">
+  <img src="screens/light/code-rename.png" width="100%" alt="Rename preview with a declaration, imported references and call sites">
+</picture>
 
 The index accepts identifiers up to 128 ASCII characters. Use letters, digits or underscores, with no leading digit. JavaScript and TypeScript can also use `$`. Choose a different name if the worker reports a collision or a reserved word.
 
@@ -130,7 +145,10 @@ Choose the storage behavior first.
 | WAV, MP3, M4A, OGG and FLAC | Local speech recognition for up to 15 minutes |
 | MP4, MOV, MKV and WebM | Embedded subtitles when readable, otherwise speech recognition from the audio track |
 
-![A source inspector with exact line references and links to symbols](screens/graph-sources.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screens/graph-sources.png">
+  <img src="screens/light/graph-sources.png" width="100%" alt="A source inspector with exact line references and links to symbols">
+</picture>
 
 Open a source, then click a line number to review its extracted text. Click an endpoint to open that node in the graph. **Extracted** identifies explicit structure, **resolved** links a reference to a known name or path, and **inferred** marks a proposed relationship. Check OCR, speech and model-generated descriptions against the original before relying on them.
 
