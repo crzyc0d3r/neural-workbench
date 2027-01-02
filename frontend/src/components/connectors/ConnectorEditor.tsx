@@ -155,7 +155,9 @@ export function ConnectorEditor({ definition, existing, onClose, onSave }: Props
             const wide = ['url', 'json'].includes(field.kind) || field.key === 'path';
             return (
               <label key={field.key} className={wide ? 'sm:col-span-2' : ''}>
-                <span className="ui-label">{field.label}{required && ' *'}</span>
+                <span className="ui-label">
+                  {field.key === 'max_items' || field.key === 'max_messages' ? 'Records per batch' : field.label}{required && ' *'}
+                </span>
                 {field.kind === 'json' ? (
                   <>
                     <textarea rows={3} className="ui-textarea font-mono !text-xs" name={`config.${field.key}`} required={required}
@@ -174,6 +176,11 @@ export function ConnectorEditor({ definition, existing, onClose, onSave }: Props
                     defaultValue={secret ? '' : String(saved ?? '')}
                     required={required}
                   />
+                )}
+                {(field.key === 'max_items' || field.key === 'max_messages') && (
+                  <span className="block mt-1 text-xs text-[var(--text-secondary)]">
+                    Sync runs one batch. Use History to scan multiple batches.
+                  </span>
                 )}
               </label>
             );

@@ -1204,6 +1204,8 @@ pub async fn patch_memory_handler(
             is_private = COALESCE($5, is_private),
             tags = COALESCE($6, tags),
             role = COALESCE($7, role),
+            metadata = CASE WHEN $8 AND source_connector_id IS NOT NULL
+                THEN metadata || '{"connector_local_edit":true}'::jsonb ELSE metadata END,
             embedding_status = CASE WHEN $8 THEN 'pending' ELSE embedding_status END,
             embedding_claimed_at = CASE WHEN $8 THEN NULL ELSE embedding_claimed_at END,
             updated_at = now()

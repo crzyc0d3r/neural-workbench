@@ -20,6 +20,7 @@ Use `Content-Type: application/json` for JSON bodies. Application errors have th
 | Keep an original with an existing message | [Upload the bytes to the memory](#file-attachments) | Save the attachment `id` for downloads. Verify bytes using `blob_hash`. |
 | Publish a versioned file for a project | [PUT a workspace blob](#projects-workspaces-and-code) | Save the new snapshot ID for repeatable reads. Refresh the ID before the next write. |
 | Check if the service can accept work | [`GET /api/health`, then `GET /api/status`](#dashboard-sessions-and-live-events) | Check the database probe, active embedding device and queue. Verify specific writes by ID. |
+| Start a resumable import | [Control a connector history job](#connector-history-jobs) | Save the connector UUID and the returned job UUID. Inspect `sync_jobs` before retrying a request. |
 | Import revisions from an upstream provider | [Configure a custom connector](connectors.md) | Retain the connector UUID and stable record IDs. Use a revision-specific ID when every version must remain available. |
 
 ### Access and request limits
@@ -287,8 +288,9 @@ The [connector catalog](connectors.md) includes `email_m365`, `email_gmail`, `em
 
 | Method & path | Role |
 | --- | --- |
-| `GET/POST /api/connectors`, `PATCH/DELETE /api/connectors/{id}` | List catalog definitions, authorization defaults and connectors with secret fields masked. Admins can create, edit and remove them. |
-| `POST /api/connectors/{id}/sync`, `GET /api/connectors/{id}/runs` | Trigger a pull as an admin or inspect recent runs. |
+| `GET/POST /api/connectors`, `PATCH/DELETE /api/connectors/{id}` | List catalog definitions, authorization defaults, current `sync_jobs` and connectors with secret fields masked. Admins can create, edit and remove them. |
+| `POST /api/connectors/{id}/sync`, `GET /api/connectors/{id}/runs` | Trigger a single pull as an admin or inspect up to 100 ordinary runs. |
+| `POST /api/connectors/{id}/history` | Start or control a [resumable history job](#connector-history-jobs) as an admin. Returns the job immediately. |
 | `POST /api/connectors/{id}/ingest` | Send one JSON object or an array of up to 200 records to an enabled custom connector. Requires authentication in secured mode. Returns an ingestion run. |
 | `POST /api/connectors/m365/oauth/start`, `GET /api/connectors/m365/oauth/callback` | Start and complete Microsoft 365 browser authorization. |
 | `POST /api/connectors/m365/device/start`, `POST /api/connectors/m365/device/poll` | Request a device code and check authorization progress. |
@@ -299,6 +301,51 @@ The [connector catalog](connectors.md) includes `email_m365`, `email_gmail`, `em
 | `GET /api/export`, `POST /api/restore` | Export JSON or Markdown and restore Brain JSON as an admin. Read [backup coverage and privacy limits](deployment-security.md#backups-and-disaster-recovery) first. |
 
 The dedicated restore endpoint accepts the snapshot directly or inside `data`. The ordinary authenticated import route also accepts `format: "brain_json"` with a snapshot in `data` and uses the same restoration logic. Restrict ordinary access to trusted clients, even when you reserve the backup endpoints for administrators.
+
+### Connector history jobs
+
+Use [Connectors → History](connectors.md#import-older-records) or send an admin request to `POST /api/connectors/{id}/history`. The path identifies a saved pull connector. Custom JSON and direct uploads use their own ingest routes. A successful start returns the queued job. Keep its `id` for subsequent commands.
+
+For example, this Bash request starts a bounded import for a secured test connector. Set `BRAIN_URL` to the server base URL, `BRAIN_TOKEN` to a private admin token and `CONNECTOR_ID` to the connector UUID. Set `JOB_ID` to the returned `id` before sending further commands. The examples use curl and jq.
+
+```bash
+curl --fail-with-body -sS "${BRAIN_URL:?}/api/connectors/${CONNECTOR_ID:?}/history" \
+  -H "Authorization: Bearer ${BRAIN_TOKEN:?}" -H 'Content-Type: application/json' \
+  --data '{"action":"start","mode":"full","batch_size":25,"since":"2026-10-01","until":"2026-12-31","max_items":100}' \
+  | jq '{id,connector_id,status,mode,batch_size,max_items}'
+```
+
+| Start field | Accepted values and effect |
+| --- | --- |
+| `action`, `mode` | Set `action` to `"start"`. Choose `"full"` to fill gaps, `"incremental"` to check for new and changed records or `"reindex"` to queue embeddings for retained text. See [provider behavior](connectors.md#how-each-source-is-scanned). |
+| `batch_size` | Optional integer from 1 to 200. Defaults to the connector’s `max_messages` or `max_items`, then 50. |
+| `since`, `until` | Optional inclusive `YYYY-MM-DD` bounds. Either can stand alone. Records without a usable date are excluded when filtering. |
+| `max_items` | Optional positive integer up to 9,007,199,254,740,991. Caps records scanned across all batches, including skips. Omit or use `null` for no cap. |
+| `follow_updates` | Optional boolean, default `false`. Requires both dates and the total cap to be absent or null. After success the scheduler uses incremental jobs when the connector and server allow automatic pulls. |
+
+To import all available records and follow updates, send `{"action":"start","mode":"full","batch_size":25,"follow_updates":true}`. Each connector has one current job. A new start replaces the completed, failed or cancelled job, including its summary and follow setting. Poll `GET /api/connectors` and match the connector UUID in `sync_jobs`. Compare the returned job ID with the one you saved before sending a command.
+
+```bash
+curl --fail-with-body -sS "$BRAIN_URL/api/connectors" \
+  -H "Authorization: Bearer $BRAIN_TOKEN" \
+  | jq --arg c "$CONNECTOR_ID" '.sync_jobs[] | select(.connector_id == $c)'
+
+# Pause the job whose ID you saved from the start response.
+curl --fail-with-body -sS "$BRAIN_URL/api/connectors/$CONNECTOR_ID/history" \
+  -H "Authorization: Bearer $BRAIN_TOKEN" -H 'Content-Type: application/json' \
+  --data "$(jq -nc --arg id "${JOB_ID:?}" '{action:"pause",id:$id}')"
+```
+
+| Action with job `id` | Valid source status | Result |
+| --- | --- | --- |
+| `pause` | `queued`, `running`, `retrying` | `paused`. Allow the current batch to finish before resuming. |
+| `resume` | `paused`, `failed` | `queued` with a fresh retry budget and the saved checkpoint. |
+| `cancel` | `queued`, `running`, `retrying`, `paused`, `failed` | `cancelled`. Clears follow mode and retains committed records. |
+| `unfollow` | `completed` with `follow_updates=true` | Keeps the completed result and restores ordinary scheduled pulls. |
+
+The response includes settings, status, timestamps, [progress counts](connectors.md#understand-progress-and-recover), `last_error` and `next_retry_at`. The source count `available` can be null. Provider cursors, credentials and replay receipts stay on the server. If a start response is lost, check `sync_jobs` before resubmitting. HTTP 400 indicates malformed options or a missing job ID. HTTP 409 can indicate a stale ID, incompatible transition or busy connector. Refresh before acting again.
+
+The [history worker](../backend/src/connectors/history.rs) allows 20 minutes per batch. Retryable failures get up to five retries with delays starting at 10 seconds and doubling each time. Provider retry instructions can extend the delay up to one day. The checkpoint advances only after a successful batch. Already committed records remain visible when a later record fails.
 
 ## Command line
 
@@ -354,7 +401,7 @@ The table uses [Compose defaults](../docker-compose.yml) unless noted. [`.env.ex
 
 **Workflow models and search.** Compose passes `OLLAMA_HOST` and optional `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `TAVILY_API_KEY` and `BRAVE_API_KEY`. Saved profiles also support vLLM, LM Studio, llama.cpp, custom OpenAI-compatible endpoints and CLI agents. From the container, use a reachable host address such as `http://host.docker.internal:1234/v1` for LM Studio.
 
-**Server-only settings.** [`config.rs`](../backend/src/config.rs) reads `CONNECTOR_SYNC_INTERVAL_SECS` (default `300`, `0` disables automatic sync), `M365_CLIENT_ID` (built-in public client), `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. The stock Compose service does **not** forward these four entries from `.env`. To override them in Docker, pass them through `services.brain.environment` in a local Compose override. The worker checks eligible connectors every 30 seconds and enforces a 30-second minimum between repeat syncs.
+**Server-only settings.** [`config.rs`](../backend/src/config.rs) reads `CONNECTOR_SYNC_INTERVAL_SECS` (default `300`, `0` disables automatic sync), `M365_CLIENT_ID` (built-in public client), `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. The stock Compose service does **not** forward these four entries from `.env`. To override them in Docker, pass them through `services.brain.environment` in a local Compose override. The worker checks eligible connectors every 30 seconds and enforces a 30-second minimum between scheduled pulls. Disabling that schedule also stops future follow-up checks. Explicit [history jobs](#connector-history-jobs) run independently.
 
 **Runtime paths.** The image sets `BRAIN_TYPESCRIPT_LIB=/app/rename/typescript.js`. A native build looks in the checkout's `frontend/node_modules/typescript/lib` by default. JS/TS rename needs Node, and Python rename needs `python3`. Set `BRAIN_WHISPER_CLI` to override the `whisper-cli` executable. The optional `BRAIN_HOST_WORKSPACE_ROOT` supplies an alternate directory for workflow execution when the registered local path is missing. Existing server paths take priority over temporary files materialized from the stored workspace. Pass any overrides through the actual service environment.
 

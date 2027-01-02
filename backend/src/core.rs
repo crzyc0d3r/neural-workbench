@@ -642,6 +642,12 @@ async fn store_turn_tx_once(
     let mut tx = state.pool.begin().await?;
 
     let topic = upsert_topic_tx(&mut tx, &input.topic).await?;
+    let import = crate::connectors::history::active();
+    if let Some(job) = import {
+        if input.source_connector_id != Some(job.connector_id) || external_id.is_none() || messages.len() != 1 {
+            return Err(AppError::BadRequest("History imports require one identified connector record.".into()));
+        }
+    }
 
     if let Some(eid) = external_id {
         #[derive(sqlx::FromRow)]
@@ -651,7 +657,7 @@ async fn store_turn_tx_once(
             source_connector_id: Option<Uuid>,
         }
         if let Some(existing) = sqlx::query_as::<_, ExistingExtRow>(
-            "SELECT id, thread_id,source_connector_id FROM memories WHERE memory_type = $1 AND external_id = $2 LIMIT 1 FOR KEY SHARE",
+            "SELECT id, thread_id,source_connector_id FROM memories WHERE memory_type = $1 AND external_id = $2 LIMIT 1 FOR UPDATE",
         )
         .bind(memory_type)
         .bind(eid)
@@ -665,7 +671,21 @@ async fn store_turn_tx_once(
                     return Err(AppError::Conflict("External ID belongs to a different connector".into()));
                 }
                 crate::attachments::attach_all(&mut tx,existing.id,attachments).await?;
+            }
+            let mut refreshed = false;
+            if let Some(job) = import {
+                if existing.source_connector_id == Some(job.connector_id) {
+                    refreshed = crate::connectors::history::revisit(
+                        &mut tx, job, existing.id, input, &messages[0].1
+                    ).await?;
+                }
+                crate::connectors::history::record(&mut tx, job, existing.id, false, refreshed).await?;
+            }
+            if import.is_some() || !attachments.is_empty() {
                 tx.commit().await?;
+                if refreshed {
+                    state.worker_notify.notify_one();
+                }
             } else {
                 tx.rollback().await?;
             }
@@ -943,6 +963,9 @@ async fn store_turn_tx_once(
     )
     .await?;
 
+    if let Some(job) = import {
+        crate::connectors::history::record(&mut tx, job, primary_mem_id, true, false).await?;
+    }
     tx.commit().await?;
 
     let latency_ms = start.elapsed().as_millis() as u64;

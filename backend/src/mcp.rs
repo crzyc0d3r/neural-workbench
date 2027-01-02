@@ -563,6 +563,8 @@ async fn dispatch_tool(
                         SET content = COALESCE($2, content),
                             summary = COALESCE($3, summary),
                             tags = COALESCE($4, tags),
+                            metadata = CASE WHEN $5 AND source_connector_id IS NOT NULL
+                                THEN metadata || '{"connector_local_edit":true}'::jsonb ELSE metadata END,
                             embedding_status = CASE WHEN $5 THEN 'pending' ELSE embedding_status END,
                             embedding_claimed_at = CASE WHEN $5 THEN NULL ELSE embedding_claimed_at END,
                             updated_at = now()

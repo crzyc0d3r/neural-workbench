@@ -956,7 +956,38 @@ export interface ConnectorDefinition {
   }[];
 }
 
+export type SyncMode = 'full' | 'incremental' | 'reindex';
+
+export type SyncJobRequest =
+  | { action: 'start'; mode: SyncMode; follow_updates?: boolean; batch_size: number; since?: string; until?: string; max_items: number | null }
+  | { action: 'pause' | 'resume' | 'cancel' | 'unfollow'; id: string };
+
+export interface SyncJob {
+  id: string;
+  connector_id: string;
+  status: 'queued' | 'running' | 'retrying' | 'paused' | 'completed' | 'failed' | 'cancelled';
+  mode: SyncMode;
+  follow_updates: boolean;
+  batch_size: number;
+  since: string | null;
+  until: string | null;
+  max_items: number | null;
+  available: number | null;
+  scanned: number;
+  processed: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  deferred: number;
+  failed: number;
+  last_error: string | null;
+  next_retry_at: string | null;
+  updated_at: string;
+  finished_at: string | null;
+}
+
 export interface ConnectorInventory {
+  sync_jobs?: SyncJob[];
   connectors: IngestionConnectorDto[];
   catalog: ConnectorDefinition[];
   oauth_defaults?: ConnectorOAuthDefaultsDto;

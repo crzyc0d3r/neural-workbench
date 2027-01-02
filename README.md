@@ -23,7 +23,8 @@ Suppose you agree on a pricing rule in ChatGPT, review the code in Claude Code a
 | [Recover the reasoning behind a decision](docs/workbench.md#2-search) | Search words, meaning or linked concepts. Filter by author and date, explore a neighborhood in the knowledge graph and open the original conversation. |
 | [Compare work across machines](docs/workbench.md#6-projects) | Give each checkout a workspace. Browse folders, preview code, compare two snapshots and recover an earlier file, including binary assets and uncommitted edits. |
 | [Review the impact of a change](docs/code-graph.md) | Follow callers, imports and possible execution paths. Inspect suggested tests, preview a semantic rename and trace references in documents, diagrams or recordings. |
-| [Bring in external records](docs/connectors.md) | Connect a mailbox, meeting archive, MCP service or application sending JSON. Map fields, choose file retention and inspect retries. |
+| [Bring in external records](docs/connectors.md) | Connect a mailbox, Plaud account or MCP server. Map incoming JSON fields and choose which original files to retain. |
+| [Import older records and follow changes](docs/connectors.md#import-older-records) | Scan a date range or the full source in batches. Pause and resume, inspect skipped records, follow updates or rebuild embeddings from retained text. |
 | [Automate repeatable work](docs/workflows.md) | Connect searches, SQL, models, local commands and transformations. Run independent branches in parallel, schedule a workflow and inspect each step’s output. |
 | [Check the running system](docs/workbench.md#10-analytics) | Watch live MCP requests and errors. Check database health, indexing queues, file storage, workflow failures and activity by source. |
 

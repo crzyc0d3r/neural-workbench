@@ -48,6 +48,8 @@ import type {
   SetupConfigsResponse,
   StatusResponse,
   StoreTurnResult,
+  SyncJob,
+  SyncJobRequest,
   SyncWorkspaceResponse,
   TaskRunDetailResponse,
   TaskRunDto,
@@ -1189,6 +1191,13 @@ export const api = {
   async syncConnector(id: string): Promise<IngestionRunDto> {
     return request<IngestionRunDto>(`/api/connectors/${encodeURIComponent(id)}/sync`, {
       method: 'POST',
+    });
+  },
+
+  async connectorHistory(id: string, payload: SyncJobRequest): Promise<SyncJob> {
+    return request<SyncJob>(`/api/connectors/${encodeURIComponent(id)}/history`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 

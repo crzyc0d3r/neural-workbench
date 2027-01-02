@@ -87,6 +87,9 @@ pub fn spawn_background_worker(state: Arc<AppState>) {
         });
     }
 
+    // Explicit jobs must still resume when automatic polling is disabled.
+    tokio::spawn(crate::connectors::history::worker(state.clone()));
+
     // 4. Periodic background auto-sync for enabled connectors (Plaud MCP, M365, Gmail, IMAP, External MCP)
     let sync_interval_secs = state.config.connector_sync_interval_secs;
     if sync_interval_secs > 0 {

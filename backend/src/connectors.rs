@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod files;
+pub(crate) mod history;
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
 
@@ -575,6 +576,7 @@ pub async fn list_connectors_handler(
         .is_some();
     Ok(Json(json!({
         "connectors": connectors,
+        "sync_jobs": history::list(&state.pool).await?,
         "catalog": CONNECTOR_CATALOG,
         "oauth_defaults": {
             "google_client_id_configured": has_google_id,
@@ -653,6 +655,7 @@ pub async fn patch_connector_handler(
     Json(req): Json<UpdateConnectorRequest>,
 ) -> AppResult<Json<IngestionConnector>> {
     require_admin(&state, &headers).await?;
+    let _guard = history::idle(&state.pool, id).await?;
 
     let existing = sqlx::query_as::<_, IngestionConnector>(
         r#"
@@ -751,6 +754,7 @@ pub async fn delete_connector_handler(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
     require_admin(&state, &headers).await?;
+    let _guard = history::idle(&state.pool, id).await?;
 
     let deleted = sqlx::query("DELETE FROM ingestion_connectors WHERE id = $1")
         .bind(id)
@@ -899,6 +903,8 @@ pub async fn run_due_connector_syncs(state: &Arc<AppState>, sync_interval_secs: 
         FROM ingestion_connectors c
         WHERE c.enabled = true
           AND c.connector_type NOT LIKE 'custom:%'
+          AND NOT EXISTS (SELECT 1 FROM connector_sync_jobs j WHERE j.connector_id=c.id
+              AND j.status IN ('queued','running','retrying','paused'))
           AND c.last_status NOT IN ('pending_oauth', 'pending_device_code')
           AND (
               (c.last_sync_at IS NULL AND c.created_at < now() - interval '120 seconds')
@@ -928,6 +934,14 @@ pub async fn run_due_connector_syncs(state: &Arc<AppState>, sync_interval_secs: 
     for connector in due {
         if !connector_ready_for_auto_sync(&connector) {
             continue;
+        }
+        match history::schedule(&state.pool, connector.id).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(connector_id = %connector.id, error = %e, "Cannot schedule incremental sync");
+                continue;
+            }
         }
         match execute_connector_sync(state, &connector).await {
             Ok(run) => {
@@ -1117,7 +1131,25 @@ pub async fn execute_connector_sync(
             "Send records to this connector’s /ingest endpoint.".into(),
         ));
     }
-    execute_connector_run(state, connector, None).await
+    let _guard = history::idle(&state.pool, connector.id).await?;
+    let connector = history::connector(&state.pool, connector.id).await?;
+    execute_connector_run(state, &connector, None).await
+}
+
+async fn pull_page(
+    state: &AppState,
+    connector: &IngestionConnector,
+    page: Option<&mut history::Page>,
+) -> AppResult<(IngestResponse, Option<Value>)> {
+    match connector.connector_type.as_str() {
+        "email_imap" => sync_imap_connector(state, connector, page).await,
+        "email_gmail" => sync_gmail_connector(state, connector, page).await,
+        "email_m365" => sync_m365_connector(state, connector, page).await,
+        "email_mbox" => sync_mbox_connector(state, connector, page).await.map(|r| (r,None)),
+        "plaud" => sync_plaud_connector(state, connector, page).await,
+        "mcp_source" => sync_mcp_connector(state, connector, page).await.map(|r| (r,None)),
+        other => Err(AppError::BadRequest(format!("Unsupported connector_type: {other}"))),
+    }
 }
 
 async fn execute_connector_run(
@@ -1144,21 +1176,7 @@ async fn execute_connector_run(
             .await
             .map(|r| (r, None))
     } else {
-        match connector.connector_type.as_str() {
-            "email_imap" => sync_imap_connector(state, connector).await,
-            "email_gmail" => sync_gmail_connector(state, connector).await,
-            "email_m365" => sync_m365_connector(state, connector).await,
-            "email_mbox" => sync_mbox_connector(state, connector)
-                .await
-                .map(|r| (r, None)),
-            "plaud" => sync_plaud_connector(state, connector).await,
-            "mcp_source" => sync_mcp_connector(state, connector)
-                .await
-                .map(|r| (r, None)),
-            other => Err(AppError::BadRequest(format!(
-                "Unsupported connector_type: {other}"
-            ))),
-        }
+        pull_page(state, connector, None).await
     };
 
     match sync_result {
@@ -2140,6 +2158,13 @@ pub async fn read_imap_tagged_response<R: AsyncRead + Unpin>(
 /// Parses raw IMAP FETCH response bytes (handling RFC 3501 `{N}\r\n<N bytes>` literals)
 /// into `(Option<uid>, rfc822_bytes)` pairs.
 pub fn parse_imap_fetch_literals(data: &[u8]) -> Vec<(Option<u64>, Vec<u8>)> {
+    imap_fetch_slices(data)
+        .into_iter()
+        .map(|(uid, bytes)| (uid, bytes.to_vec()))
+        .collect()
+}
+
+fn imap_fetch_slices(data: &[u8]) -> Vec<(Option<u64>, &[u8])> {
     let mut results = Vec::new();
     let mut pos = 0usize;
     let mut current_uid: Option<u64> = None;
@@ -2166,7 +2191,7 @@ pub fn parse_imap_fetch_literals(data: &[u8]) -> Vec<(Option<u64>, Vec<u8>)> {
 
         if let Some(lit_len) = parse_imap_literal_len(line) {
             let end = pos.saturating_add(lit_len).min(data.len());
-            let lit_bytes = data[pos..end].to_vec();
+            let lit_bytes = &data[pos..end];
             pos = end;
             let upper_line = line_str.to_ascii_uppercase();
             if upper_line.contains("RFC822") || upper_line.contains("BODY[]") {
@@ -2272,23 +2297,30 @@ async fn read_imap_line_transport(
     }
 }
 
-async fn read_imap_exact_transport(
+// Read directly into one response buffer. Keep the bytes following the
+// literal in the line reader for the next FETCH attribute or completion.
+async fn append_imap_literal(
     stream: &mut ImapTransport,
     buf: &mut Vec<u8>,
     len: usize,
-) -> AppResult<Vec<u8>> {
-    while buf.len() < len {
-        let mut tmp = [0u8; 8192];
-        let n = tokio::time::timeout(Duration::from_secs(30), stream.read_buf(&mut tmp))
+    raw: &mut Vec<u8>,
+) -> AppResult<()> {
+    let end = raw.len() + len;
+    raw.reserve_exact(len + 1024);
+    raw.extend(buf.drain(..buf.len().min(len)));
+    let mut tmp = [0u8; 16384];
+    while raw.len() < end {
+        let remaining = (end - raw.len()).min(tmp.len());
+        let n = tokio::time::timeout(Duration::from_secs(30), stream.read_buf(&mut tmp[..remaining]))
             .await
             .map_err(|_| AppError::Internal("IMAP literal read timed out".into()))?
             .map_err(|e| AppError::Internal(format!("IMAP literal read error: {e}")))?;
         if n == 0 {
             return Err(AppError::Internal("Unexpected EOF in IMAP literal".into()));
         }
-        buf.extend_from_slice(&tmp[..n]);
+        raw.extend_from_slice(&tmp[..n]);
     }
-    Ok(buf.drain(..len).collect())
+    Ok(())
 }
 
 async fn send_imap_cmd(
@@ -2304,7 +2336,6 @@ async fn send_imap_cmd(
         .map_err(|e| AppError::Internal(format!("IMAP write error: {e}")))?;
 
     let mut raw_bytes = Vec::new();
-    let mut literals = Vec::new();
 
     loop {
         let line = read_imap_line_transport(stream, buf).await?;
@@ -2314,14 +2345,8 @@ async fn send_imap_cmd(
         raw_bytes.extend_from_slice(&line);
 
         if let Some(lit_len) = parse_imap_literal_len(&line) {
-            if lit_len > 32 * 1024 * 1024 {
-                return Err(AppError::BadRequest(format!(
-                    "IMAP literal size {lit_len} exceeds 32MB safety cap"
-                )));
-            }
-            let lit_data = read_imap_exact_transport(stream, buf, lit_len).await?;
-            raw_bytes.extend_from_slice(&lit_data);
-            literals.push(lit_data);
+            mail_history::check_literal_size(lit_len, history::active().is_some())?;
+            append_imap_literal(stream, buf, lit_len, &mut raw_bytes).await?;
             continue;
         }
 
@@ -2334,7 +2359,7 @@ async fn send_imap_cmd(
                 if upper.starts_with("OK") || upper.starts_with("NO") || upper.starts_with("BAD") {
                     return Ok(ImapResponseBlock {
                         raw_bytes,
-                        literals,
+                        literals: Vec::new(),
                         status_ok,
                         status_line: trimmed.to_string(),
                     });
@@ -2365,9 +2390,12 @@ pub fn format_imap_login_error(host: &str, status_line: &str) -> AppError {
     }
 }
 
+mod mail_history;
+
 async fn sync_imap_connector(
     state: &AppState,
     connector: &IngestionConnector,
+    mut page: Option<&mut history::Page>,
 ) -> AppResult<(IngestResponse, Option<Value>)> {
     let mut effective_cfg = connector.config.clone();
     let had_explicit_host = effective_cfg
@@ -2422,7 +2450,14 @@ async fn sync_imap_connector(
         .and_then(|v| v.as_u64())
         .unwrap_or(50)
         .clamp(1, 200) as usize;
-    let last_uid = cfg.get("last_uid").and_then(|v| v.as_u64()).unwrap_or(0);
+    if [username, password, mailbox]
+        .iter()
+        .any(|v| v.contains(['\n', '\r', '\0']))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid control character in IMAP configuration.".into(),
+        ));
+    }
 
     let tcp = tokio::time::timeout(
         Duration::from_secs(15),
@@ -2497,11 +2532,17 @@ async fn sync_imap_connector(
         )));
     }
 
-    let search_cmd = if last_uid > 0 {
-        format!("UID SEARCH UID {}:*", last_uid + 1)
-    } else {
-        "UID SEARCH ALL".to_string()
-    };
+    let validity = mail_history::uid_validity(&select_resp.raw_bytes)?;
+    let scope = sha256_hex_bytes(
+        json!([host, port, username, mailbox, validity]).to_string().as_bytes(),
+    );
+    let (last_uid, through) = mail_history::imap_checkpoint(cfg, &scope, page.as_deref())?;
+    let search_cmd = mail_history::imap_search(
+        last_uid,
+        through,
+        page.as_ref().and_then(|p| p.since),
+        page.as_ref().and_then(|p| p.until),
+    )?;
     let search_resp = send_imap_cmd(&mut stream, &mut buf, "A003", &search_cmd).await?;
     if !search_resp.status_ok {
         return Err(AppError::Internal(format!(
@@ -2510,30 +2551,25 @@ async fn sync_imap_connector(
         )));
     }
 
-    let search_text = String::from_utf8_lossy(&search_resp.raw_bytes);
-    let mut uids: Vec<u64> = Vec::new();
-    for line in search_text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("* SEARCH") {
-            for tok in rest.split_whitespace() {
-                if let Ok(u) = tok.parse::<u64>() {
-                    if u > last_uid {
-                        uids.push(u);
-                    }
-                }
-            }
-        }
-    }
-
-    if uids.len() > max_messages {
-        let start = uids.len() - max_messages;
-        uids = uids[start..].to_vec();
-    }
-
+    let (uids, available, high) = mail_history::imap_batch(
+        &search_resp.raw_bytes,
+        last_uid,
+        through,
+        page.as_ref().map_or(max_messages, |p| p.batch_size),
+        page.is_none() && last_uid == 0 && cfg.get("last_uid_scope").is_none(),
+    )?;
+    let mut res = IngestResponse {
+        items_processed: 0,
+        memories_created: 0,
+        memories_skipped: 0,
+        nodes_created: 0,
+        edges_created: 0,
+        memory_ids: Vec::new(),
+    };
+    // Small fetch groups bound raw memory independently of the job page size.
+    // Only durable imports can commit each group before finishing the page.
     let mut parsed_emails = Vec::new();
-    let mut max_uid_seen = last_uid;
-
-    for (chunk_idx, chunk) in uids.chunks(25).enumerate() {
+    for (chunk_idx, chunk) in uids.chunks(4).enumerate() {
         let uid_set = chunk
             .iter()
             .map(|u| u.to_string())
@@ -2544,7 +2580,7 @@ async fn sync_imap_connector(
             &mut stream,
             &mut buf,
             &tag,
-            &format!("UID FETCH {uid_set} (UID RFC822)"),
+            &format!("UID FETCH {uid_set} (UID BODY.PEEK[])"),
         )
         .await?;
         if !fetch_resp.status_ok {
@@ -2554,38 +2590,54 @@ async fn sync_imap_connector(
             )));
         }
 
-        let messages = parse_imap_fetch_literals(&fetch_resp.raw_bytes);
-        for (uid_opt, raw_msg) in messages {
-            if let Some(u) = uid_opt {
-                if u > max_uid_seen {
-                    max_uid_seen = u;
-                }
-            }
-            parsed_emails.push(files::parse_email(&raw_msg, files::enabled(&connector.config))?);
+        for raw_msg in mail_history::imap_bodies(&fetch_resp.raw_bytes, chunk)? {
+            parsed_emails.push(files::parse_email(raw_msg, files::enabled(&connector.config))?);
+        }
+        drop(fetch_resp);
+        if page.is_some() || chunk.last() == uids.last() {
+            let group = ingest_parsed_emails(
+                state,
+                std::mem::take(&mut parsed_emails),
+                &connector.topic_slug,
+                Some(connector.id),
+                None,
+                None,
+            )
+            .await?;
+            res.items_processed += group.items_processed;
+            res.memories_created += group.memories_created;
+            res.memories_skipped += group.memories_skipped;
+            res.nodes_created += group.nodes_created;
+            res.edges_created += group.edges_created;
+            res.memory_ids.extend(group.memory_ids);
         }
     }
 
     let _ = send_imap_cmd(&mut stream, &mut buf, "A999", "LOGOUT").await;
 
-    let res = ingest_parsed_emails(
-        state,
-        parsed_emails,
-        &connector.topic_slug,
-        Some(connector.id),
-        None,
-        None,
-    )
-    .await?;
-
-    let host_was_inferred = !had_explicit_host;
-    let updated_cfg = if max_uid_seen > last_uid || host_was_inferred {
-        let mut next = effective_cfg;
-        if max_uid_seen > last_uid {
-            if let Some(obj) = next.as_object_mut() {
-                obj.insert("last_uid".to_string(), json!(max_uid_seen));
-            }
+    let max_uid_seen = uids.last().copied().unwrap_or(last_uid);
+    if let Some(p) = page.as_deref_mut() {
+        p.scanned = uids.len();
+        if through.is_none() {
+            p.available = Some(available);
         }
-        Some(next)
+        if available > uids.len() {
+            // Set a finite upper bound on the first page, even for a busy inbox.
+            let through = through.unwrap_or(high);
+            p.next = Some(json!({"scope":scope,"last_uid":max_uid_seen,"through":through}));
+        } else {
+            p.next_watermark = Some(json!({"scope":scope,"last_uid":max_uid_seen}));
+        }
+        // Backfilling older dates must not advance the scheduled IMAP cursor.
+        return Ok((res, None));
+    }
+    let updated_cfg = if max_uid_seen > last_uid
+        || !had_explicit_host
+        || cfg["last_uid_scope"] != scope
+    {
+        effective_cfg["last_uid"] = json!(max_uid_seen);
+        effective_cfg["last_uid_scope"] = json!(scope);
+        Some(effective_cfg)
     } else {
         None
     };
@@ -2773,6 +2825,7 @@ async fn upsert_gmail_connector_record(
                     "email",
                     "mailbox",
                     "last_uid",
+                    "last_uid_scope",
                 ] {
                     obj.remove(stale_key);
                 }
@@ -3598,162 +3651,20 @@ async fn refresh_gmail_access_token(
     Ok(new_access)
 }
 
+mod mail_gmail;
+
 async fn sync_gmail_connector(
     state: &AppState,
     connector: &IngestionConnector,
+    mut page: Option<&mut history::Page>,
 ) -> AppResult<(IngestResponse, Option<Value>)> {
     let mut cfg = connector.config.clone();
-    let mut cfg_dirty = false;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-
-    let has_refresh = cfg
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .is_some();
-
-    let mut refreshed_this_run = false;
-    let mut access_token = if m365_token_needs_refresh(&cfg) && has_refresh {
-        let tok = refresh_gmail_access_token(
-            &client,
-            &mut cfg,
-            state.config.google_client_id.as_deref(),
-            state.config.google_client_secret.as_deref(),
-        )
-        .await?;
-        cfg_dirty = true;
-        refreshed_this_run = true;
-        tok
-    } else if let Some(tok) = cfg
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-    {
-        tok
-    } else if has_refresh {
-        let tok = refresh_gmail_access_token(
-            &client,
-            &mut cfg,
-            state.config.google_client_id.as_deref(),
-            state.config.google_client_secret.as_deref(),
-        )
-        .await?;
-        cfg_dirty = true;
-        refreshed_this_run = true;
-        tok
-    } else {
-        return Err(AppError::BadRequest(
-            "Gmail connector requires 'access_token' or 'refresh_token'".into(),
-        ));
-    };
-
-    let api_base_raw = cfg
-        .get("api_base_url")
-        .or_else(|| cfg.get("api_base"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(DEFAULT_GMAIL_API_BASE)
-        .to_string();
-    validate_http_url(&api_base_raw, "api_base")?;
-    let api_base = api_base_raw.trim_end_matches('/');
-
-    let max_messages = cfg
-        .get("max_messages")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(50)
-        .clamp(1, 200);
-    let query = cfg
-        .get("query")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let mut list_url = format!(
-        "{api_base}/gmail/v1/users/me/messages?maxResults={max_messages}"
-    );
-    if !query.is_empty() {
-        let encoded_q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-        list_url.push_str(&format!("&q={encoded_q}"));
-    }
-
-    let mut list_resp = client
-        .get(&list_url)
-        .bearer_auth(&access_token)
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("Gmail list request failed: {e}")))?;
-
-    if list_resp.status() == reqwest::StatusCode::UNAUTHORIZED && has_refresh && !refreshed_this_run
-    {
-        access_token = refresh_gmail_access_token(
-            &client,
-            &mut cfg,
-            state.config.google_client_id.as_deref(),
-            state.config.google_client_secret.as_deref(),
-        )
-        .await?;
-        cfg_dirty = true;
-        list_resp = client
-            .get(&list_url)
-            .bearer_auth(&access_token)
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("Gmail retry list request failed: {e}")))?;
-    }
-
-    if !list_resp.status().is_success() {
-        let status = list_resp.status();
-        let body = list_resp.text().await.unwrap_or_default();
-        return Err(AppError::Internal(format!(
-            "Gmail messages list failed ({status}): {body}"
-        )));
-    }
-    let list_json: Value = list_resp
-        .json()
-        .await
-        .map_err(|e| AppError::Internal(format!("Invalid Gmail list JSON: {e}")))?;
-
-    let msg_refs = list_json
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut parsed_emails = Vec::new();
-    for item in msg_refs {
-        let Some(msg_id) = item.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let msg_url = format!("{api_base}/gmail/v1/users/me/messages/{msg_id}?format=raw");
-        let msg_resp = client
-            .get(&msg_url)
-            .bearer_auth(&access_token)
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("Gmail message fetch failed: {e}")))?;
-        if !msg_resp.status().is_success() {
-            let status = msg_resp.status();
-            let body = msg_resp.text().await.unwrap_or_default();
-            return Err(AppError::Internal(format!(
-                "Gmail message fetch {msg_id} failed ({status}): {body}"
-            )));
-        }
-        let msg_json: Value = msg_resp
-            .json()
-            .await
-            .map_err(|e| AppError::Internal(format!("Invalid Gmail message JSON: {e}")))?;
-        if let Some(raw_b64) = msg_json.get("raw").and_then(|v| v.as_str()) {
-            parsed_emails.push(files::parse_gmail(raw_b64, &connector.config)?);
-        }
-    }
-
+    let (parsed_emails, cfg_dirty) = mail_gmail::read(
+        &mut cfg,
+        Some((state, connector)),
+        page.as_deref_mut(),
+    )
+    .await?;
     let res = ingest_parsed_emails(
         state,
         parsed_emails,
@@ -5211,6 +5122,7 @@ pub fn m365_graph_message_to_store_input(
 async fn sync_m365_connector(
     state: &AppState,
     connector: &IngestionConnector,
+    mut page: Option<&mut history::Page>,
 ) -> AppResult<(IngestResponse, Option<Value>)> {
     let mut cfg = connector.config.clone();
     let mut cfg_dirty = false;
@@ -5239,6 +5151,7 @@ async fn sync_m365_connector(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
 
@@ -5252,6 +5165,9 @@ async fn sync_m365_connector(
     let mut access_token = if m365_token_needs_refresh(&cfg) && has_refresh {
         let tok =
             refresh_m365_access_token(&client, &mut cfg, &state.config.m365_client_id).await?;
+        if let Some(p) = page.as_deref_mut() {
+            p.save_credentials(state, connector, &cfg).await?;
+        }
         cfg_dirty = true;
         refreshed_this_run = true;
         tok
@@ -5268,36 +5184,30 @@ async fn sync_m365_connector(
             })?
     };
 
-    let encoded_folder: String =
-        url::form_urlencoded::byte_serialize(folder.as_bytes()).collect();
     let keep_files = files::enabled(&cfg);
-    let attachment_field = if keep_files { ",hasAttachments" } else { "" };
-    let messages_url = format!(
-        "{graph_base}/v1.0/me/mailFolders/{encoded_folder}/messages?$top={max_messages}&$orderby=receivedDateTime%20desc&$select=id,internetMessageId,conversationId,subject,bodyPreview,body,from,toRecipients,receivedDateTime,webLink{attachment_field}"
-    );
+    let mut request = mail_history::GraphPage::start(
+        &graph_base,
+        &folder,
+        cfg["account_email"].as_str().unwrap_or(""),
+        keep_files,
+        max_messages as usize,
+        page.as_deref(),
+    )?;
 
-    let mut resp = client
-        .get(&messages_url)
-        .bearer_auth(&access_token)
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("Microsoft Graph mail fetch failed: {e}")))?;
+    let mut resp = request.fetch(&client, &access_token).await?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && has_refresh && !refreshed_this_run {
         access_token =
             refresh_m365_access_token(&client, &mut cfg, &state.config.m365_client_id).await?;
+        if let Some(p) = page.as_deref_mut() {
+            p.save_credentials(state, connector, &cfg).await?;
+        }
         cfg_dirty = true;
-        resp = client
-            .get(&messages_url)
-            .bearer_auth(&access_token)
-            .send()
-            .await
-            .map_err(|e| {
-                AppError::Internal(format!("Microsoft Graph mail retry fetch failed: {e}"))
-            })?;
+        resp = request.fetch(&client, &access_token).await?;
     }
 
-    if cfg_dirty {
+    // Durable jobs already saved rotated credentials with a conditional write.
+    if cfg_dirty && page.is_none() {
         let _ = sqlx::query(
             "UPDATE ingestion_connectors SET config = $2, updated_at = now() WHERE id = $1",
         )
@@ -5307,27 +5217,7 @@ async fn sync_m365_connector(
         .await;
     }
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(AppError::Internal(format!(
-            "Microsoft Graph mailFolders/{folder}/messages returned {status}: {body}"
-        )));
-    }
-
-    let payload: Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::Internal(format!("Invalid Microsoft Graph messages JSON: {e}")))?;
-
-    let mut raw_messages = payload
-        .get("value")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    // Process oldest-first within the fetched batch so conversation threads read chronologically
-    raw_messages.reverse();
-
+    let mut raw_messages = request.response(resp, page.as_deref_mut()).await?;
     let mut items_processed = 0usize;
     let mut memories_created = 0usize;
     let mut memories_skipped = 0usize;
@@ -5350,9 +5240,15 @@ async fn sync_m365_connector(
                 Some(cached)
             } else {
                 let db_tid: Option<Uuid> = sqlx::query_scalar(
-                    "SELECT id FROM threads WHERE metadata->>'m365_conversation_id' = $1 ORDER BY updated_at DESC LIMIT 1",
+                    "SELECT t.id FROM threads t
+                     WHERE NOT t.is_private AND t.metadata->>'m365_conversation_id' = $1
+                       AND EXISTS (SELECT 1 FROM memories m WHERE m.thread_id=t.id
+                                   AND m.source_connector_id=$2 AND NOT m.is_private
+                                   AND m.metadata->>'conversation_id'=$1)
+                     ORDER BY t.updated_at DESC LIMIT 1",
                 )
                 .bind(cid)
+                .bind(connector.id)
                 .fetch_optional(&state.pool)
                 .await?;
                 if let Some(tid) = db_tid {
@@ -5369,7 +5265,9 @@ async fn sync_m365_connector(
             &connector.topic_slug,
             &folder,
             Some(connector.id),
-            existing_tid,
+            // Without an explicit ID the generic store can reuse a different
+            // account's thread by subject, topic and date alone.
+            Some(existing_tid.unwrap_or_else(Uuid::new_v4)),
         )?;
         if keep_files {
             input.attachments = files::graph_attachments(&graph_base, &access_token, msg).await?;
@@ -5377,7 +5275,8 @@ async fn sync_m365_connector(
         items_processed += 1;
         let res = store_turn(state, input).await?;
 
-        if let Some(cid) = conv_id {
+        // A global Message-ID duplicate can belong to another mailbox.
+        if let Some(cid) = mail_history::new_conversation(conv_id, res.skipped) {
             conv_thread_cache.insert(cid.clone(), res.thread_id);
             if existing_tid.is_none() {
                 let _ = sqlx::query(
@@ -5417,11 +5316,22 @@ async fn sync_m365_connector(
 // MBOX Connector Sync
 // =============================================================================
 
+mod page_mail;
+mod page_source;
+
 async fn sync_mbox_connector(
     state: &AppState,
     connector: &IngestionConnector,
+    mut page: Option<&mut history::Page>,
 ) -> AppResult<IngestResponse> {
     let cfg = &connector.config;
+    if let Some(job) = page.as_deref_mut() {
+        let parsed = page_mail::read(cfg, job).await?;
+        return ingest_parsed_emails(
+            state, parsed, &connector.topic_slug, Some(connector.id), None, None,
+        ).await;
+    }
+
     let inline_content = cfg
         .get("content")
         .or_else(|| cfg.get("mbox"))
@@ -6183,12 +6093,37 @@ impl PlaudMcpCallError {
     }
 }
 
+impl From<AppError> for PlaudMcpCallError {
+    fn from(error: AppError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+// Preview sync has historically treated optional fields as best effort.
+// A resumable job cannot commit a partially assembled recording. Propagate
+// transport / provider errors so the worker retries the same durable page.
+fn plaud_detail<T>(
+    result: Result<T, PlaudMcpCallError>,
+    durable: bool,
+) -> Result<Option<T>, PlaudMcpCallError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if durable => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+fn plaud_page_error() -> PlaudMcpCallError {
+    AppError::BadGateway("Plaud returned an incomplete or non-advancing content page.".into()).into()
+}
+
 async fn post_plaud_mcp_rpc(
     client: &reqwest::Client,
     mcp_url: &str,
     bearer_token: Option<&str>,
     session_id: &mut Option<String>,
     payload: Value,
+    job: Option<&mut history::Page>,
 ) -> Result<Option<Value>, PlaudMcpCallError> {
     let mut req = client
         .post(mcp_url)
@@ -6209,6 +6144,18 @@ async fn post_plaud_mcp_rpc(
         )))
     })?;
 
+    if let Some(page) = job {
+        if !resp.status().is_success() {
+            page.retry_after(&resp);
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(PlaudMcpCallError::Unauthorized("HTTP 401".into()));
+            }
+            return Err(PlaudMcpCallError::Transport(AppError::BadGateway(format!(
+                "Plaud MCP returned HTTP {}", resp.status()
+            ))));
+        }
+    }
+
     if let Some(hdr) = resp.headers().get("mcp-session-id") {
         if let Ok(s) = hdr.to_str() {
             if !s.trim().is_empty() {
@@ -6224,7 +6171,9 @@ async fn post_plaud_mcp_rpc(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.text().await.map_err(|_| {
+        PlaudMcpCallError::Transport(AppError::BadGateway("Plaud MCP response was interrupted.".into()))
+    })?;
 
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(PlaudMcpCallError::Unauthorized(if body.trim().is_empty() {
@@ -6264,6 +6213,7 @@ async fn call_plaud_mcp_tool(
     rpc_id: &mut i64,
     tool_name: &str,
     arguments: Value,
+    mut job: Option<&mut history::Page>,
 ) -> Result<Value, PlaudMcpCallError> {
     let cur_id = *rpc_id;
     *rpc_id += 1;
@@ -6281,13 +6231,35 @@ async fn call_plaud_mcp_tool(
                 "arguments": arguments
             }
         }),
+        job.as_deref_mut(),
     )
     .await?;
 
-    let Some(tool_res) = res_opt else {
+    plaud_result(tool_name, res_opt, job.is_some())
+}
+
+fn plaud_result(
+    tool: &str,
+    response: Option<Value>,
+    durable: bool,
+) -> Result<Value, PlaudMcpCallError> {
+    let listing = matches!(tool, "list_recordings" | "list_files");
+    let Some(result) = response else {
+        if durable && listing {
+            return Err(plaud_page_error());
+        }
         return Ok(Value::Null);
     };
-    unwrap_plaud_mcp_tool_result(&tool_res).map_err(PlaudMcpCallError::Tool)
+    match unwrap_plaud_mcp_tool_result(&result) {
+        // An unfinished recording is an expected source state. The final
+        // readiness check counts it as deferred if no other content is ready.
+        Err(err) if durable && !listing && matches!(err.code.to_ascii_uppercase().as_str(),
+            "NOT_READY" | "CONTENT_NOT_READY" | "TRANSCRIPT_NOT_READY" | "NOT_TRANSCRIBED"
+            | "TRANSCRIBING" | "PROCESSING" | "PENDING" | "NO_CONTENT" | "EMPTY_CONTENT"
+        ) => Ok(Value::Null),
+        Err(err) => Err(PlaudMcpCallError::Tool(err)),
+        Ok(data) => Ok(data),
+    }
 }
 
 fn render_plaud_oauth_callback_html(
@@ -7076,6 +7048,7 @@ async fn fetch_plaud_mcp_account_identity(
                 }
             }
         }),
+        None,
     )
     .await
     .ok()?;
@@ -7091,6 +7064,7 @@ async fn fetch_plaud_mcp_account_identity(
             "method": "notifications/initialized",
             "params": {}
         }),
+        None,
     )
     .await;
 
@@ -7102,6 +7076,7 @@ async fn fetch_plaud_mcp_account_identity(
         &mut rpc_id,
         "get_current_user",
         json!({}),
+        None,
     )
     .await
     .ok()?;
@@ -7297,6 +7272,7 @@ async fn complete_plaud_code_exchange(
 async fn refresh_plaud_access_token(
     client: &reqwest::Client,
     cfg: &mut Value,
+    job: Option<&mut history::Page>,
 ) -> AppResult<String> {
     let refresh_token = cfg
         .get("refresh_token")
@@ -7367,6 +7343,10 @@ async fn refresh_plaud_access_token(
         .map_err(|e| AppError::BadGateway(format!("Plaud OAuth token refresh failed: {e}")))?;
 
     if !resp.status().is_success() {
+        if let Some(job) = job {
+            job.retry_after(&resp);
+            return Err(AppError::BadGateway(format!("Plaud token refresh returned HTTP {}", resp.status())));
+        }
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         return Err(AppError::BadGateway(format!(
@@ -7417,12 +7397,15 @@ async fn read_plaud_v2_content_pages(
     file_id: &str,
     content_id: &str,
     max_pages: usize,
-) -> Option<(String, Vec<Value>)> {
+    mut job: Option<&mut history::Page>,
+) -> Result<Option<(String, Vec<Value>)>, PlaudMcpCallError> {
     let mut text_chunks = Vec::new();
     let mut all_items = Vec::new();
     let mut cursor: Option<String> = None;
 
-    for _ in 0..max_pages {
+    let mut seen = HashSet::new();
+    let limit = if job.is_some() { 1024 } else { max_pages };
+    for index in 0..limit {
         let mut args = json!({
             "file_id": file_id,
             "content_id": content_id,
@@ -7439,12 +7422,17 @@ async fn read_plaud_v2_content_pages(
             rpc_id,
             "read_content",
             args,
+            job.as_deref_mut(),
         )
         .await
         {
             Ok(v) => v,
+            Err(e) if job.is_some() => return Err(e),
             Err(_) => break,
         };
+        if job.is_some() && page.is_null() {
+            return Ok(None);
+        }
 
         if let Some(s) = page.as_str() {
             if !s.trim().is_empty() {
@@ -7462,36 +7450,25 @@ async fn read_plaud_v2_content_pages(
             all_items.extend(items.iter().cloned());
         }
 
-        let complete = page
-            .get("complete")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let next_cur = page
-            .get("next_cursor")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or_else(|| {
-                page.get("next")
-                    .and_then(|n| n.get("cursor"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-            });
-
-        if complete || next_cur.is_none() {
+        let next = page_source::cursor(&page);
+        if page_source::has_more(&page) == Some(false) { break; }
+        let Some(next) = next else {
+            if job.is_some() && page_source::has_more(&page) == Some(true) {
+                return Err(plaud_page_error());
+            }
             break;
+        };
+        if job.is_some() && (index + 1 == limit || !seen.insert(next.to_string())) {
+            return Err(plaud_page_error());
         }
-        cursor = next_cur;
+        cursor = Some(next.to_string());
     }
 
     let joined_text = text_chunks.join("");
     if joined_text.trim().is_empty() && all_items.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some((joined_text, all_items))
+        Ok(Some((joined_text, all_items)))
     }
 }
 
@@ -7503,10 +7480,11 @@ async fn fetch_plaud_v2_recordings(
     rpc_id: &mut i64,
     exposed_tools: &HashSet<String>,
     max_items: usize,
+    mut job: Option<&mut history::Page>,
 ) -> Result<Vec<Value>, PlaudMcpCallError> {
     let mut listed: Vec<Value> = Vec::new();
-    let mut cursor: Option<String> = None;
-    let page_limit = max_items.clamp(1, 50);
+    let mut cursor = job.as_deref().and_then(page_source::token).map(String::from);
+    let page_limit = job.as_deref().map_or(max_items.clamp(1, 50), |p| page_source::limit(p, 1));
 
     while listed.len() < max_items {
         let mut args = json!({ "limit": page_limit });
@@ -7522,9 +7500,15 @@ async fn fetch_plaud_v2_recordings(
             rpc_id,
             "list_recordings",
             args,
+            job.as_deref_mut(),
         )
         .await?;
 
+        if let Some(p) = job.as_deref_mut() {
+            let rows = page_source::list_rows(&page)?;
+            listed = page_source::window(p, "plaud_v2", rows, &page, None)?;
+            break;
+        }
         let rows = page
             .get("recordings")
             .or_else(|| page.get("items"))
@@ -7564,6 +7548,9 @@ async fn fetch_plaud_v2_recordings(
 
     let mut assembled = Vec::with_capacity(listed.len());
     for entry in listed {
+        if let (Some(p), Some(date)) = (job.as_deref(), page_source::recording_date(&entry)) {
+            if !p.matches_date(Some(date)) { continue; }
+        }
         let Some(file_id) = entry
             .get("file_id")
             .or_else(|| entry.get("recording_id"))
@@ -7573,6 +7560,7 @@ async fn fetch_plaud_v2_recordings(
             .filter(|s| !s.is_empty())
             .map(String::from)
         else {
+            if job.is_some() { return Err(plaud_page_error()); }
             continue;
         };
 
@@ -7591,7 +7579,7 @@ async fn fetch_plaud_v2_recordings(
         {
             rec_obj.insert("title".into(), json!(name));
         }
-        for ts_field in ["start_at_ms", "created_at_ms", "start_at", "created_at", "recorded_at"] {
+        for ts_field in ["start_at_ms", "created_at_ms", "start_at", "created_at", "recorded_at", "date"] {
             if let Some(v) = entry.get(ts_field).filter(|v| !v.is_null()) {
                 rec_obj.insert(ts_field.into(), v.clone());
             }
@@ -7617,7 +7605,7 @@ async fn fetch_plaud_v2_recordings(
         }
 
         if has_get_recording {
-            if let Ok(detail) = call_plaud_mcp_tool(
+            if let Some(detail) = plaud_detail(call_plaud_mcp_tool(
                 client,
                 mcp_url,
                 bearer_token,
@@ -7625,8 +7613,9 @@ async fn fetch_plaud_v2_recordings(
                 rpc_id,
                 "get_recording",
                 json!({ "file_id": file_id }),
+                job.as_deref_mut(),
             )
-            .await
+            .await, job.is_some())?
             {
                 let meta = detail.get("metadata").unwrap_or(&detail);
                 if let Some(files) = detail.get("attachments").or_else(|| meta.get("attachments")) {
@@ -7647,6 +7636,7 @@ async fn fetch_plaud_v2_recordings(
                     "start_at",
                     "created_at",
                     "recorded_at",
+                    "date",
                 ] {
                     if let Some(v) = meta.get(ts_field).filter(|v| !v.is_null()) {
                         rec_obj.insert(ts_field.into(), v.clone());
@@ -7739,8 +7729,9 @@ async fn fetch_plaud_v2_recordings(
                                         &file_id,
                                         cid,
                                         10,
+                                        job.as_deref_mut(),
                                     )
-                                    .await
+                                    .await?
                                     {
                                         if !txt.trim().is_empty() {
                                             summary_parts.push(txt.trim().to_string());
@@ -7762,8 +7753,9 @@ async fn fetch_plaud_v2_recordings(
                                         &file_id,
                                         cid,
                                         6,
+                                        job.as_deref_mut(),
                                     )
-                                    .await
+                                    .await?
                                     {
                                         if !items.is_empty() {
                                             for hi in extract_string_list(Some(&Value::Array(items)))
@@ -7793,8 +7785,9 @@ async fn fetch_plaud_v2_recordings(
                                         &file_id,
                                         cid,
                                         20,
+                                        job.as_deref_mut(),
                                     )
-                                    .await
+                                    .await?
                                     {
                                         if !items.is_empty() {
                                             transcript_segments.extend(items);
@@ -7813,8 +7806,9 @@ async fn fetch_plaud_v2_recordings(
                                         &file_id,
                                         cid,
                                         20,
+                                        job.as_deref_mut(),
                                     )
-                                    .await
+                                    .await?
                                     {
                                         if !items.is_empty() {
                                             transcript_segments.extend(items);
@@ -7839,7 +7833,7 @@ async fn fetch_plaud_v2_recordings(
 
         // Fallback to `get_recording_transcript` for older / custom Plaud MCP servers
         if transcript_val.is_none() && has_get_recording_transcript {
-            if let Ok(tr_res) = call_plaud_mcp_tool(
+            if let Some(tr_res) = plaud_detail(call_plaud_mcp_tool(
                 client,
                 mcp_url,
                 bearer_token,
@@ -7847,8 +7841,9 @@ async fn fetch_plaud_v2_recordings(
                 rpc_id,
                 "get_recording_transcript",
                 json!({ "file_id": file_id }),
+                job.as_deref_mut(),
             )
-            .await
+            .await, job.is_some())?
             {
                 if let Some(s) = tr_res.as_str() {
                     if !s.trim().is_empty() {
@@ -7894,12 +7889,13 @@ async fn fetch_plaud_legacy_recordings(
     rpc_id: &mut i64,
     exposed_tools: &HashSet<String>,
     max_items: usize,
+    mut job: Option<&mut history::Page>,
 ) -> Result<Vec<Value>, PlaudMcpCallError> {
     let mut listed: Vec<Value> = Vec::new();
-    let page_size = max_items.clamp(10, 50);
-    let mut page_num = 1usize;
+    let page_size = job.as_deref().map_or(max_items.clamp(10, 50), |p| page_source::limit(p, 10));
+    let mut page_num = job.as_deref().map_or(1, page_source::number);
 
-    while listed.len() < max_items && page_num <= 10 {
+    while listed.len() < max_items && (job.is_some() || page_num <= 10) {
         let page = call_plaud_mcp_tool(
             client,
             mcp_url,
@@ -7911,9 +7907,15 @@ async fn fetch_plaud_legacy_recordings(
                 "page": page_num,
                 "page_size": page_size
             }),
+            job.as_deref_mut(),
         )
         .await?;
 
+        if let Some(p) = job.as_deref_mut() {
+            let rows = page_source::list_rows(&page)?;
+            listed = page_source::window(p, "plaud_legacy", rows, &page, Some(page_size))?;
+            break;
+        }
         let rows = page
             .get("data")
             .or_else(|| page.get("files"))
@@ -7947,6 +7949,9 @@ async fn fetch_plaud_legacy_recordings(
 
     let mut assembled = Vec::with_capacity(listed.len());
     for entry in listed {
+        if let (Some(p), Some(date)) = (job.as_deref(), page_source::recording_date(&entry)) {
+            if !p.matches_date(Some(date)) { continue; }
+        }
         let Some(file_id) = entry
             .get("id")
             .or_else(|| entry.get("file_id"))
@@ -7956,6 +7961,7 @@ async fn fetch_plaud_legacy_recordings(
             .filter(|s| !s.is_empty())
             .map(String::from)
         else {
+            if job.is_some() { return Err(plaud_page_error()); }
             continue;
         };
 
@@ -7975,7 +7981,7 @@ async fn fetch_plaud_legacy_recordings(
         {
             rec_obj.insert("title".into(), json!(name));
         }
-        for ts_field in ["start_at", "created_at", "start_at_ms", "created_at_ms"] {
+        for ts_field in ["recorded_at", "start_at", "created_at", "start_at_ms", "created_at_ms", "date"] {
             if let Some(v) = entry.get(ts_field).filter(|v| !v.is_null()) {
                 rec_obj.insert(ts_field.into(), v.clone());
             }
@@ -7988,11 +7994,20 @@ async fn fetch_plaud_legacy_recordings(
 
         let mut summary_parts: Vec<String> = Vec::new();
         let mut highlight_items: Vec<String> = Vec::new();
+        if job.is_some() {
+            // Some Portal-compatible servers expose only list_files and put
+            // the recording inline instead of advertising detail tools.
+            for key in ["summary", "transcript", "text", "content", "highlights", "action_items"] {
+                if let Some(value) = entry.get(key) {
+                    rec_obj.insert(key.into(), value.clone());
+                }
+            }
+        }
         let mut transcript_segments: Vec<Value> = Vec::new();
         let mut transcript_texts: Vec<String> = Vec::new();
 
         if has_get_file {
-            if let Ok(file_detail) = call_plaud_mcp_tool(
+            if let Some(file_detail) = plaud_detail(call_plaud_mcp_tool(
                 client,
                 mcp_url,
                 bearer_token,
@@ -8000,9 +8015,13 @@ async fn fetch_plaud_legacy_recordings(
                 rpc_id,
                 "get_file",
                 json!({ "file_id": file_id }),
+                job.as_deref_mut(),
             )
-            .await
+            .await, job.is_some())?
             {
+                if let Some(files) = file_detail.get("attachments") {
+                    rec_obj.insert("attachments".into(), files.clone());
+                }
                 if let Some(name) = file_detail
                     .get("name")
                     .or_else(|| file_detail.get("filename"))
@@ -8012,7 +8031,7 @@ async fn fetch_plaud_legacy_recordings(
                 {
                     rec_obj.insert("title".into(), json!(name));
                 }
-                for ts_field in ["start_at", "created_at", "start_at_ms", "created_at_ms"] {
+                for ts_field in ["recorded_at", "start_at", "created_at", "start_at_ms", "created_at_ms", "date"] {
                     if let Some(v) = file_detail.get(ts_field).filter(|v| !v.is_null()) {
                         rec_obj.insert(ts_field.into(), v.clone());
                     }
@@ -8026,7 +8045,7 @@ async fn fetch_plaud_legacy_recordings(
         }
 
         if has_get_note {
-            if let Ok(note_res) = call_plaud_mcp_tool(
+            if let Some(note_res) = plaud_detail(call_plaud_mcp_tool(
                 client,
                 mcp_url,
                 bearer_token,
@@ -8034,8 +8053,9 @@ async fn fetch_plaud_legacy_recordings(
                 rpc_id,
                 "get_note",
                 json!({ "file_id": file_id }),
+                job.as_deref_mut(),
             )
-            .await
+            .await, job.is_some())?
             {
                 let notes_arr = note_res
                     .get("notes")
@@ -8072,7 +8092,9 @@ async fn fetch_plaud_legacy_recordings(
 
         if has_get_transcript {
             let mut cur: Option<String> = None;
-            for _ in 0..20 {
+            let mut seen = HashSet::new();
+            let limit = if job.is_some() { 1024 } else { 20 };
+            for index in 0..limit {
                 let mut args = json!({
                     "file_id": file_id,
                     "block": "transaction"
@@ -8088,12 +8110,19 @@ async fn fetch_plaud_legacy_recordings(
                     rpc_id,
                     "get_transcript",
                     args,
+                    job.as_deref_mut(),
                 )
                 .await
                 {
                     Ok(v) => v,
+                    Err(e) if job.is_some() => return Err(e),
                     Err(_) => break,
                 };
+                if job.is_some() && tr_page.is_null() {
+                    transcript_segments.clear();
+                    transcript_texts.clear();
+                    break;
+                }
 
                 if let Some(s) = tr_page.as_str() {
                     let trimmed = s.trim();
@@ -8118,20 +8147,18 @@ async fn fetch_plaud_legacy_recordings(
                     }
                 }
 
-                let complete = tr_page
-                    .get("complete")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let next_cur = tr_page
-                    .get("next_cursor")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                if complete || next_cur.is_none() {
+                let next = page_source::cursor(&tr_page);
+                if page_source::has_more(&tr_page) == Some(false) { break; }
+                let Some(next) = next else {
+                    if job.is_some() && page_source::has_more(&tr_page) == Some(true) {
+                        return Err(plaud_page_error());
+                    }
                     break;
+                };
+                if job.is_some() && (index + 1 == limit || !seen.insert(next.to_string())) {
+                    return Err(plaud_page_error());
                 }
-                cur = next_cur;
+                cur = Some(next.to_string());
             }
         }
 
@@ -8161,7 +8188,14 @@ async fn fetch_plaud_recordings_via_mcp_once(
     mcp_url: &str,
     bearer_token: Option<&str>,
     max_items: usize,
+    mut job: Option<&mut history::Page>,
 ) -> Result<(Vec<Value>, Option<(String, Option<String>)>), PlaudMcpCallError> {
+    if let Some(page) = job.as_deref_mut() {
+        // A token can expire during a detail request. The OAuth retry starts
+        // from the original cursor, never the uncommitted partial response.
+        page.scanned = 0;
+        page.next = None;
+    }
     let mut session_id: Option<String> = None;
     let mut rpc_id: i64 = 1;
 
@@ -8184,6 +8218,7 @@ async fn fetch_plaud_recordings_via_mcp_once(
                 }
             }
         }),
+        job.as_deref_mut(),
     )
     .await?;
     rpc_id += 1;
@@ -8199,26 +8234,22 @@ async fn fetch_plaud_recordings_via_mcp_once(
             "method": "notifications/initialized",
             "params": {}
         }),
+        job.as_deref_mut(),
     )
     .await?;
 
     // 3. tools/list discovery
     let mut exposed_tools: HashSet<String> = HashSet::new();
-    if let Ok(Some(tools_res)) = post_plaud_mcp_rpc(
-        client,
-        mcp_url,
-        bearer_token,
-        &mut session_id,
-        json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "method": "tools/list",
-            "params": {}
-        }),
-    )
-    .await
-    {
+    let mut discovery = json!({});
+    let mut seen = HashSet::new();
+    loop {
+        let tools = post_plaud_mcp_rpc(
+            client, mcp_url, bearer_token, &mut session_id,
+            json!({"jsonrpc":"2.0","id":rpc_id,"method":"tools/list","params":discovery}),
+            job.as_deref_mut(),
+        ).await;
         rpc_id += 1;
+        let Some(Some(tools_res)) = plaud_detail(tools, job.is_some())? else { break; };
         if let Some(arr) = tools_res.get("tools").and_then(|v| v.as_array()) {
             for t in arr {
                 if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
@@ -8226,8 +8257,12 @@ async fn fetch_plaud_recordings_via_mcp_once(
                 }
             }
         }
-    } else {
-        rpc_id += 1;
+        if job.is_none() { break; }
+        let Some(next) = page_source::cursor(&tools_res) else { break; };
+        if seen.len() >= 100 || !seen.insert(next.to_string()) {
+            return Err(plaud_page_error());
+        }
+        discovery = json!({"cursor":next});
     }
 
     // 4. Optional get_current_user for account label & usable tool subset (`available_tools`)
@@ -8242,6 +8277,7 @@ async fn fetch_plaud_recordings_via_mcp_once(
             &mut rpc_id,
             "get_current_user",
             json!({}),
+            job.as_deref_mut(),
         )
         .await
         {
@@ -8265,7 +8301,8 @@ async fn fetch_plaud_recordings_via_mcp_once(
             .unwrap_or(true);
     let can_try_legacy = exposed_tools.is_empty() || exposed_tools.contains("list_files");
 
-    if can_try_v2 {
+    let previous = job.as_deref().and_then(|p| p.cursor["source"].as_str()).map(str::to_owned);
+    if can_try_v2 && previous.as_deref() != Some("plaud_legacy") {
         match fetch_plaud_v2_recordings(
             client,
             mcp_url,
@@ -8274,12 +8311,14 @@ async fn fetch_plaud_recordings_via_mcp_once(
             &mut rpc_id,
             &exposed_tools,
             max_items,
+            job.as_deref_mut(),
         )
         .await
         {
             Ok(recs) => return Ok((recs, discovered_identity)),
             Err(PlaudMcpCallError::Tool(ref te))
-                if can_try_legacy
+                if can_try_legacy && previous.is_none()
+                    && job.as_deref().is_none_or(|p| p.scanned == 0)
                     && (te.alternative_tool.as_deref() == Some("list_files")
                         || matches!(
                             te.code.as_str(),
@@ -8296,7 +8335,7 @@ async fn fetch_plaud_recordings_via_mcp_once(
         }
     }
 
-    if can_try_legacy {
+    if can_try_legacy && previous.as_deref() != Some("plaud_v2") {
         let recs = fetch_plaud_legacy_recordings(
             client,
             mcp_url,
@@ -8305,6 +8344,7 @@ async fn fetch_plaud_recordings_via_mcp_once(
             &mut rpc_id,
             &exposed_tools,
             max_items,
+            job.as_deref_mut(),
         )
         .await?;
         return Ok((recs, discovered_identity));
@@ -8318,6 +8358,7 @@ async fn fetch_plaud_recordings_via_mcp_once(
 async fn sync_plaud_connector(
     state: &AppState,
     connector: &IngestionConnector,
+    mut page: Option<&mut history::Page>,
 ) -> AppResult<(IngestResponse, Option<Value>)> {
     let mut cfg = connector.config.clone();
     let mut cfg_dirty = false;
@@ -8330,10 +8371,17 @@ async fn sync_plaud_connector(
         && cfg.get("api_url").is_none()
     {
         if let Some(arr) = cfg.get("recordings").and_then(|v| v.as_array()) {
+            let recordings = match page.as_deref_mut() {
+                Some(job) => page_source::inline(job, arr)?,
+                None => arr.clone(),
+            };
+            if page.is_some() && recordings.is_empty() {
+                return Ok((page_source::empty(), None));
+            }
             let res = ingest_plaud_inner(
                 state,
                 IngestPlaudRequest {
-                    recordings: Some(arr.clone()),
+                    recordings: Some(recordings),
                     recording: None,
                     topic: Some(connector.topic_slug.clone()),
                     connector_id: Some(connector.id),
@@ -8376,12 +8424,25 @@ async fn sync_plaud_connector(
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
 
-                let client = reqwest::Client::builder()
+                let mut builder = reqwest::Client::builder();
+                if page.is_some() {
+                    builder = builder.redirect(reqwest::redirect::Policy::none());
+                }
+                let client = builder
                     .timeout(Duration::from_secs(30))
                     .build()
                     .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
 
                 let mut req_builder = client.get(api_url.as_str());
+                if let Some(job) = page.as_deref() {
+                    // Only pass opaque cursors back to the configured origin.
+                    // Never follow arbitrary provider URLs with an API key.
+                    if let Some(token) = page_source::token(job) {
+                        req_builder = req_builder.query(&[("cursor",token)]);
+                    } else if page_source::number(job) > 1 {
+                        req_builder = req_builder.query(&[("page",page_source::number(job))]);
+                    }
+                }
                 if let Some(key) = api_key {
                     req_builder = req_builder.bearer_auth(key).header("x-api-key", key);
                 }
@@ -8392,6 +8453,10 @@ async fn sync_plaud_connector(
                     .map_err(|e| AppError::BadGateway(format!("Plaud request failed: {e}")))?;
                 if !resp.status().is_success() {
                     let status = resp.status();
+                    if let Some(job) = page.as_deref_mut() {
+                        job.retry_after(&resp);
+                        return Err(AppError::BadGateway(format!("Plaud returned HTTP {status}")));
+                    }
                     let body = resp.text().await.unwrap_or_default();
                     return Err(AppError::BadGateway(format!(
                         "Plaud endpoint returned {status}: {body}"
@@ -8402,7 +8467,23 @@ async fn sync_plaud_connector(
                     .json()
                     .await
                     .map_err(|e| AppError::BadGateway(format!("Invalid Plaud JSON: {e}")))?;
-                let recordings = if let Some(arr) = body_json.as_array() {
+                let recordings = if let Some(job) = page.as_deref_mut() {
+                    let rows = match page_source::list_rows(&body_json) {
+                        Ok(rows) => rows,
+                        Err(_) if ["recording_id","file_id","id","transcript","summary","text","content"]
+                            .iter().any(|&k| body_json.get(k).is_some()) => std::slice::from_ref(&body_json),
+                        Err(e) => return Err(e),
+                    };
+                    let numbered = page_source::cursor(&body_json).is_none()
+                        && (page_source::has_more(&body_json).is_some() || body_json["page"].is_number());
+                    let size = numbered.then_some(usize::MAX);
+                    let records = page_source::window(job, "plaud_rest", rows, &body_json, size)?;
+                    let ready = page_source::ready(job, records);
+                    if ready.is_empty() {
+                        return Ok((page_source::empty(), None));
+                    }
+                    ready
+                } else if let Some(arr) = body_json.as_array() {
                     arr.clone()
                 } else if let Some(arr) = body_json
                     .get("recordings")
@@ -8452,7 +8533,10 @@ async fn sync_plaud_connector(
 
     let mut refreshed_this_run = false;
     let mut bearer_token: Option<String> = if m365_token_needs_refresh(&cfg) && has_refresh {
-        let tok = refresh_plaud_access_token(&client, &mut cfg).await?;
+        let tok = refresh_plaud_access_token(&client, &mut cfg, page.as_deref_mut()).await?;
+        if let Some(job) = page.as_deref_mut() {
+            job.save_credentials(state, connector, &cfg).await?;
+        }
         cfg_dirty = true;
         refreshed_this_run = true;
         Some(tok)
@@ -8467,7 +8551,10 @@ async fn sync_plaud_connector(
     {
         Some(tok)
     } else if has_refresh {
-        let tok = refresh_plaud_access_token(&client, &mut cfg).await?;
+        let tok = refresh_plaud_access_token(&client, &mut cfg, page.as_deref_mut()).await?;
+        if let Some(job) = page.as_deref_mut() {
+            job.save_credentials(state, connector, &cfg).await?;
+        }
         cfg_dirty = true;
         refreshed_this_run = true;
         Some(tok)
@@ -8494,12 +8581,16 @@ async fn sync_plaud_connector(
         &mcp_url,
         bearer_token.as_deref(),
         max_items,
+        page.as_deref_mut(),
     )
     .await
     {
         Ok(res) => res,
         Err(PlaudMcpCallError::Unauthorized(_)) if has_refresh && !refreshed_this_run => {
-            let refreshed_tok = refresh_plaud_access_token(&client, &mut cfg).await?;
+            let refreshed_tok = refresh_plaud_access_token(&client, &mut cfg, page.as_deref_mut()).await?;
+            if let Some(job) = page.as_deref_mut() {
+                job.save_credentials(state, connector, &cfg).await?;
+            }
             cfg_dirty = true;
             bearer_token = Some(refreshed_tok);
             fetch_plaud_recordings_via_mcp_once(
@@ -8507,6 +8598,7 @@ async fn sync_plaud_connector(
                 &mcp_url,
                 bearer_token.as_deref(),
                 max_items,
+                page.as_deref_mut(),
             )
             .await
             .map_err(PlaudMcpCallError::into_app_error)?
@@ -8539,10 +8631,10 @@ async fn sync_plaud_connector(
 
     // Filter out recordings that are still transcribing in Plaud cloud (empty transcript, summary, and highlights)
     // so they are not deduplicated prematurely before content is ready.
-    let ready_recordings: Vec<Value> = raw_recordings
-        .into_iter()
-        .filter(|r| normalize_plaud_recording(r).is_ok())
-        .collect();
+    let ready_recordings: Vec<Value> = match page.as_deref_mut() {
+        Some(job) => page_source::ready(job, raw_recordings),
+        None => raw_recordings.into_iter().filter(|r| normalize_plaud_recording(r).is_ok()).collect(),
+    };
 
     if ready_recordings.is_empty() {
         return Ok((
@@ -8819,6 +8911,7 @@ async fn post_mcp_jsonrpc(
     bearer_token: Option<&str>,
     session_id: &mut Option<String>,
     payload: Value,
+    page: Option<&mut history::Page>,
 ) -> AppResult<Option<Value>> {
     let mut req = client
         .post(mcp_url)
@@ -8837,6 +8930,13 @@ async fn post_mcp_jsonrpc(
         .send()
         .await
         .map_err(|e| AppError::Internal(format!("MCP HTTP request to {mcp_url} failed: {e}")))?;
+
+    if let Some(job) = page {
+        if !resp.status().is_success() {
+            job.retry_after(&resp);
+            return Err(AppError::BadGateway(format!("MCP resource endpoint returned HTTP {}", resp.status())));
+        }
+    }
 
     if let Some(hdr) = resp.headers().get("mcp-session-id") {
         if let Ok(s) = hdr.to_str() {
@@ -8886,6 +8986,20 @@ async fn fetch_mcp_items_live(
     max_items: usize,
     retain_attachments: bool,
 ) -> AppResult<Vec<Value>> {
+    fetch_mcp_items_page(mcp_url, bearer_token, source_name, tool_name, tool_arguments,
+        max_items, retain_attachments, None).await
+}
+
+async fn fetch_mcp_items_page(
+    mcp_url: &str,
+    bearer_token: Option<&str>,
+    source_name: &str,
+    tool_name: Option<&str>,
+    tool_arguments: Option<&Value>,
+    max_items: usize,
+    retain_attachments: bool,
+    mut page: Option<&mut history::Page>,
+) -> AppResult<Vec<Value>> {
     validate_http_url(mcp_url, "mcp_url")?;
 
     let client = reqwest::Client::builder()
@@ -8915,6 +9029,7 @@ async fn fetch_mcp_items_live(
                 }
             }
         }),
+        page.as_deref_mut(),
     )
     .await?;
     rpc_id += 1;
@@ -8930,11 +9045,15 @@ async fn fetch_mcp_items_live(
             "method": "notifications/initialized",
             "params": {}
         }),
+        page.as_deref_mut(),
     )
     .await?;
 
     let mut collected_items: Vec<Value> = Vec::new();
 
+    // A paged history job may retry the first page after process loss. Only
+    // one-shot syncs may invoke user-configured, potentially effectful tools.
+    let tool_name = tool_name.filter(|_| page.is_none());
     // 3. Optional tools/call
     if let Some(tname) = tool_name.map(str::trim).filter(|s| !s.is_empty()) {
         let args = tool_arguments.cloned().unwrap_or_else(|| json!({}));
@@ -8952,6 +9071,7 @@ async fn fetch_mcp_items_live(
                     "arguments": args
                 }
             }),
+            page.as_deref_mut(),
         )
         .await?
         {
@@ -8963,6 +9083,10 @@ async fn fetch_mcp_items_live(
     }
 
     // 4. resources/list -> resources/read
+    let mut params = json!({});
+    if let Some(token) = page.as_deref().and_then(page_source::token) {
+        params["cursor"] = json!(token);
+    }
     let list_res_opt = match post_mcp_jsonrpc(
         &client,
         mcp_url,
@@ -8972,8 +9096,9 @@ async fn fetch_mcp_items_live(
             "jsonrpc": "2.0",
             "id": rpc_id,
             "method": "resources/list",
-            "params": {}
+            "params": params
         }),
+        page.as_deref_mut(),
     )
     .await
     {
@@ -8989,16 +9114,29 @@ async fn fetch_mcp_items_live(
         Err(e) => return Err(e),
     };
 
+    if page.is_some() && list_res_opt.is_none() {
+        return Err(AppError::BadGateway("No response from resources/list.".into()));
+    }
     if let Some(list_res) = list_res_opt {
         rpc_id += 1;
-        let resources = list_res
-            .get("resources")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        for res in resources.into_iter().take(max_items) {
-            let Some(uri) = res.get("uri").and_then(|v| v.as_str()).map(String::from) else {
+        let listed = list_res.get("resources").and_then(Value::as_array);
+        let resources = match page.as_deref_mut() {
+            Some(job) => {
+                let rows = listed.ok_or_else(|| AppError::BadGateway(
+                    "MCP resources/list response is missing the resource array.".into()
+                ))?;
+                page_source::window(job, "mcp", rows, &list_res, None)?
+            }
+            None => listed.into_iter().flatten().take(max_items).cloned().collect(),
+        };
+        for res in resources {
+            if page.as_deref().is_some_and(|p| !p.matches_date(page_source::resource_date(&res))) {
+                continue;
+            }
+            let Some(uri) = res.get("uri").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from) else {
+                if page.is_some() {
+                    return Err(AppError::BadGateway("MCP listed a resource without a URI.".into()));
+                }
                 continue;
             };
             let res_name = res
@@ -9028,10 +9166,14 @@ async fn fetch_mcp_items_live(
                     "method": "resources/read",
                     "params": { "uri": uri }
                 }),
+                page.as_deref_mut(),
             )
             .await?;
             rpc_id += 1;
 
+            if page.is_some() && read_res.as_ref().and_then(|r| r["contents"].as_array()).is_none() {
+                return Err(AppError::BadGateway("MCP resource read returned no contents array.".into()));
+            }
             if let Some(mut rr) = read_res {
                 let Some(contents) = rr.get_mut("contents").and_then(Value::as_array_mut) else { continue; };
                 let mut text_parts = Vec::new();
@@ -9071,6 +9213,8 @@ async fn fetch_mcp_items_live(
                         "mime_type": content_mime,
                         "attachments": attachments,
                     }));
+                } else if let Some(job) = page.as_deref_mut() {
+                    job.deferred += 1;
                 }
             }
         }
@@ -9170,6 +9314,7 @@ async fn ingest_mcp_inner(state: &AppState, req: IngestMcpRequest) -> AppResult<
 async fn sync_mcp_connector(
     state: &AppState,
     connector: &IngestionConnector,
+    mut page: Option<&mut history::Page>,
 ) -> AppResult<IngestResponse> {
     let cfg = &connector.config;
     let mcp_url = cfg
@@ -9202,7 +9347,7 @@ async fn sync_mcp_connector(
         .unwrap_or(50)
         .clamp(1, 200) as usize;
 
-    let live_items = fetch_mcp_items_live(
+    let live_items = fetch_mcp_items_page(
         mcp_url,
         bearer_token,
         source_name,
@@ -9210,6 +9355,7 @@ async fn sync_mcp_connector(
         tool_arguments,
         max_items,
         files::enabled(cfg),
+        page.as_deref_mut(),
     )
     .await?;
 
